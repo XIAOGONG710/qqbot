@@ -9,3 +9,15 @@
 本地导出入口为 `node scripts/export-decision-audit.mjs <dataDir>/logs/decision-audit-YYYY-MM-DD.jsonl`。旧日志和旧导出没有被改写或清理。此模式不是第三方 SDK 日志或整份数据目录的脱敏工具。
 
 合成入口验收、类型检查和 39 项默认行为基线均通过。专项回归通过 72 项，既有 4 项停用旧规则测试保持跳过。未启用线上开关。
+
+## 2026-11-29 · 第三方日志隔离实机复验
+
+使用 Koishi 4.18.11、OneBot 适配器 6.9.4 和安装版 DSH Desktop Host。所有账号、聊天、模型失败响应和草稿都是合成数据。Koishi 只连假 OneBot，桌面进程使用临时 profile 和网络拦截。桌面用实际会话 RPC，含正常私聊、宿主重开、撤回、切号和模型返回 HTTP 400。未操作正式桌面窗口、线上 Koishi 或真实 QQ。
+
+初跑发现 OneBot 会把无法解析的数据帧连同原文写进警告，调试记录还会带整帧或请求参数。修正后，开启 `QQBOT_DECISION_AUDIT=1` 的 Koishi 进程在插件接线时将 OneBot/QQ Guild 日志命名空间设为静默，并覆盖已有日志目标的自定义级别。应用的固定格式连接状态、质量原因和审计记录仍可核对。没有修改上游适配器或生产开关。
+
+复验收集了 Koishi 的标准输出、标准错误和启用调试级别的结构化日志目标，以及 DSH 宿主的标准输出、标准错误和临时目录的日志文件。私聊原文标记、合成账号、被拦草稿和供应商错误标记均未出现在这些日志、QQ 判断审计导出或 DSH 面板日志导出。另将带有私聊标记及账号的合成源日志交给真实面板列表与导出读取器，只留下允许的结构化字段。会话记录和合成模型请求属于私有数据，未当日志或导出处理。
+
+声称要打电话的草稿被拦截。审计保留轮次 ID、`quality/blocked` 和 `unsupported-action` 原因，无送达记录。实际 Koishi 发送调用为 0。单独注入的假 OneBot 发送探针返回 403。115 项 Koishi 回归、12 项审计与日志视图测试以及 Koishi 类型检查通过。
+
+复跑时设置 `QQBOT_DRILL_DESKTOP_EXE` 指向本机安装版 DeepSeek Harness，清除 `QQBOT_DRILL_DSH_BIN`，运行 `node --import tsx scripts/koishi-receive-only-drill.mjs --quality --privacy-logs`。

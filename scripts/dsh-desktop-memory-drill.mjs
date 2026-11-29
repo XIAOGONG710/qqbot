@@ -5,16 +5,17 @@ import { once } from 'node:events';
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { assertPrivateLog } from './isolated-log-privacy.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Exercise the installed Electron desktop host using its normal session RPC. */
-export async function verifyDesktopMemory({ exe, root, ownerBankFile, manifest, recall }) {
+export async function verifyDesktopMemory({ exe, root, ownerBankFile, manifest, recall, privacy = false }) {
     const runtime = join(dirname(exe), 'resources', 'app.asar', 'dsh');
     const project = join(root, 'dsh', 'profiles', 'desktop');
     const soul = join(root, 'desktop-soul');
     const input = join(root, 'synthetic-model-input.jsonl');
     const tails = join(soul, 'session-tails.jsonl');
-    const sessions = ['fixture-old', 'fixture-same', 'fixture-recalled', 'fixture-other'];
+    const sessions = ['fixture-old', 'fixture-same', 'fixture-recalled', 'fixture-other', 'fixture-error'];
     mkdirSync(project, { recursive: true });
     mkdirSync(soul, { recursive: true });
     cpSync(fileURLToPath(new URL('../dsh-plugins/dsh-linmengyao-memory', import.meta.url)),
@@ -41,6 +42,9 @@ globalThis.fetch = async (input, init) => {
     if (url.pathname !== '/v1/messages') throw Error('synthetic desktop: unexpected path');
     const body = JSON.parse(String(init?.body ?? await input.text()));
     appendFileSync(${JSON.stringify(input)}, JSON.stringify(body) + '\\n');
+    if (JSON.stringify(body).includes('PRIVATE-PROVIDER-REQUEST')) {
+        return Response.json({type:'error',error:{type:'invalid_request_error',message:'PRIVATE-PROVIDER-ERROR 20002'}},{status:400});
+    }
     const content = JSON.stringify(body).includes('合成首轮') ? 'PRIVATE-DESKTOP-TAIL' : '合成新会话回复';
     const events = [
         {type:'message_start',message:{id:'synthetic',type:'message',role:'assistant',content:[],model:body.model,usage:{input_tokens:10,output_tokens:0}}},
@@ -67,11 +71,13 @@ globalThis.fetch = async (input, init) => {
         throw Error(reason);
     };
     let diagnostic = '';
+    let logBytes = 0;
     const run = async body => {
+        const stdout = [], stderr = [];
         const child = spawn(exe, ['--expose-internals', '--import', pathToFileURL(guard).href,
             join(runtime, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js'),
             runtime, project, join(dirname(exe), 'resources', 'runtime', 'primary-runtime')], {
-            cwd: project, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+            cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
             env: {
                 SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: process.env.PATH,
                 TEMP: root, TMP: root, HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root,
@@ -80,7 +86,12 @@ globalThis.fetch = async (input, init) => {
             },
         });
         const exited = once(child, 'exit');
-        child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-6000); });
+        const closed = once(child, 'close');
+        child.stdout.on('data', chunk => { if (privacy) stdout.push(chunk); });
+        child.stderr.on('data', chunk => {
+            if (privacy) stderr.push(chunk);
+            else diagnostic = (diagnostic + chunk).slice(-6000);
+        });
         let ready;
         let failed;
         child.on('message', message => {
@@ -122,11 +133,19 @@ globalThis.fetch = async (input, init) => {
             if (child.connected) child.send({ type: 'shutdown' }, () => {});
             await exited.catch(() => {});
             clearTimeout(timer);
+            await closed.catch(() => {});
+            if (privacy) {
+                for (const [name, chunks] of [['stdout', stdout], ['stderr', stderr]]) {
+                    const logs = Buffer.concat(chunks);
+                    assertPrivateLog(`DSH Desktop Host ${name}`, logs.toString('utf8'));
+                    logBytes += logs.length;
+                }
+            }
         }
     };
 
     await run(async turn => {
-        const first = await turn(sessions[0], '合成首轮');
+        const first = await turn(sessions[0], privacy ? '合成首轮 PRIVATE-DESKTOP-CURRENT 20002' : '合成首轮');
         assert.match(first, /PRIVATE-RECALL-SENTINEL/);
         assert.match(first, /PRIVATE-DESKTOP-SUMMARY/);
         await waitFor(() => read(tails).includes('PRIVATE-DESKTOP-TAIL'), 'The desktop did not save the first session tail');
@@ -145,5 +164,10 @@ globalThis.fetch = async (input, init) => {
         const other = await turn(sessions[3], '合成换账号重开');
         assert.match(other, /SYNTHETIC-OTHER-ACCOUNT/);
         assert.doesNotMatch(other, /PRIVATE-RECALL-SENTINEL|PRIVATE-DESKTOP-SUMMARY|PRIVATE-DESKTOP-TAIL|撤回了一条消息/);
+        if (privacy) {
+            await turn(sessions[4], '合成服务出错 PRIVATE-PROVIDER-REQUEST 20002');
+            await sleep(750);
+        }
     }).catch(error => { throw Error(error.message + '\n' + diagnostic, { cause: error }); });
+    return { logBytes };
 }

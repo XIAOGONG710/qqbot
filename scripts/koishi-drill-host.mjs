@@ -1,6 +1,6 @@
 // Shared by the isolated drill and its cold-start subprocess.
 import { createRequire } from 'node:module';
-import { apply, Config, napcatReconnect } from '../packages/koishi-plugin-qqbot/src/index.ts';
+import { afterPendingStops, apply, Config, napcatReconnect } from '../packages/koishi-plugin-qqbot/src/index.ts';
 
 const require = createRequire(import.meta.url);
 const { App } = require('koishi');
@@ -31,6 +31,7 @@ export async function stopKoishi({ app, adapter, reconnect }) {
     reconnect.dispose();
     adapter.dispose();
     await app.stop();
+    await afterPendingStops(() => {}, () => true);
 }
 
 // IPC is supplied only by the drill controller. This entry never reads a deployed profile.

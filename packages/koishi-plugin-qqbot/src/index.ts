@@ -48,7 +48,7 @@ import { EXTERNAL_PLATFORM_MODES, type ExternalPlatformMode } from '../../bot/sr
 import { claimTimeZone, DEFAULT_TIME_ZONE, timeZoneChoices } from '../../bot/src/platform/time-zone.ts';
 
 // koishi 的 ESM 入口是坏的（@koishijs/loader/lib/index.mjs 默认导入了一个 CJS 文件）：取 loader 自己用的那份 CJS
-const { Schema } = createRequire(import.meta.url)('koishi') as typeof Koishi;
+const { Schema, Logger } = createRequire(import.meta.url)('koishi') as typeof Koishi;
 /** @satorijs/protocol 的 Status：类型里是 const enum，按值比较 */
 const OFFLINE = 0;
 const ONLINE = 1;
@@ -997,6 +997,16 @@ export function afterPendingStops<T>(start: () => T, stillWanted: () => boolean,
 }
 
 export function apply(ctx: Context, config: Config) {
+    if (process.env.QQBOT_DECISION_AUDIT === '1') {
+        // OneBot dumps frames at debug level and malformed input / request parameters even at warn.
+        // Apply the supported logger levels before the plugin starts consuming events, including
+        // targets (such as a console collector) that override the global levels.
+        const levels = [Logger.levels, ...Logger.targets.flatMap(target => target.levels ? [target.levels] : [])];
+        for (const level of levels) {
+            level.onebot = Logger.SILENT;
+            level.qqguild = Logger.SILENT;
+        }
+    }
     return afterPendingStops(
         () => applyNow(ctx, config),
         () => ctx.scope.isActive,

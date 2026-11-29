@@ -17,6 +17,8 @@ import { createKoishi, stopKoishi } from './koishi-drill-host.mjs';
 import { createNapCatReader } from '../dsh-plugins/dsh-qqbot-services/chat.js';
 import { setWorkMode } from '../packages/bot/src/platform/work-mode.ts';
 import { focusCheckpoint } from '../dsh-plugins/dsh-linmengyao-memory/focus-checkpoints.mjs';
+import { assertPrivateLog, scanPrivateLogs } from './isolated-log-privacy.mjs';
+import { createLogsView } from '../dsh-plugins/dsh-qqbot-services/logs-view.js';
 import { verifyDesktopMemory } from './dsh-desktop-memory-drill.mjs';
 
 const require = createRequire(import.meta.url);
@@ -25,6 +27,10 @@ const quality = process.argv.includes('--quality');
 assert.ok(!(quality && live), 'Quality drill requires a fake OneBot');
 const work = quality && process.env.QQBOT_DRILL_DSH_BIN;
 const desktop = quality && process.env.QQBOT_DRILL_DESKTOP_EXE;
+const privacy = process.argv.includes('--privacy-logs');
+assert.ok(!privacy || (quality && desktop && !work), 'Privacy drill requires the installed isolated desktop and no work stage');
+let desktopLogBytes = 0;
+let persistedLogs = 0;
 const account = live ? await createNapCatReader({ token: process.env.QQBOT_ONEBOT_TOKEN })('get_login_info', {}) : { user_id: 20001, nickname: 'Synthetic' };
 const selfId = String(account?.user_id ?? '');
 assert.match(selfId, /^[1-9]\d+$/);
@@ -253,12 +259,26 @@ await runCli();`);
     workArmed = false;
 }
 const online = () => koishi.app.bots.find(bot => bot.platform === 'onebot')?.status === 1;
+const streams = [process.stdout, process.stderr];
+const writes = streams.map(stream => stream.write);
+const output = streams.map(() => []);
+if (privacy) streams.forEach((stream, i) => {
+    stream.write = function (chunk, ...args) {
+        output[i].push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        return writes[i].call(this, chunk, ...args);
+    };
+});
+const frameworkRecords = [];
+const { Logger } = require('koishi');
+const logTarget = { levels: { base: Logger.DEBUG }, record: record => frameworkRecords.push(`${record.name} ${record.content}`) };
+if (privacy) Logger.targets.push(logTarget);
 try {
     koishi = createHost();
     await koishi.app.start();
     await waitFor(online, 'Koishi did not connect');
     if (!live) {
         const socket = [...server.clients][0];
+        if (privacy) socket.send('PRIVATE-ADAPTER-MALFORMED 20002');
         const input = quality ? '合成测试，请回答简单的问题。 PRIVATE-RECALL-SENTINEL' : 'synthetic inbound';
         socket.send(JSON.stringify({
             post_type: 'message', message_type: 'private', sub_type: 'friend', message_id: 1, self_id: Number(selfId),
@@ -296,7 +316,8 @@ try {
                 }, 'Koishi did not persist the synthetic recall');
             };
             if (desktop) {
-                await verifyDesktopMemory({ exe: resolve(desktop), root: qualityDir, ownerBankFile, manifest, recall });
+                const desktopRun = await verifyDesktopMemory({ exe: resolve(desktop), root: qualityDir, ownerBankFile, manifest, recall, privacy });
+                desktopLogBytes = desktopRun.logBytes;
                 writeFileSync(ownerBankFile, JSON.stringify(manifest));
             } else await recall();
             const afterRecall = freshDesktopRead();
@@ -325,12 +346,52 @@ try {
             assert.equal(counts.blockedOutbound, verifiedCounts.blockedOutbound + 1);
         } finally { negative.terminate(); }
     }
+    if (privacy) {
+        await stopKoishi(koishi);
+        koishi = undefined;
+        assert.equal(sendCalls, 1, 'only the injected negative control may attempt an outbound call');
+        assert.ok(frameworkRecords.some(record => record.includes('草稿声称要做当前出口不支持的动作')));
+        assertPrivateLog('Koishi / OneBot structured logger', frameworkRecords.join('\n'));
+        for (const [i, name] of ['stdout', 'stderr'].entries()) {
+            assertPrivateLog(`Koishi ${name}`, Buffer.concat(output[i]).toString('utf8'));
+        }
+        persistedLogs = scanPrivateLogs(qualityDir);
+        const logDir = join(qualityDir, 'logs');
+        const audits = readdirSync(logDir).filter(name => name.startsWith('decision-audit-'));
+        assert.ok(audits.length);
+        const rows = audits.flatMap(audit => {
+            const file = join(logDir, audit);
+            const exported = execFileSync(process.execPath, [resolve('scripts/export-decision-audit.mjs'), file], { encoding: 'utf8' });
+            assertPrivateLog('QQ decision audit export', exported);
+            return JSON.parse(exported);
+        });
+        assert.ok(rows.some(row => row.phase === 'quality' && row.outcome === 'blocked' && row.reasons.includes('unsupported-action')));
+        assert.ok(rows.every(row => row.phase !== 'delivery'));
+        // Feed contaminated source files through the actual panel list/export reader.
+        const exportFixture = join(qualityDir, 'panel-export-input');
+        mkdirSync(join(exportFixture, 'runtime'), { recursive: true });
+        mkdirSync(join(exportFixture, '.dsh'), { recursive: true });
+        writeFileSync(join(exportFixture, 'runtime', 'services-watchdog.log'),
+            '2026/11/29 12:12:12 koishi: 运行失败 PRIVATE-ADAPTER-MALFORMED 20002\n');
+        writeFileSync(join(exportFixture, '.dsh', 'linmengyao-memory.log'),
+            '2026-11-29T04:12:12.000Z recall items=3 selected=1 memoryChars=40 important=matched failedBanks=0\n'
+            + '2026-11-29T04:12:13.000Z recall error PRIVATE-DESKTOP-CURRENT 20002\n');
+        const view = createLogsView({ root: exportFixture, home: exportFixture });
+        try {
+            for (const source of ['operations', 'recall']) {
+                assert.equal(view.list({ source }).items.length, 1);
+                assertPrivateLog('DSH log panel listing', JSON.stringify(view.list({ source })));
+                assertPrivateLog('DSH log panel export', view.exportText({ source }));
+            }
+        } finally { rmSync(exportFixture, { recursive: true, force: true }); }
+    }
     console.log(JSON.stringify({ mode: live ? 'local-napcat-read-only' : 'synthetic',
         koishi: require('koishi/package.json').version, adapter: require('koishi-plugin-adapter-onebot/package.json').version,
         checkout: execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim(), ...verifiedCounts,
         ...(quality ? { qualityModelCalls: modelCalls, qualitySendCalls: sendCalls - 1 - workReplies.length,
             recallProjectionPassed: true, ...(desktop ? { desktopReopenPassed: true } : {}),
             ...(work ? { workExecutions: 1, droppedWorkReceipts: 1, koishiRestarts, koishiColdRestarts } : {}) } : {}),
+        ...(privacy ? { frameworkRecords: frameworkRecords.length, desktopLogBytes, persistedLogs, privacyExportsPassed: true } : {}),
         ...(live ? {} : { injectedSendRejected: true }) }));
 } finally {
     if (koishi) await stopKoishi(koishi);
@@ -339,5 +400,20 @@ try {
     await stopResident();
     if (receiptProxy) await new Promise(resolve => receiptProxy.close(resolve));
     if (modelServer) await new Promise(resolve => modelServer.close(resolve));
-    if (qualityDir) rmSync(qualityDir, { recursive: true, force: true });
+    if (privacy) {
+        // A framework callback can still log after the stop promise settles. Capture until Node drains.
+        process.once('beforeExit', () => {
+            try {
+                assertPrivateLog('Koishi complete structured logger', frameworkRecords.join('\n'));
+                for (const [i, name] of ['stdout', 'stderr'].entries()) {
+                    assertPrivateLog(`Koishi complete ${name}`, Buffer.concat(output[i]).toString('utf8'));
+                }
+                scanPrivateLogs(qualityDir);
+            } finally {
+                Logger.targets.splice(Logger.targets.indexOf(logTarget), 1);
+                streams.forEach((stream, i) => { stream.write = writes[i]; });
+                rmSync(qualityDir, { recursive: true, force: true });
+            }
+        });
+    } else if (qualityDir) rmSync(qualityDir, { recursive: true, force: true });
 }
