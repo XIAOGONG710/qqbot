@@ -13,7 +13,13 @@ import { RELEVANCE_SYSTEM } from '../../../dsh-plugins/dsh-linmengyao-memory/mem
 // 记忆相关性判断经 app.ts 走一轮（硬编码改造第三批）：合成角色、合成记忆，Hindsight 和模型都是假的（fetch 只认 synthetic.invalid）
 
 const OWNER = { qq: 10003, tier: 'boyfriend', name: '合成男友' }, OTHER = { qq: 10004, tier: 'bestie', name: '合成另一账号' };
-const MEMORIES = ['合成男友说过周末想爬山', '合成男友的猫把杯子打翻了', '你说过怕晒'];
+const live = process.env.QQBOT_DRILL_I_LIVE === '1';
+const MEMORIES = live ? [
+    '合成对象第一次上高原，觉得胸闷头痛就停止上升，陪同者带他下撤。',
+    '合成对象上次去高海拔看日落，订的是高海拔主题的摄影展门票。',
+    '合成对象第一次爬高山前说，别硬撑，先向同行的人求助。',
+] : ['合成男友说过周末想爬山', '合成男友的猫把杯子打翻了', '你说过怕晒'];
+const query = live ? '我周末要登顶，你还记得我上回说头回去高海拔，身体不舒服时怎么办吗？' : '周末想去爬山，你上次说怕晒';
 const OTHER_SECRET = '另一账号私聊里的合成秘密';
 const roots: string[] = [], apps: App[] = [];
 let originalFetch: typeof fetch, originalSwitch: string | undefined;
@@ -43,7 +49,7 @@ afterEach(async () => {
 });
 async function until(check: () => boolean) { const end = Date.now() + 8000; while (!check()) { if (Date.now() > end) assert.fail('synthetic timeout'); await new Promise(done => setTimeout(done, 5)); } }
 
-async function run(options: { relevance: boolean; judge?: string; from?: { qq: number; tier: string; name: string } }) {
+async function run(options: { relevance: boolean; realJudge?: boolean; judge?: string; from?: { qq: number; tier: string; name: string } }) {
     if (options.relevance) process.env.QQBOT_MEMORY_RELEVANCE = '1'; else delete process.env.QQBOT_MEMORY_RELEVANCE;
     const root = mkdtempSync(join(tmpdir(), 'qqbot-relevance-app-')); roots.push(root);
     const dataDir = join(root, 'bot'); mkdirSync(dataDir);
@@ -68,13 +74,24 @@ async function run(options: { relevance: boolean; judge?: string; from?: { qq: n
     const app = startApp({ config, log: line => logs.push(line), sensitive: { on: () => false, describe: () => '' },
         transport: { friendHistory: async () => [], sendPrivateText: async (_, text) => { sent.push(text); return 9; } }, pipeline: { generate: async messages => {
             const text = messages.map(m => m.content).join('\n');
-            if (text.includes(RELEVANCE_SYSTEM)) { asked++; return options.judge ?? '{"keep":[],"uncertainty":0}'; }
+            if (text.includes(RELEVANCE_SYSTEM)) {
+                asked++;
+                if (options.realJudge) {
+                    const { chatCompletion } = await import('../src/language/llm.ts');
+                    const apiKey = process.env.QQBOT_LLM_API_KEY;
+                    assert.ok(apiKey, '模型网关密钥未配置');
+                    return chatCompletion({ baseUrl: 'https://api.deepseek.com', apiKey, model: 'deepseek-flash',
+                        temperature: 0, timeoutMs: 2500, maxTokens: 120, extraBody: { thinking: { type: 'disabled' } },
+                    }, messages, { fetch: originalFetch });
+                }
+                return options.judge ?? '{"keep":[],"uncertainty":0}';
+            }
             prompts.push(text); return '合成回复';
         }, settle: { quietMs: 0, maxMs: 0 } } });
     apps.push(app);
     const from = options.from ?? OWNER;
     app.receive({ post_type: 'message', message_type: 'private', sub_type: 'friend', self_id: 20000, user_id: from.qq, message_id: 50, real_seq: '950050',
-        time: Math.floor(Date.now() / 1000), sender: { user_id: from.qq }, raw_message: '', message: [{ type: 'text', data: { text: '周末想去爬山，你上次说怕晒' } }] });
+        time: Math.floor(Date.now() / 1000), sender: { user_id: from.qq }, raw_message: '', message: [{ type: 'text', data: { text: query } }] });
     await until(() => sent.length >= 1);
     return { prompts, logs, asked };
 }
@@ -114,4 +131,13 @@ test('记忆超时：这一轮不带记忆照常回，也不问相关性', async
     assert.equal(slow.asked, 0);
     for (const memory of MEMORIES) assert.ok(!slow.prompts[0]!.includes(memory));
     assert.equal(slow.prompts.length, 1, '照常生成了回复');
+});
+
+test('I 真模型经过 QQ 应用召回并排除相似无关项', { skip: !live }, async () => {
+    const result = await run({ relevance: true, realJudge: true });
+    const prompt = result.prompts[0]!;
+    assert.equal(result.asked, 1);
+    assert.ok(prompt.includes(MEMORIES[0]!) && prompt.includes(MEMORIES[2]!));
+    assert.ok(!prompt.includes(MEMORIES[1]!) && !prompt.includes(OTHER_SECRET));
+    assert.match(result.logs.find(line => line.includes('记忆相关性')) ?? '', /候选 3 条，留 2 条/u);
 });

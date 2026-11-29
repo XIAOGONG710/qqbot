@@ -82,7 +82,7 @@ describe('默认值就是改造前写死的数', () => {
             assert.equal(dshSource.includes(`THRESHOLDS.${key}`), readers.includes('dsh'), `${key}：DSH ${readers.includes('dsh') ? '要' : '不该'}读`);
         }
         assert.deepEqual([...SHARED_MEMORY_THRESHOLD_KEYS], ['clearDays', 'vagueDays', 'crossWindowMs', 'crossLineChars', 'crossTailBytes', 'desktopKeepMs',
-            'desktopTextChars', 'inboxMaxAgeMs', 'recallTimeoutMs', 'feelingCoarseAfterDays']);
+            'desktopTextChars', 'inboxMaxAgeMs', 'recallTimeoutMs', 'feelingCoarseAfterDays', 'notebookMaxAgeMs']);
     });
 });
 

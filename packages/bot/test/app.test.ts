@@ -3879,7 +3879,7 @@ describe('App 的「现在」都按 worldNow（模拟器是虚拟时钟），不
                         assert.equal(messages.length, 2);
                         return chatCompletion({
                             apiKey: apiKey!, baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash',
-                            temperature: 0, maxTokens: 160, timeoutMs: 2500, promptPostProcessing: '',
+                            temperature: 0, maxTokens: 160, timeoutMs: 2500,
                             extraBody: { thinking: { type: 'disabled' } },
                         }, [{ role: 'system', content: messages[0]!.content }, { role: 'user', content: messages[1]!.content }],
                         { fetch: (url, init) => originalFetch(url, init) });

@@ -47,7 +47,7 @@ export const MEMORY_THRESHOLD_SPECS = Object.freeze({
   memoryTimeoutMs: { value: 30_000, min: 1000, max: 10 * MINUTE, readers: ['qq'], where: 'config.ts DEFAULTS.memory.timeoutMs', note: '写入、整理这类不在回复路上的记忆请求最多等多久（config.json 写了数时以它为准）' },
   desktopMaxTurns: { value: 3, min: 1, max: 20, readers: ['qq'], where: 'cross-recent.ts DESKTOP_MAX_TURNS', note: 'QQ 提示词里最多放几轮桌面对话' },
   notebookMaxAttempts: { value: 80, min: 1, max: 1000, readers: ['qq'], where: 'notebook-learning.ts MAX_ATTEMPTS', note: '查读书笔记的经验最多留几次尝试' },
-  notebookMaxAgeMs: { value: 30 * DAY, min: DAY, max: 365 * DAY, readers: ['qq'], where: 'notebook-learning.ts MAX_AGE', note: '查读书笔记的经验多久以前的不再用' },
+  notebookMaxAgeMs: { value: 30 * DAY, min: DAY, max: 365 * DAY, readers: ['qq', 'dsh'], where: 'notebook-learning.ts / index.js', note: '查读书笔记的经验多久以前的不再用' },
   // ── 只有 DSH 读 ──
   desktopPick: { value: 6, min: 1, max: 50, readers: ['dsh'], where: 'index.js DEFAULTS.pick', note: '桌面上一轮最多放几条记忆（profile 里写了 pick 时以它为准）' },
   desktopMaxChars: { value: 1400, min: 100, max: 20_000, readers: ['dsh'], where: 'index.js DEFAULTS.maxChars', note: '桌面上记忆那一块最多多少字（profile 里写了 maxChars 时以它为准）' },

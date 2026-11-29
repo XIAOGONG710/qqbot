@@ -12,6 +12,7 @@ import { FOCUS_CHECKPOINT_FILE, focusCheckpoint } from './focus-checkpoints.mjs'
 import { UNDERSTANDING_EXPORT, sharedUnderstandingLine } from './shared-understanding.mjs'
 import { homeActivities, homePlaces, publishHomeStatus } from './home-status.js'
 import { PLAYFUL_PERSONA } from './playful-persona.mjs'
+import { notebookEvidence, notebookPrompt, notebookRequest } from './notebook-query.mjs'
 import { createJudgmentAsk, judgeTurn, judgmentConversation, judgmentLine, judgmentLogLine } from './semantic-judgment.mjs'
 import { applyRelevance, judgeRelevance, RELEVANCE_TIMEOUT_MS, relevanceCandidates, relevanceLogLine } from './memory-relevance.mjs'
 import { loadMemoryThresholds, MEMORY_THRESHOLD_DEFAULTS as DEFAULT_THRESHOLDS, memoryThresholdsLogLine } from './memory-thresholds.mjs'
@@ -610,6 +611,33 @@ const CROSS_LINE_CHARS = THRESHOLDS.crossLineChars
 const DESKTOP_KEEP_MS = THRESHOLDS.desktopKeepMs
 
 /** 这一轮是谁发起的：桌面上他自己在和她说话 = desktop；QQ 工作模式派的活 / 随机醒来 / 睡眠整合由派活的一方设 HER_CHANNEL，那些不算「桌面对话」 */
+// 只读 QQ 已验证的经验。活动 owner-bank 没有同一联系人的聊天与撤回路径时，不打开笔记账。
+function desktopNotebook(cfg, query, now = Date.now()) {
+  if (process.env.QQBOT_NOTEBOOK_LEARNING !== '1') return ''
+  const request = notebookRequest(query)
+  if (!request || request.chronology || request.explicit) return ''
+  const owner = ownerBanks(cfg)
+  if (!owner?.chatFile || !owner.recalledFile) return ''
+  const root = path.dirname(path.dirname(owner.chatFile))
+  const qq = path.basename(owner.chatFile, '.jsonl')
+  try {
+    const read = name => {
+      const file = path.join(fs.realpathSync(root), name)
+      if (fs.lstatSync(file).isSymbolicLink()) throw new Error('linked notebook file')
+      return JSON.parse(fs.readFileSync(file, 'utf8'))
+    }
+    const attempts = read(`notebook-learning-${qq}.json`)
+    if (!Array.isArray(attempts)) return ''
+    const evidence = notebookEvidence(attempts, request.key, now, THRESHOLDS.notebookMaxAgeMs)
+    if (!evidence) return ''
+    const takes = read('reading-takes.json')?.takes
+    if (!Array.isArray(takes)) return ''
+    const date = new Intl.DateTimeFormat('sv-SE', { timeZone: cfg.notebookTimeZone ?? 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+    const verified = takes.filter(take => evidence.hits.includes(take?.id))
+    return notebookPrompt(request, verified, now, date, evidence)
+  } catch { return '' }
+}
+
 const channel = () => process.env.HER_CHANNEL || 'desktop'
 
 /** 文件最后 maxBytes 字节里的完整行（头上那一行可能被截断，丢掉）；没有文件 / 读不了返回 [] */
@@ -1521,6 +1549,11 @@ export function apply(ctx, config = {}) {
             log(cfg, judgmentLogLine(result, conversation))
             cache.judgment = result.fallback ? undefined : result.judgment
           }
+        }
+        if (version === inputVersion && privateTurn() && scope === continuityScope(cfg)
+            && payload.messages?.at(-1)?.role === 'user' && cache.user) {
+          const notebook = desktopNotebook(cfg, cache.user)
+          if (notebook) cache.text = [cache.text, notebook].filter(Boolean).join('\n\n')
         }
         return next()
       }))

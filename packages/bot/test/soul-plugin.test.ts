@@ -2148,12 +2148,23 @@ describe('桌面读 PORTRAIT.json：和 QQ 同一份「现在的我」', () => {
 });
 
 test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给模型的一样、留下的一样、日志一样；只会变少，别人的读不到', async () => {
+    const live = process.env.QQBOT_DRILL_I_LIVE === '1';
+    const externalFetch = globalThis.fetch;
+    const { chatCompletion } = await import('../src/language/llm.ts');
+    const gateway = 'https://api.deepseek.com';
+    if (live) assert.ok(process.env.QQBOT_LLM_API_KEY, '模型网关密钥未配置');
     const original = process.env.QQBOT_MEMORY_RELEVANCE;
-    const conversation = [
+    const conversation = live ? [
+        { role: 'user' as const, content: '我周末要登顶，你还记得我上回说头回去高海拔，身体不舒服时怎么办吗？' },
+    ] : [
         { role: 'user' as const, content: '周末想去爬山' }, { role: 'assistant' as const, content: '好呀，去哪' },
         { role: 'user' as const, content: '还没想好，你上次说怕晒' },
     ];
-    const texts = ['合成对象说过周末想爬山', '合成对象的猫又把杯子打翻了', '你说过怕晒'];
+    const texts = live ? [
+        '合成对象第一次上高原，觉得胸闷头痛就停止上升，陪同者带他下撤。',
+        '合成对象上次去高海拔看日落，订的是高海拔主题的摄影展门票。',
+        '合成对象第一次爬高山前说，别硬撑，先向同行的人求助。',
+    ] : ['合成对象说过周末想爬山', '合成对象的猫又把杯子打翻了', '你说过怕晒'];
     const items = texts.map((text, i) => ({ id: `rel-${i}`, document_id: `ep-${i + 1}`, type: 'world', text }));
     const secret = { id: 'other-1', document_id: 'ep-9', type: 'world', text: '别人私聊里的合成秘密' };
     const reply = JSON.stringify({ keep: [1, 3], uncertainty: 0.1 });
@@ -2161,6 +2172,9 @@ test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给
     const dshAsk = async (messages: unknown) => { asked.dsh.push(messages); return reply; };
     const dshMessages = conversation.map(message => ({ role: message.role, content: [{ type: 'text', text: message.content }] }));
     const fake = fakeHindsight({ banks: ALL_BANKS, recall: { [OWNER]: items, 'linmengyao-bbbb444455556666': [secret] } });
+    const fixtureFetch = globalThis.fetch;
+    if (live) globalThis.fetch = (input, init) => String(input) === `${gateway}/chat/completions`
+        ? externalFetch(input, init) : fixtureFetch(input, init);
     const bootWith = (extra: Record<string, unknown> = {}) => boot({ baseUrl: `http://hs-${++urlCounter}`, ownerBankFile: ownerFile({ ownerBank: OWNER, commonBank: 'linmengyao-common' }), ...extra });
     const step = async (app: ReturnType<typeof boot>, messages: unknown[] = dshMessages) => {
         await app.handlers['agent/pre-step']!({ messages }, async () => undefined);
@@ -2174,31 +2188,40 @@ test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给
         process.env.QQBOT_MEMORY_RELEVANCE = '1';
 
         const qqLogs: string[] = [];
-        const module = memoryRelevanceModule({ ask: async messages => { asked.qq.push(messages); return reply; }, log: line => qqLogs.push(line) });
+        const module = memoryRelevanceModule({ ask: async messages => {
+            asked.qq.push(messages);
+            return live ? chatCompletion({
+                apiKey: process.env.QQBOT_LLM_API_KEY!, baseUrl: gateway, model: 'deepseek-flash',
+                temperature: 0, maxTokens: 120, timeoutMs: 2500, extraBody: { thinking: { type: 'disabled' } },
+            }, messages, { fetch: externalFetch }) : reply;
+        }, log: line => qqLogs.push(line) });
         const recalled = ['[你们以前聊过的事]', ...texts.map(text => `- ${text}`)].join('\n');
         const turn: Turn = { contact: { qq: 10001, name: '阿明', tier: 'boyfriend' }, at: new Date(), history: conversation, thinking: false, facts: { recall: { recalled } } };
         const ctx = { history: () => [], log: () => {} };
         await module.decideAt!.recall!(turn, ctx);
         await module.decideAt!.deliberate!(turn, ctx);
 
-        const app = bootWith({ relevanceAsk: dshAsk });
+        const app = bootWith(live ? { judgmentBaseUrl: gateway } : { relevanceAsk: dshAsk });
         const dshPrompt = await step(app);
-        assert.deepEqual(asked.dsh, asked.qq, '给模型的是同一份');
+        if (!live) assert.deepEqual(asked.dsh, asked.qq, '给模型的是同一份');
+        assert.ok(!dshPrompt.includes(secret.text), '别人的 bank 不查，模型也挑不进来');
+        const dshLogs = app.text('plugin.log').split('\n').filter(line => line.includes('记忆相关性')).map(line => line.slice(line.indexOf(' ') + 1));
+        if (live) {
+            console.log(JSON.stringify({ qq: qqLogs, dsh: dshLogs }));
+            assert.ok([...qqLogs, ...dshLogs].every(line => !line.includes('照规则全放')));
+        } else assert.deepEqual(dshLogs, qqLogs, '日志同一条（不带内容）');
         assert.equal(turn.facts.recall?.recalled, ['[你们以前聊过的事]', `- ${texts[0]}`, `- ${texts[2]}`].join('\n'));
         assert.ok(dshPrompt.includes(texts[0]!) && dshPrompt.includes(texts[2]!));
         assert.ok(!dshPrompt.includes(texts[1]!), 'DSH 也去掉了没关系的那条');
-        assert.ok(!dshPrompt.includes(secret.text), '别人的 bank 不查，模型也挑不进来');
-        const dshLogs = app.text('plugin.log').split('\n').filter(line => line.includes('记忆相关性')).map(line => line.slice(line.indexOf(' ') + 1));
-        assert.deepEqual(dshLogs, qqLogs, '日志同一条（不带内容）');
         assert.match(app.text('plugin.log'), /recall items=3 selected=2 /);
         assert.doesNotMatch(dshLogs.join('\n'), /爬山|怕晒|猫/);
         // 工具步骤：不再问，照规则
         const tool = await step(app, [...dshMessages, { role: 'tool', content: 'ok' }]);
-        assert.equal(asked.dsh.length, 1);
+        assert.equal(asked.dsh.length, live ? 0 : 1);
         assert.ok(tool.includes(texts[1]!));
         // 没确认的窗口：不问
         await step(bootWith({ ownerPrivateSessions: [], relevanceAsk: dshAsk }));
-        assert.equal(asked.dsh.length, 1);
+        assert.equal(asked.dsh.length, live ? 0 : 1);
         // 答非所问 / 编号越界：照规则全放
         for (const bad of ['第一条和第三条', JSON.stringify({ keep: [1, 5], uncertainty: 0.1 })]) {
             const h = bootWith({ relevanceAsk: async () => bad });
@@ -2206,6 +2229,13 @@ test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给
             for (const item of texts) assert.ok(text.includes(item), bad);
             assert.match(h.text('plugin.log'), /记忆相关性：照规则全放（回答读不懂）/);
         }
+        const originalRecall = { recalled };
+        const delayedTurn = { ...turn, facts: { recall: originalRecall } };
+        const delayed = memoryRelevanceModule({ ask: () => new Promise<string>(() => undefined), timeoutMs: 20, log: line => qqLogs.push(line) });
+        await delayed.decideAt!.recall!(delayedTurn, ctx);
+        await delayed.decideAt!.deliberate!(delayedTurn, ctx);
+        assert.equal(originalRecall.recalled, recalled);
+        assert.match(qqLogs.at(-1)!, /超时/u);
         // 模型一直不回：到点照规则全放，这一轮照常
         const slow = bootWith({ relevanceAsk: () => new Promise<string>(() => undefined) });
         const started = Date.now();
@@ -2256,7 +2286,7 @@ test(liveD ? 'D 真模型双端合成验收' : 'C 真模型双端合成验收', 
         const module = semanticJudgmentModule({
             ask: messages => chatCompletion({
                 apiKey, baseUrl, model, temperature: 0, maxTokens: 160, timeoutMs: 2500,
-                promptPostProcessing: '', extraBody: { thinking: { type: 'disabled' } },
+                extraBody: { thinking: { type: 'disabled' } },
             }, messages),
             log: line => logs.push(line),
         });
@@ -2281,4 +2311,82 @@ test(liveD ? 'D 真模型双端合成验收' : 'C 真模型双端合成验收', 
         if (entry.name === '分条转述' && recognizes(turn, 'care', text => text.includes('哄我'))) failures.push('转述触发求哄');
     }
     assert.deepEqual(failures, []);
+});
+
+test('J 笔记经验跨端复用，新增证据只改对应场景', async () => {
+    const { notebookLearning } = await import('../src/life/notebook-learning.ts');
+    const { emptyTakesState, saveTakesState } = await import('../src/life/reading-takes.ts');
+    const { chatCompletion } = await import('../src/language/llm.ts');
+    const live = process.env.QQBOT_DRILL_J_LIVE === '1';
+    const apiKey = process.env.QQBOT_LLM_API_KEY;
+    if (live) assert.ok(apiKey, '模型网关密钥未配置');
+    const prior = process.env.QQBOT_NOTEBOOK_LEARNING;
+    const rootDir = mkdtempSync(join(tmpdir(), 'qqbot-notebook-cross-'));
+    dirs.push(rootDir);
+    const ownerBankFile = join(rootDir, 'memory', 'owner-bank.json');
+    mkdirSync(dirname(ownerBankFile));
+    const account = (qq: number) => writeFileSync(ownerBankFile, JSON.stringify({
+        ownerBank: qq === 10002 ? OWNER : 'linmengyao-bbbb444455556666',
+        chatFile: join(rootDir, 'chats', `${qq}.jsonl`),
+        recalledFile: join(rootDir, 'chats', `${qq}.recalled.json`),
+    }));
+    const now = Date.now();
+    const day = 86_400_000;
+    const dayBefore = (days: number) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(now - days * day);
+    const old = { id: 'sail-old', key: 'book:sail', kind: 'book' as const, title: '航海', names: [], text: '潮汐：涨潮后从北口出船。', at: now - 3 * day, progress: 1 };
+    const updated = { ...old, id: 'sail-new', text: '潮汐：涨潮后先确认南口航标。', at: now - 2 * day };
+    const garden = { ...old, id: 'garden', key: 'book:garden', title: '园艺', text: '种子要放在阴凉处。' };
+    const sail = '找下关于航海的读书笔记，提到潮汐。';
+    const grow = '找下关于园艺的读书笔记，提到种子。';
+    const open = () => notebookLearning(rootDir, 'Asia/Shanghai', () => {}, 10002);
+    const gatewayFetch = globalThis.fetch;
+    const fake = fakeHindsight({ banks: ALL_BANKS });
+    const desktop = async (query: string, trusted = true) => {
+        const app = boot({ ownerBankFile, baseUrl: 'http://fixture-notebook', ownerPrivateSessions: trusted ? ['a1'] : [] });
+        await app.handlers['agent/pre-step']!({ messages: [{ role: 'user', content: query }] }, async () => undefined);
+        return app.contexts.map(entry => entry.text()).join('\n');
+    };
+    const reused = async (query: string, expected: string, other?: string) => {
+        const qq = open().reply(query, now)!;
+        const dsh = await desktop(query);
+        for (const [surface, prompt] of [['QQ', qq], ['DSH', dsh]] as const) {
+            const context = prompt.split('\n').filter(line => line.startsWith('[读书笔记｜') || /^- \d{4}-\d{2}-\d{2} 《/u.test(line)).join('\n');
+            assert.match(context, /沿用已验证/u);
+            assert.ok(context.split('\n')[1]?.includes(expected), `${surface} 优先引用已验证笔记`);
+            if (live) {
+                const response = await chatCompletion({
+                    apiKey: apiKey!, baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', temperature: 0,
+                    maxTokens: 90, timeoutMs: 3500, extraBody: { thinking: { type: 'disabled' } },
+                }, [{ role: 'system', content: '根据提供的读书笔记回答，只复述首条命中笔记中的做法。保留原句中的地点或物品。' },
+                    { role: 'user', content: `${query}\n${context}` }], { fetch: gatewayFetch });
+                assert.ok(response.includes(expected), `${surface} 未复用首条笔记：${response}`);
+                if (other) assert.ok(!response.includes(other), `${surface} 混入另一场景`);
+                console.log(JSON.stringify({ surface, expected, response }));
+            }
+        }
+    };
+    try {
+        process.env.QQBOT_NOTEBOOK_LEARNING = '1';
+        account(10002);
+        const attempts = open();
+        saveTakesState(rootDir, { ...emptyTakesState(), takes: [old, garden] });
+        for (const [id, query] of [['sail', sail], ['garden', grow]] as const) {
+            attempts.observe(`${id}-miss`, `${query}按日期查 ${dayBefore(5)}`, now - day);
+            attempts.observe(`${id}-topic`, `${query}按主题查`, now - day + 60_000);
+        }
+        saveTakesState(rootDir, { ...emptyTakesState(), takes: [old, garden, updated] });
+        const before = open().preference(grow, now);
+        await reused(sail, '北口', '阴凉');
+        attempts.observe('sail-new-date', `${sail}按日期查 ${dayBefore(2)}`, now - 60_000);
+        assert.deepEqual(open().preference(sail, now)?.evidence, ['sail-miss', 'sail-topic', 'sail-new-date']);
+        assert.deepEqual(open().preference(grow, now), before);
+        await reused(sail, '南口航标', '阴凉');
+        await reused(grow, '阴凉', '南口航标');
+        assert.doesNotMatch(await desktop(sail, false), /读书笔记｜/u);
+        account(10003);
+        assert.doesNotMatch(await desktop(sail), /读书笔记｜|南口航标/u);
+    } finally {
+        fake.restore();
+        if (prior === undefined) delete process.env.QQBOT_NOTEBOOK_LEARNING; else process.env.QQBOT_NOTEBOOK_LEARNING = prior;
+    }
 });
