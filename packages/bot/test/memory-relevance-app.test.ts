@@ -8,6 +8,7 @@ import { parseAppConfig } from '../src/platform/config.ts';
 import { ChatHistory } from '../src/memory/history.ts';
 import { LongTermMemory } from '../src/memory/long-term.ts';
 import type { HindsightApi } from '../src/memory/hindsight.ts';
+import { seedVectorBank, stalledHindsight, vectorModel, vectorQuery } from './fixtures/hindsight-vector.ts';
 import { RELEVANCE_SYSTEM } from '../../../dsh-plugins/dsh-linmengyao-memory/memory-relevance.mjs';
 
 // 记忆相关性判断经 app.ts 走一轮（硬编码改造第三批）：合成角色、合成记忆，Hindsight 和模型都是假的（fetch 只认 synthetic.invalid）
@@ -49,13 +50,13 @@ afterEach(async () => {
 });
 async function until(check: () => boolean) { const end = Date.now() + 8000; while (!check()) { if (Date.now() > end) assert.fail('synthetic timeout'); await new Promise(done => setTimeout(done, 5)); } }
 
-async function run(options: { relevance: boolean; realJudge?: boolean; judge?: string; from?: { qq: number; tier: string; name: string } }) {
+async function run(options: { relevance: boolean; realJudge?: boolean; isolated?: { base: string; recallBase: string; timeout?: boolean }; judge?: string; from?: { qq: number; tier: string; name: string } }) {
     if (options.relevance) process.env.QQBOT_MEMORY_RELEVANCE = '1'; else delete process.env.QQBOT_MEMORY_RELEVANCE;
     const root = mkdtempSync(join(tmpdir(), 'qqbot-relevance-app-')); roots.push(root);
     const dataDir = join(root, 'bot'); mkdirSync(dataDir);
     for (const tier of ['classmate', 'classmate-open', 'bestie', 'bestie-open', 'boyfriend', 'boyfriend-open']) writeFileSync(join(root, `${tier}.json`), JSON.stringify({ spec: 'chara_card_v2', data: { name: '合成角色' } }));
     const config = parseAppConfig({ llm: { baseUrl: 'http://synthetic.invalid', model: 'synthetic' }, characterCard: join(root, '{tier}.json'), dataDir, contacts: [OWNER, OTHER],
-        memory: { baseUrl: 'http://synthetic.invalid', bankPrefix: 'synthetic', timeoutMs: 1000, recallTimeoutMs: 150 },
+        memory: { baseUrl: options.isolated?.recallBase ?? 'http://synthetic.invalid', bankPrefix: options.isolated ? 'vector-qq' : 'synthetic', timeoutMs: 3000, recallTimeoutMs: options.isolated && !options.isolated.timeout ? 3000 : 150 },
         schedule: false, moody: false, speechCheck: false, herDays: false, realWorld: false, proactive: 'off',
     }, root, { QQBOT_LLM_API_KEY: 'synthetic' });
     // 先让两个人的 bank 都建好（假的 Hindsight 只记 bank 名）
@@ -64,11 +65,26 @@ async function run(options: { relevance: boolean; realJudge?: boolean; judge?: s
     history.append(OTHER.qq, { role: 'user', time, content: '合成的旧话', messageId: 2 });
     const fake: HindsightApi = { putBank: async () => {}, retain: async () => {}, recall: async () => [], getMentalModel: async () => undefined,
         createMentalModel: async () => {}, updateMentalModel: async () => {}, refreshMentalModel: async () => 'synthetic' };
-    const seed = new LongTermMemory({ api: fake, dir: join(dataDir, 'memory'), bankPrefix: 'synthetic', recallTimeoutMs: 100, log() {} });
+    const seed = new LongTermMemory({ api: fake, dir: join(dataDir, 'memory'), bankPrefix: options.isolated ? 'vector-qq' : 'synthetic', recallTimeoutMs: 100, log() {} });
     await seed.sync(OWNER, { char: '合成角色', user: OWNER.name }, history.load(OWNER.qq));
     await seed.sync(OTHER, { char: '合成角色', user: OTHER.name }, history.load(OTHER.qq));
     ownerBank = seed.bankId(OWNER); otherBank = seed.bankId(OTHER);
     await seed.stop();
+    const recalled: string[] = [];
+    if (options.isolated) {
+        const isolated = options.isolated;
+        globalThis.fetch = originalFetch;
+        if (!isolated.timeout) await seedVectorBank(isolated.base, ownerBank);
+        globalThis.fetch = async (input, init) => {
+            const response = await originalFetch(input, init);
+            const url = new URL(String(input));
+            if (url.origin === isolated.base && url.pathname.endsWith(`/banks/${ownerBank}/memories/recall`)) {
+                const result = await response.clone().json() as { results?: Array<{ text: string }> };
+                recalled.push(...(result.results ?? []).map(row => row.text));
+            }
+            return response;
+        };
+    }
     const prompts: string[] = [], logs: string[] = [], sent: string[] = [];
     let asked = 0;
     const app = startApp({ config, log: line => logs.push(line), sensitive: { on: () => false, describe: () => '' },
@@ -80,20 +96,33 @@ async function run(options: { relevance: boolean; realJudge?: boolean; judge?: s
                     const { chatCompletion } = await import('../src/language/llm.ts');
                     const apiKey = process.env.QQBOT_LLM_API_KEY;
                     assert.ok(apiKey, '模型网关密钥未配置');
-                    return chatCompletion({ baseUrl: 'https://api.deepseek.com', apiKey, model: 'deepseek-flash',
-                        temperature: 0, timeoutMs: 2500, maxTokens: 120, extraBody: { thinking: { type: 'disabled' } },
-                    }, messages, { fetch: originalFetch });
+                    return chatCompletion({ ...vectorModel, apiKey }, messages, { fetch: originalFetch });
                 }
                 return options.judge ?? '{"keep":[],"uncertainty":0}';
             }
-            prompts.push(text); return '合成回复';
+            prompts.push(text);
+            if (options.isolated && !options.isolated.timeout) {
+                const memory = text.split('\n').find(line => line.includes('中性灰卡'));
+                assert.ok(memory);
+                assert.doesNotMatch(text, /布料长期曝光|冰箱/u);
+                const { chatCompletion } = await import('../src/language/llm.ts');
+                return chatCompletion({ ...vectorModel, timeoutMs: 5000, apiKey: process.env.QQBOT_LLM_API_KEY! }, [
+                    { role: 'system', content: '根据提供的记录用一句话回答，请保留器材名称。' },
+                    { role: 'user', content: `${vectorQuery}\n记录：${memory}` },
+                ], { fetch: originalFetch });
+            }
+            return '合成回复';
         }, settle: { quietMs: 0, maxMs: 0 } } });
     apps.push(app);
     const from = options.from ?? OWNER;
     app.receive({ post_type: 'message', message_type: 'private', sub_type: 'friend', self_id: 20000, user_id: from.qq, message_id: 50, real_seq: '950050',
-        time: Math.floor(Date.now() / 1000), sender: { user_id: from.qq }, raw_message: '', message: [{ type: 'text', data: { text: query } }] });
-    await until(() => sent.length >= 1);
-    return { prompts, logs, asked };
+        time: Math.floor(Date.now() / 1000), sender: { user_id: from.qq }, raw_message: '', message: [{ type: 'text', data: { text: options.isolated ? vectorQuery : query } }] });
+    try { await until(() => sent.length >= 1); }
+    catch (error) {
+        if (options.isolated) console.log(JSON.stringify({ asked, logs, prompts: prompts.map(prompt => ({ hasRelevant: prompt.includes('中性灰卡'), hasDistractor: prompt.includes('布料长期曝光') })) }));
+        throw error;
+    }
+    return { prompts, logs, asked, sent, recalled };
 }
 
 test('开着：只问一次，他的私人记忆那一段只留挑中的；关着：不问、照规则全放；日志不记内容和 QQ 号', async () => {
@@ -140,4 +169,26 @@ test('I 真模型经过 QQ 应用召回并排除相似无关项', { skip: !live 
     assert.ok(prompt.includes(MEMORIES[0]!) && prompt.includes(MEMORIES[2]!));
     assert.ok(!prompt.includes(MEMORIES[1]!) && !prompt.includes(OTHER_SECRET));
     assert.match(result.logs.find(line => line.includes('记忆相关性')) ?? '', /候选 3 条，留 2 条/u);
+});
+
+const vectorBase = process.env.QQBOT_DRILL_VECTOR_URL;
+test('I 隔离 Hindsight 向量：QQ 应用候选筛选和超时回复', { skip: !vectorBase }, async context => {
+    assert.ok(vectorBase);
+    const hit = await run({ relevance: true, realJudge: true, isolated: { base: vectorBase, recallBase: vectorBase } });
+    assert.ok(hit.recalled.some(text => text.includes('中性灰卡')), '真实 QQ 请求返回了对应的向量候选');
+    assert.ok(hit.recalled.some(text => text.includes('布料长期曝光')), '真实 QQ 请求返回了相似干扰候选');
+    assert.equal(hit.asked, 1);
+    assert.match(hit.prompts[0]!, /中性灰卡/u);
+    assert.doesNotMatch(hit.prompts[0]!, /布料长期曝光|冰箱/u);
+    assert.equal(hit.sent.length, 1);
+    assert.match(hit.sent[0]!, /中性灰卡/u);
+    assert.doesNotMatch(hit.sent[0]!, /布料|冰箱/u);
+    await apps.pop()?.stop();
+    const slow = await stalledHindsight(vectorBase, context);
+    const timedOut = await run({ relevance: true, realJudge: true, isolated: { base: vectorBase, recallBase: slow.base, timeout: true } });
+    assert.ok(slow.calls > 0, 'QQ 实际发出了被挂起的召回请求');
+    assert.equal(timedOut.asked, 0);
+    assert.doesNotMatch(timedOut.prompts[0]!, /中性灰卡|布料长期曝光|冰箱/u);
+    assert.deepEqual(timedOut.sent, ['合成回复']);
+    console.log(JSON.stringify({ surface: 'QQ', reply: hit.sent[0], timeoutReply: timedOut.sent[0] }));
 });

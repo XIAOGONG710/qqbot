@@ -2390,3 +2390,50 @@ test('J 笔记经验跨端复用，新增证据只改对应场景', async () => 
         if (prior === undefined) delete process.env.QQBOT_NOTEBOOK_LEARNING; else process.env.QQBOT_NOTEBOOK_LEARNING = prior;
     }
 });
+
+const isolatedVectorBase = process.env.QQBOT_DRILL_VECTOR_URL;
+test('I 隔离 Hindsight 向量：DSH 私聊候选筛选和超时回复', { skip: !isolatedVectorBase }, async context => {
+    assert.ok(isolatedVectorBase);
+    assert.ok(process.env.QQBOT_LLM_API_KEY, '模型网关密钥未配置');
+    const { seedVectorBank, stalledHindsight, vectorQuery, vectorModel } = await import('./fixtures/hindsight-vector.ts');
+    const { chatCompletion } = await import('../src/language/llm.ts');
+    const bank = 'vector-dsh-owner';
+    await seedVectorBank(isolatedVectorBase, bank);
+    const prior = process.env.QQBOT_MEMORY_RELEVANCE;
+    process.env.QQBOT_MEMORY_RELEVANCE = '1';
+    const step = async (baseUrl: string) => {
+        const app = boot({ baseUrl, prefix: 'vector-dsh', ownerBankFile: ownerFile({ ownerBank: bank, commonBank: 'vector-dsh-common' }) });
+        let reply: string | undefined;
+        await app.handlers['agent/pre-step']!({ messages: [{ role: 'user', content: vectorQuery }] }, async () => {
+            const prompt = app.contexts.map(entry => entry.text()).join('\n');
+            assert.doesNotMatch(prompt, /布料长期曝光|冰箱/u);
+            if (baseUrl === isolatedVectorBase) {
+                assert.match(prompt, /中性灰卡/u);
+                const memory = prompt.split('\n').find(line => line.includes('中性灰卡'))!;
+                reply = await chatCompletion({ ...vectorModel, apiKey: process.env.QQBOT_LLM_API_KEY!, timeoutMs: 5000 }, [
+                    { role: 'system', content: '根据提供的记录用一句话回答，请保留器材名称。' },
+                    { role: 'user', content: `${vectorQuery}\n记录：${memory}` },
+                ]);
+            } else {
+                assert.doesNotMatch(prompt, /中性灰卡/u);
+                reply = '这一轮没想起来，可以接着聊。';
+            }
+        });
+        assert.ok(reply, '隔离 DSH 应继续到生成入口');
+        return { reply, log: app.text('plugin.log') };
+    };
+    try {
+        const normal = await step(isolatedVectorBase);
+        assert.match(normal.reply, /中性灰卡/u);
+        assert.doesNotMatch(normal.reply, /布料|冰箱/u);
+        assert.match(normal.log, /记忆相关性：候选 3 条，留 1 条/u);
+        const stalled = await stalledHindsight(isolatedVectorBase, context);
+        const slow = await step(stalled.base);
+        assert.ok(stalled.calls > 0, 'DSH 实际发出了被挂起的召回请求');
+        assert.match(slow.reply, /可以接着聊/u);
+        assert.doesNotMatch(slow.log, /记忆相关性：候选/u);
+        console.log(JSON.stringify({ surface: 'DSH', reply: normal.reply, timeoutReply: slow.reply }));
+    } finally {
+        if (prior === undefined) delete process.env.QQBOT_MEMORY_RELEVANCE; else process.env.QQBOT_MEMORY_RELEVANCE = prior;
+    }
+});
