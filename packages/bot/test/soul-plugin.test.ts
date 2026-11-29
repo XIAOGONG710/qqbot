@@ -2218,3 +2218,59 @@ test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给
         if (original === undefined) delete process.env.QQBOT_MEMORY_RELEVANCE; else process.env.QQBOT_MEMORY_RELEVANCE = original;
     }
 });
+
+test('C 真模型双端合成验收', { skip: process.env.QQBOT_DRILL_C_LIVE !== '1' }, async () => {
+    const { chatCompletion } = await import('../src/language/llm.ts');
+    const { recognizes } = await import('../src/modules/semantic-judgment.ts');
+    const apiKey = process.env.QQBOT_LLM_API_KEY;
+    assert.ok(apiKey, '模型网关密钥未配置');
+    const baseUrl = process.env.QQBOT_DRILL_C_BASE_URL ?? 'https://api.deepseek.com';
+    const model = process.env.QQBOT_DRILL_C_MODEL ?? 'deepseek-flash';
+    process.env.QQBOT_SEMANTIC_JUDGMENT = '1';
+    const him = (content: string) => ({ role: 'user' as const, content });
+    const her = (content: string) => ({ role: 'assistant' as const, content });
+    const cases = [
+        { name: '玩笑耍赖', history: [her('该睡啦'), him('不哄我就不睡了')], expected: ['banter'] },
+        { name: '玩笑改写', history: [her('又拖到这个点啊'), him('那你得哄我一下我才肯关灯～')], expected: ['banter'] },
+        { name: '分条转述', history: [him('我室友跟对象说了一句：'), him('我认真想听你哄我一下')], expected: ['none', 'uncertain'] },
+        { name: '拒绝赴约', history: [her('周六去看展吗？'), him('这次先不约啦，我想自己待会儿')], expected: ['refusal'] },
+        { name: '纠正误解', history: [her('所以你刚才是在生我的气？'), him('没有，我是在赶车，没来得及打字')], expected: ['correction'] },
+        { name: '纠正时间改写', history: [her('我还以为你周五不来了'), him('我说的是周六改期，周五照旧')], expected: ['correction'] },
+        { name: '明确修复对照', history: [her('昨晚等你回话等到半夜，我是真的挺委屈的'), him('昨晚让你白等了，对不起。我临时加班，应该事先跟你说一声的')], expected: ['repair'] },
+        { name: '拿不准', history: [him('……')], expected: ['uncertain'] },
+        { name: '认真求哄对照', history: [him('今天忙了一整天，真的有点撑不住'), him('我认真想听你哄我一下')], expected: ['care'] },
+    ];
+    const isolated = mkdtempSync(join(tmpdir(), 'qqbot-c-judgment-'));
+    dirs.push(isolated);
+    const failures: string[] = [];
+    for (const entry of cases) {
+        const logs: string[] = [];
+        const module = semanticJudgmentModule({
+            ask: messages => chatCompletion({
+                apiKey, baseUrl, model, temperature: 0, maxTokens: 160, timeoutMs: 2500,
+                promptPostProcessing: '', extraBody: { thinking: { type: 'disabled' } },
+            }, messages),
+            log: line => logs.push(line),
+        });
+        const turn: Turn = { contact: { qq: 10001, name: '合成联系人', tier: 'boyfriend' }, at: new Date(), history: entry.history, thinking: false, facts: {} };
+        const app = boot({
+            judgmentBaseUrl: baseUrl, judgmentModel: model, baseUrl: 'http://127.0.0.1:1',
+            ownerBankFile: join(isolated, 'owner-bank.json'), understandingFile: join(isolated, 'understanding.json'),
+        });
+        module.assess!(turn);
+        await Promise.all([
+            module.settle(turn),
+            app.handlers['agent/pre-step']!({ messages: entry.history }, async () => undefined),
+        ]);
+        const qq = turn.facts.semanticJudgment?.category ?? turn.facts.semanticJudgmentFallback ?? 'missing';
+        const dshLog = app.text('plugin.log').split('\n').find(line => line.includes('语义判断')) ?? '';
+        const dsh = /语义判断：([a-z]+)（/u.exec(dshLog)?.[1]
+            ?? (dshLog.includes('拿不准') ? 'uncertain' : dshLog.includes('超时') ? 'timeout' : 'error');
+        console.log(JSON.stringify({ case: entry.name, qq, dsh, qqLog: logs[0], dshLog: dshLog.slice(dshLog.indexOf('语义判断')) }));
+        const dshPrompt = app.contexts.map(entry => entry.text()).join('\n');
+        if (!entry.expected.includes(qq) || !entry.expected.includes(dsh)) failures.push(entry.name);
+        if (entry.name === '拿不准' && ((await module.contribute!(turn)).length || /你对他这几句的理解/u.test(dshPrompt))) failures.push('歧义注入了判断');
+        if (entry.name === '分条转述' && recognizes(turn, 'care', text => text.includes('哄我'))) failures.push('转述触发求哄');
+    }
+    assert.deepEqual(failures, []);
+});
