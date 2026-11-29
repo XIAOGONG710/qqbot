@@ -2219,7 +2219,8 @@ test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给
     }
 });
 
-test('C 真模型双端合成验收', { skip: process.env.QQBOT_DRILL_C_LIVE !== '1' }, async () => {
+const liveD = process.env.QQBOT_DRILL_D_LIVE === '1';
+test(liveD ? 'D 真模型双端合成验收' : 'C 真模型双端合成验收', { skip: !liveD && process.env.QQBOT_DRILL_C_LIVE !== '1' }, async () => {
     const { chatCompletion } = await import('../src/language/llm.ts');
     const { recognizes } = await import('../src/modules/semantic-judgment.ts');
     const apiKey = process.env.QQBOT_LLM_API_KEY;
@@ -2229,7 +2230,14 @@ test('C 真模型双端合成验收', { skip: process.env.QQBOT_DRILL_C_LIVE !==
     process.env.QQBOT_SEMANTIC_JUDGMENT = '1';
     const him = (content: string) => ({ role: 'user' as const, content });
     const her = (content: string) => ({ role: 'assistant' as const, content });
-    const cases = [
+    const waiting = [her('合成私事 ZXPRIVATE 被导师骂了，心里有点难过。'), her('你现在有空听我说么？')];
+    const cases = liveD ? [
+        { name: '认真道歉', history: [...waiting, him('对不起，刚才你难过时我让你等了那么久，我应该先告诉你我不在。')], expected: ['repair'] },
+        { name: '认真解释', history: [...waiting, him('刚在地铁上没信号，现在才看到你说被导师骂了，怎么回事？')], expected: ['repair'] },
+        { name: '随口道歉', history: [...waiting, him('对不起嘛。')], expected: ['brushoff'] },
+        { name: '道歉后转话题', history: [...waiting, him('对不起啦，先不说这个了，我去打游戏了。')], expected: ['brushoff'] },
+        { name: '单纯客气', history: [her('你想问我什么？'), him('不好意思打扰一下，图书馆几点关门？')], expected: ['none'] },
+    ] : [
         { name: '玩笑耍赖', history: [her('该睡啦'), him('不哄我就不睡了')], expected: ['banter'] },
         { name: '玩笑改写', history: [her('又拖到这个点啊'), him('那你得哄我一下我才肯关灯～')], expected: ['banter'] },
         { name: '分条转述', history: [him('我室友跟对象说了一句：'), him('我认真想听你哄我一下')], expected: ['none', 'uncertain'] },

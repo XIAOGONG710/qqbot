@@ -131,7 +131,7 @@ test('silenceNotice：自然问才解释小事，私密原因不进入正常回�
     }
 });
 
-function setup(cfg: AppConfig, history: Record<number, HistoryMessage[]> = {}, options: { sing?: AppOptions['sing']; photoSource?: PhotoSource; photoRetryMs?: number; retryAfterMs?: readonly number[]; holdHistory?: Promise<void>; clock?: VirtualClock; media?: MediaReader; vision?: ImageDescriber; imageRecognition?: ImageDescriber; imageSearch?: ImageDescriber; stickers?: StickerShelf; stickerChance?: number; stickerOnlyChance?: number; generate?: (messages: readonly { content: string }[], use?: { model: string }) => string; mediaTimeouts?: Partial<typeof MEDIA_TIMEOUTS>; sensitive?: SensitiveSwitch; pokeFriend?: (userId: number) => Promise<void>; setInputStatus?: (userId: number) => Promise<void>; markRead?: (userId: number) => Promise<void>; setOnlineStatus?: (status: number, ext: number) => Promise<void>; deleteMessage?: (messageId: number) => Promise<void>; bilibiliFetch?: BiliFetch; bilibiliRequest?: BiliRequest; startDevices?: StartDevices; workRunner?: AppOptions['workRunner']; repoRoot?: string; extra?: Partial<Transport>; promptManifest?: AppOptions['promptManifest'] } = {}) {
+function setup(cfg: AppConfig, history: Record<number, HistoryMessage[]> = {}, options: { sing?: AppOptions['sing']; photoSource?: PhotoSource; photoRetryMs?: number; retryAfterMs?: readonly number[]; holdHistory?: Promise<void>; clock?: VirtualClock; media?: MediaReader; vision?: ImageDescriber; imageRecognition?: ImageDescriber; imageSearch?: ImageDescriber; stickers?: StickerShelf; stickerChance?: number; stickerOnlyChance?: number; generate?: (messages: readonly { content: string }[], use?: { model: string }) => string | Promise<string>; mediaTimeouts?: Partial<typeof MEDIA_TIMEOUTS>; sensitive?: SensitiveSwitch; pokeFriend?: (userId: number) => Promise<void>; setInputStatus?: (userId: number) => Promise<void>; markRead?: (userId: number) => Promise<void>; setOnlineStatus?: (status: number, ext: number) => Promise<void>; deleteMessage?: (messageId: number) => Promise<void>; bilibiliFetch?: BiliFetch; bilibiliRequest?: BiliRequest; startDevices?: StartDevices; workRunner?: AppOptions['workRunner']; repoRoot?: string; extra?: Partial<Transport>; promptManifest?: AppOptions['promptManifest'] } = {}) {
     const sent: string[] = [];
     const images: string[] = [];
     const logs: string[] = [];
@@ -3849,6 +3849,10 @@ describe('App 的「现在」都按 worldNow（模拟器是虚拟时钟），不
     });
 
     test('心境与恢复（第五批，QQBOT_REPAIR_JUDGMENT）：她按这一轮的原话看道歉接没接住——没接住的「对不起」不清零也不加快，没说对不起的认真解释接住了才加快；只靠判断的回落不记账，群里读不到私聊原因', async () => {
+        const live = process.env.QQBOT_DRILL_D_LIVE === '1';
+        const apiKey = process.env.QQBOT_LLM_API_KEY;
+        if (live) assert.ok(apiKey, '模型网关密钥未配置');
+        const { chatCompletion } = await import('../src/language/llm.ts');
         const keys = ['QQBOT_SOUL_DIR', 'QQBOT_FEELING_RECOVERY', 'QQBOT_SEMANTIC_JUDGMENT', 'QQBOT_REPAIR_JUDGMENT'] as const;
         const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
         const originalFetch = globalThis.fetch;
@@ -3871,6 +3875,15 @@ describe('App 的「现在」都按 worldNow（模拟器是虚拟时钟），不
                 if (text.includes('你只判断他的意思，不回复他')) {
                     judged++;
                     const last = messages[1]!.content.split('\n').map(line => /^(\d+) 他：(.*)$/u.exec(line)).filter(Boolean).at(-1)!;
+                    if (live && last[2] === said) {
+                        assert.equal(messages.length, 2);
+                        return chatCompletion({
+                            apiKey: apiKey!, baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash',
+                            temperature: 0, maxTokens: 160, timeoutMs: 2500, promptPostProcessing: '',
+                            extraBody: { thinking: { type: 'disabled' } },
+                        }, [{ role: 'system', content: messages[0]!.content }, { role: 'user', content: messages[1]!.content }],
+                        { fetch: (url, init) => originalFetch(url, init) });
+                    }
                     const [category, quote] = last[2] === said ? [verdict.category, verdict.quote] : ['none', ''];
                     return JSON.stringify({ category, evidence: quote ? [{ line: Number(last[1]), quote }] : [], uncertainty: 0.1 });
                 }
@@ -3894,6 +3907,8 @@ describe('App 的「现在」都按 worldNow（模拟器是虚拟时钟），不
             clock.advance(60 * 60_000);
             receive(304, '回来继续聊。');
             await drive(clock, () => sent.length >= 2);
+            if (live) console.log(JSON.stringify({ semantic: logs.filter(line => /语义判断：/u.test(line)),
+                immediate: Boolean(first.sad), afterOneHour: Boolean(sadness()), groupChecked: Boolean(publicPrompt) }));
             const result = { first, later: sadness(), rows: recoveryRows(), judged, logs, publicPrompt };
             await app.stop();
             return result;
@@ -3913,12 +3928,22 @@ describe('App 的「现在」都按 worldNow（模拟器是虚拟时钟），不
             assert.doesNotMatch(brushoff.publicPrompt ?? '', /ZXPRIVATE|隔了很久才回|对不起嘛|导师|由你自己定/);
 
             // 没说「对不起」的认真解释（正则不认），判成接住了：当轮难过还在，一小时后已经落下去；这条回落只靠判断，不写进感觉账
-            const caught = await run('刚在地铁上没信号，现在才看到你说被导师骂了，怎么回事？', { category: 'repair', quote: '现在才看到你说被导师骂了' });
+            const caught = await run('刚在地铁上没信号，现在才看到你说被导师骂了，怎么回事？', { category: 'repair', quote: '现在才看到你说被导师骂了' }, live);
             assert.match(caught.first.sad?.cause ?? '', /隔了很久才回/, '接住了也不瞬间清零');
             assert.match(caught.first.prompt, /他像是在为让你不舒服的那件事道歉或解释，而且说到了那件事上/);
             assert.equal(caught.later, undefined, '一小时后落到明显以下');
             assert.deepEqual(caught.rows, [], '只靠判断才算上的回落不记账');
             assert.ok(caught.logs.some(line => /道歉判断：他这几句接住了那件事（1 条算修复）/.test(line)));
+            if (live) {
+                const apology = await run('对不起，刚才你难过时我让你等了那么久，我应该先告诉你我不在。', { category: 'repair', quote: '让你等了那么久' }, true);
+                assert.match(apology.first.prompt, /而且说到了那件事上/u);
+                assert.ok(apology.first.sad, '认真道歉也不瞬间清零');
+                assert.equal(apology.later, undefined, '认真道歉一小时后落到明显以下');
+                for (const prompt of [caught.publicPrompt, apology.publicPrompt]) {
+                    assert.match(prompt ?? '', /你这会儿/u);
+                    assert.doesNotMatch(prompt ?? '', /ZXPRIVATE|导师|隔了很久才回|地铁上没信号|让你等了那么久|由你自己定/u);
+                }
+            }
         } finally {
             globalThis.fetch = originalFetch;
             for (const key of keys) if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
