@@ -32,3 +32,9 @@
 
 ## 撞车速查（旧 checkout，仅备查，勿当真相源）
 - 旧 `qqbot-dsh-control`（HEAD f856baaf，git 损坏落后）：0340=stateTypo、0341=memory_keep。这两个机制在新 main 里编号不同或形态不同，按机制名查，勿按编号。
+
+## 怎么判断一份 ADR 还算不算数
+
+1. 先看 [MAP.md](MAP.md) 的「状态可信度」列，带 ❗ 的都是过期状态，别按它下结论；
+2. 以「开关（线上）」那一列为准——它来自 `features.ts` + 最新线上快照；
+3. 在 [RETIRED.md](RETIRED.md) 里的机制别照着改，代码已经不在 `main`。
