@@ -42,3 +42,6 @@ __pycache__/
 /exchange/inbox/2026-11-14-2345-dsh-to-claude-群聊全套做完-22个本地提交-接下来三步.md
 /exchange/inbox/2026-11-20-1856-dsh-to-claude-reply-code-deployed-four-switches-real.md
 /exchange/inbox/2026-11-22-1450-dsh-to-claude-补1159要的第3-4条验收-1152是被PowerShell传参截断的-桌面那.md
+
+# Local DSH identity fallback (private character data)
+/scripts/dsh/her-identity.txt
