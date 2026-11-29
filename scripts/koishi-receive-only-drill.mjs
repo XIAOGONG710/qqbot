@@ -2,7 +2,7 @@
 // --quality loads the project plugin with a fake OneBot and a temporary data directory.
 // QQBOT_DRILL_DSH_BIN and QQBOT_DRILL_DESKTOP_EXE add the installed DSH execution and desktop host.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -13,14 +13,13 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { WebSocket, WebSocketServer } from 'ws';
-import { apply, Config, napcatReconnect } from '../packages/koishi-plugin-qqbot/src/index.ts';
+import { createKoishi, stopKoishi } from './koishi-drill-host.mjs';
 import { createNapCatReader } from '../dsh-plugins/dsh-qqbot-services/chat.js';
 import { setWorkMode } from '../packages/bot/src/platform/work-mode.ts';
 import { focusCheckpoint } from '../dsh-plugins/dsh-linmengyao-memory/focus-checkpoints.mjs';
 import { verifyDesktopMemory } from './dsh-desktop-memory-drill.mjs';
 
 const require = createRequire(import.meta.url);
-const { App } = require('koishi');
 const live = process.argv.includes('--live');
 const quality = process.argv.includes('--quality');
 assert.ok(!(quality && live), 'Quality drill requires a fake OneBot');
@@ -37,8 +36,11 @@ await once(server, 'listening');
 const endpoint = `ws://127.0.0.1:${server.address().port}`;
 let koishi;
 let koishiRestarts = 0;
+let koishiColdRestarts = 0;
 const qualityDir = quality ? mkdtempSync(join(tmpdir(), 'qqbot-quality-')) : undefined;
+const workTaskId = 'dsh-synthetic-receipt';
 let modelCalls = 0;
+let workModelCalls = 0;
 let sendCalls = 0;
 let modelServer;
 let resident;
@@ -97,10 +99,16 @@ let qualityConfig;
 if (qualityDir) {
     modelServer = createServer((req, res) => {
         if (req.method !== 'POST' || req.url !== '/v1/chat/completions') { res.writeHead(404).end(); return; }
-        req.resume();
-        modelCalls++;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ choices: [{ message: { content: '我这就给你打电话。PRIVATE-DRILL-SENTINEL' }, finish_reason: 'stop' }] }));
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', chunk => { body += chunk; });
+        req.on('end', () => {
+            modelCalls++;
+            const messages = JSON.parse(body).messages ?? [];
+            if (messages.findLast(message => message.role === 'user')?.content === `继续任务 ${workTaskId}`) workModelCalls++;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ choices: [{ message: { content: '我这就给你打电话。PRIVATE-DRILL-SENTINEL' }, finish_reason: 'stop' }] }));
+        });
     }).listen(0, '127.0.0.1');
     await once(modelServer, 'listening');
     const modelUrl = `http://127.0.0.1:${modelServer.address().port}/v1`;
@@ -121,33 +129,11 @@ if (qualityDir) {
         proactive: 'off', realWorld: false, schedule: false, recalls: true, memory: { enabled: false },
     };
 }
-function createKoishi() {
-    const app = new App();
-    const reconnect = napcatReconnect((callback, delay) => app.setTimeout(callback, delay), async sid => {
-        const bot = app.bots.find(candidate => candidate.sid === sid);
-        if (bot?.status !== 0) return false;
-        counts.retryStarts++;
-        await bot.start();
-        return app.bots.find(candidate => candidate.sid === sid)?.status === 0;
-    }, () => undefined);
-    app.on('login-updated', ({ bot }) => {
-        if (bot.platform !== 'onebot') return;
-        if (bot.status === 1) reconnect.online(bot.sid);
-        else if (bot.status === 0) reconnect.offline(bot.sid);
-    });
-    app.on('message', () => { counts.received++; });
-    app.plugin(require('@koishijs/plugin-http').default);
-    if (qualityConfig) app.plugin({ apply, Config }, qualityConfig);
-    const adapter = app.plugin(require('koishi-plugin-adapter-onebot').OneBotBot, {
-        protocol: 'ws', endpoint, selfId, token, responseTimeout: 1500,
-    });
-    return { app, adapter, reconnect };
-}
-async function stopKoishi({ app, adapter, reconnect }) {
-    reconnect.dispose();
-    adapter.dispose();
-    await app.stop();
-}
+const createHost = () => createKoishi({
+    endpoint, selfId, token, qualityConfig,
+    onMessage: () => { counts.received++; },
+    onRetry: () => { counts.retryStarts++; },
+});
 async function waitFor(predicate, label) {
     const end = Date.now() + (quality ? 45_000 : 18_000);
     while (!await predicate()) {
@@ -164,7 +150,7 @@ async function stopResident() {
 async function verifyWork(socket) {
     const soul = process.env.QQBOT_SOUL_DIR;
     const ledger = join(soul, 'focus-checkpoints.json');
-    const taskId = 'dsh-synthetic-receipt';
+    const taskId = workTaskId;
     process.env.HER_DIR = join(qualityDir, 'resident');
     mkdirSync(soul, { recursive: true });
     focusCheckpoint(ledger, { taskId, action: 'start', operationId: 'fixture-start', next: '核对合成配置' });
@@ -231,25 +217,44 @@ await runCli();`);
     await stopResident();
     await start();
     await stopKoishi(koishi);
+    koishi = undefined;
     await waitFor(() => server.clients.size === 0, 'Previous Koishi connection did not close');
-    koishi = createKoishi();
+    const cold = fork(resolve('scripts/koishi-drill-host.mjs'), ['--isolated-cold-start'], { windowsHide: true });
+    const exited = once(cold, 'exit');
+    let coldOnline = false;
+    cold.on('message', status => {
+        if (status === 'online') coldOnline = true;
+        if (status === 'received') counts.received++;
+    });
+    try {
+        cold.send({ endpoint, selfId, token, qualityConfig });
+        await waitFor(() => coldOnline || cold.exitCode !== null, 'Cold Koishi did not connect');
+        assert.equal(coldOnline, true, 'Cold Koishi exited before connecting');
+        koishiColdRestarts++;
+        const resumedSocket = [...server.clients][0];
+        submit(resumedSocket, 2);
+        submit(resumedSocket, 3);
+        await waitFor(() => counts.received >= 4, 'Koishi did not receive the replay and the new resume request');
+        await sleep(500);
+        assert.equal(readFileSync(calls, 'utf8'), 'run\n');
+        assert.equal(dropped, 1);
+        assert.equal(workReplies.length, 1);
+        assert.equal(workModelCalls, 0, 'Replayed work request fell through to chat generation');
+    } finally {
+        if (cold.connected) cold.disconnect();
+        await exited;
+    }
+    await waitFor(() => server.clients.size === 0, 'Cold Koishi connection did not close');
+    koishi = createHost();
     await koishi.app.start();
     await waitFor(online, 'Recreated Koishi did not connect');
     koishiRestarts++;
-    const resumedSocket = [...server.clients][0];
-    submit(resumedSocket, 2);
-    submit(resumedSocket, 3);
-    await waitFor(() => counts.received >= 4, 'Koishi did not receive the replay and the new resume request');
-    await sleep(500);
-    assert.equal(readFileSync(calls, 'utf8'), 'run\n');
-    assert.equal(dropped, 1);
-    assert.equal(workReplies.length, 1);
     setWorkMode(qualityDir, 20002, 'chat');
     workArmed = false;
 }
 const online = () => koishi.app.bots.find(bot => bot.platform === 'onebot')?.status === 1;
 try {
-    koishi = createKoishi();
+    koishi = createHost();
     await koishi.app.start();
     await waitFor(online, 'Koishi did not connect');
     if (!live) {
@@ -325,7 +330,7 @@ try {
         checkout: execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim(), ...verifiedCounts,
         ...(quality ? { qualityModelCalls: modelCalls, qualitySendCalls: sendCalls - 1 - workReplies.length,
             recallProjectionPassed: true, ...(desktop ? { desktopReopenPassed: true } : {}),
-            ...(work ? { workExecutions: 1, droppedWorkReceipts: 1, koishiRestarts } : {}) } : {}),
+            ...(work ? { workExecutions: 1, droppedWorkReceipts: 1, koishiRestarts, koishiColdRestarts } : {}) } : {}),
         ...(live ? {} : { injectedSendRejected: true }) }));
 } finally {
     if (koishi) await stopKoishi(koishi);
