@@ -52,7 +52,10 @@ function resolveExtra(ref) {
 
 /** 关键词展开：收录的词 → 具体描写；没收录的原样用。 */
 function keyword(group, raw, presets) {
-  const v = String(raw ?? '').trim()
+  // 模型偶尔不按 schema 给字符串（数组 / 对象 / 数字），String() 会把 [object Object]
+  // 或 0 写进生图提示词，模型照着画就跑偏了。非字符串一律当没写。
+  if (typeof raw !== 'string') return null
+  const v = raw.trim()
   if (!v) return null
   const p = findPreset(group, v, presets)
   return p ? { name: p.name, text: p.prompt || p.name, preset: true } : { name: v, text: v, preset: false }
