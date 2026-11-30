@@ -246,11 +246,13 @@ export function findHistory(id) {
   return readHistory(5000).find((e) => e.id === id) || null
 }
 
-/** 记录文件太长时压缩（每个 id 只留一行）。 */
-export function compactHistory(maxEntries = 2000) {
+/** 记录文件太长时压缩（每个 id 只留一行，不丢老记录）。 */
+export function compactHistory() {
   try {
     if (!existsSync(historyPath())) return
-    const all = readHistory(maxEntries).reverse()
+    // 不能传上限：readHistory 按 at 倒序只取前 N 条，用它压缩会把更早的生成记录整段删掉。
+    // 压缩只按 id 去重（同一 id 状态更新用追加写），老记录要留着。
+    const all = readHistory(Infinity).reverse()
     const tmp = `${historyPath()}.tmp-${process.pid}`
     writeFileSync(tmp, all.map((e) => JSON.stringify(e)).join('\n') + (all.length ? '\n' : ''), 'utf8')
     renameSync(tmp, historyPath())
