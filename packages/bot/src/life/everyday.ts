@@ -267,7 +267,12 @@ const unitOf = (text: string): number => {
     return (h >>> 0) / 2 ** 32;
 };
 const startOf = (day: Date) => localDate(day.getFullYear(), day.getMonth(), day.getDate());
-const weekOf = (schedule: Schedule, day: Date) => Math.floor((startOf(day).getTime() - new Date(`${schedule.semester.start}T00:00:00`).getTime()) / (7 * DAY_MS)) + 1;
+/** 学期第几周按 UTC 日历天算：本地零点跨夏令时那一周只有 23 小时，课表和小测会整周错位。 */
+const weekOf = (schedule: Schedule, day: Date) => {
+    const [sy, sm, sd] = schedule.semester.start.split('-').map(Number);
+    const utcDay = (y: number, m: number, d: number) => { const t = new Date(0); t.setUTCFullYear(y, m, d); return t.getTime(); };
+    return Math.floor((utcDay(day.getFullYear(), day.getMonth(), day.getDate()) - utcDay(sy!, sm! - 1, sd!)) / (7 * DAY_MS)) + 1;
+};
 
 /** 小测的一条线涉及的课：卡上课程的 quiz（schedule.yml 的 courses[].quiz）；看不到课名的档位没有 */
 function categoryOf(lesson: ClassToday): Quiz['category'] | undefined {
