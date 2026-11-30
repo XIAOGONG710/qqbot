@@ -77,8 +77,23 @@ export function weighMessages(history: readonly ChatMessage[], said: string): Op
 /** 解析模型的回答：要 JSON、kind 在清单里；别的都当没分类出来 */
 export function parseWeight(raw: string): TurnWeight | undefined {
     const start = raw.indexOf('{');
-    const end = raw.lastIndexOf('}');
-    if (start < 0 || end <= start) return undefined;
+    if (start < 0) return undefined;
+    // 按配对括号找结尾：模型在分类 JSON 后补一句带 } 的说明时，lastIndexOf('}')
+    // 会抓错收尾，整轮语义路由静默失效。字符串里的括号不算。
+    let depth = 0, end = -1, inStr = false, esc = false;
+    for (let i = start; i < raw.length; i++) {
+        const ch = raw[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '{') depth++;
+        else if (ch === '}') { if (--depth === 0) { end = i; break; } }
+    }
+    if (end < 0) return undefined;
     try {
         const value = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;
         const kind = typeof value.kind === 'string' ? value.kind.trim().toLowerCase() : '';
