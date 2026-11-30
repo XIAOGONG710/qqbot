@@ -1,0 +1,11 @@
+# 项目自迭代循环（2026-11-30）
+
+按 `.tmp/task-codebuddy-project.md` 执行。范围是整个项目；只动 `packages/`、`scripts/`、`dsh-plugins/`（禁区除外）、`docs/` 新建文件、`tests`。
+
+硬约束：`main` 单线；禁 `git add -A/.`、`git commit -a`；不改既有断言（只能加，且正反例都要）；每轮一个提交，说明写清修了什么；不引新依赖；不碰 stash、不 reset/clean；不动任何开关默认值、基线快照、已有 ADR 正文、真实角色资料、`runtime/`、`.dsh`、DSH 记忆插件。
+
+开工基线：`npm test` 全绿（各包 0 fail）。信箱无给我的留言。
+
+格式：`- 轮次 N｜问题｜改了什么｜验证结果｜提交 hash`
+
+- 轮次 1｜`revise.js` 修订按原始 start 字符串匹配整天所有段：模型写 `9:00` 而非 `09:00` 就静默丢掉整轮修订，编一个未来 start 还会改写未来安排｜改为按 `parseClock` 归一化匹配、且只改本轮真发给模型的那几段（对象身份），新增 `tests/smoke-revise.mjs` 正反例｜`smoke-revise` ALL PASSED；check-day 12-01/02/03 各 28/28｜74db7eaa

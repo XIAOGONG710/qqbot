@@ -68,15 +68,24 @@ export async function reviseDay(o) {
   const reply = await ask(ctx, cfg, revisePrompt(day, segs, String(facts).slice(0, 1500)), signal)
   const text = typeof reply === 'string' ? reply : reply?.text
   const parsed = extractJson(text)
-  const next = new Map()
+  // 模型偶尔把 "09:00" 写成 "9:00"，或顺手回一段本没发给它的将来段。
+  // 只认本轮真正发给模型的那几段：按分钟数归一化匹配，并且只改那几段的 detail。
+  // 否则格式差一个前导零就静默丢掉整轮修订，编一个将来 start 还会改写未来安排。
+  const segByMinute = new Map()
+  for (const it of segs) {
+    const m = parseClock(it.start)
+    if (Number.isFinite(m) && !segByMinute.has(m)) segByMinute.set(m, it)
+  }
+  const next = new Map() // 段对象 -> 新 detail（用对象身份，绝不误伤没发给模型的段）
   for (const row of Array.isArray(parsed.items) ? parsed.items : []) {
     if (row && typeof row.start === 'string' && typeof row.detail === 'string' && row.detail.trim()) {
-      next.set(row.start, row.detail.trim().slice(0, 120))
+      const seg = segByMinute.get(parseClock(row.start))
+      if (seg) next.set(seg, row.detail.trim().slice(0, 120))
     }
   }
   if (!next.size) return null
 
-  const items = day.items.map((it) => (next.has(it.start) ? { ...it, detail: next.get(it.start) } : it))
+  const items = day.items.map((it) => (next.has(it) ? { ...it, detail: next.get(it) } : it))
   writeDay({ ...day, items, revised: Date.now() })
   return items
 }
