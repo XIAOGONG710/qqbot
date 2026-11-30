@@ -10,6 +10,7 @@ import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
 import { dayFacts, personaText as cardPersona, repoRoot, worldState } from './herfacts.js'
+import { fillDetails, sanitizeItems, sanitizeText, weatherUnknownNow } from './repair.js'
 import { normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { addDays, clock, dateLabel, parseClock, zonedNow } from './time.js'
@@ -118,19 +119,25 @@ export function buildPrompt({ cfg, date, type, hint }) {
   return lines.filter(Boolean).join('\n')
 }
 
-export function parseSchedule(textOut) {
+export function parseSchedule(textOut, date = '') {
   let s = String(textOut ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
   const a = s.indexOf('{')
   const b = s.lastIndexOf('}')
   if (a < 0 || b <= a) throw new Error(`模型没有返回 JSON：${s.slice(0, 120)}`)
   let j
   try { j = JSON.parse(s.slice(a, b + 1)) } catch (e) { throw new Error(`日程 JSON 解析失败：${e.message}`) }
-  const items = normalizeItems(j.items)
+  // 文本层的毛病（禁用词 / 瞎写天气 / 反季穿搭）在 normalizeItems 之前剥干净；
+  // normalizeItems 可能自己补出「睡觉 / 在家休息」段，所以空 detail 在它之后再补。
+  const wx = weatherUnknownNow()
+  const cleaned = sanitizeItems(j.items, date, wx)
+  const normalized = normalizeItems(cleaned)
+  const items = fillDetails(normalized)
   if (items.length < 4) throw new Error('模型给的日程太短了')
   return {
-    title: String(j.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
-    mood: String(j.mood ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
+    title: sanitizeText(String(j.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80), date, wx),
+    mood: sanitizeText(String(j.mood ?? '').replace(/\s+/g, ' ').trim().slice(0, 40), date, wx),
     items,
+    issues: normalized.issues ?? [],
   }
 }
 
@@ -220,7 +227,7 @@ export async function generateDay(o) {
   let day
   try {
     const { text, route } = await askModel(o.ctx, cfg, buildPrompt({ cfg, date: o.date, type, hint }), o.signal)
-    const parsed = parseSchedule(text)
+    const parsed = parseSchedule(text, o.date)
     day = { ...base, ...parsed, items: linkItems(alignMeals(parsed.items, cfg, o.date), cfg, { fill: true }), source: 'llm', model: route }
   } catch (e) {
     if (o.signal && o.signal.aborted) throw e
