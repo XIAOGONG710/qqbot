@@ -20,8 +20,16 @@ function readJson(file) {
   try { return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null } catch { return null }
 }
 
-function systemTimeZone() {
-  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' } catch { return 'UTC' }
+// 日程插件在 config.json 的 timeZone 留空时按 DEFAULT_CONFIG 走 Asia/Shanghai
+// （见 dsh-daily-schedule/lib/store.js 的 timeZoneOf）。这里读的是同一份 config，
+// 必须跟它用同一个时区，否则机器不在中国时会读成另一天的日程文件。
+const SCHEDULE_FALLBACK_TZ = 'Asia/Shanghai'
+export function scheduleTimeZone(cfg) {
+  const tz = typeof cfg?.timeZone === 'string' ? cfg.timeZone.trim() : ''
+  if (tz) {
+    try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return tz } catch { /* 无效时区按默认走 */ }
+  }
+  return SCHEDULE_FALLBACK_TZ
 }
 
 function zonedNow(tz, now) {
@@ -51,7 +59,7 @@ export function currentScheduleItem(now = new Date()) {
   const cfg = readJson(path.join(root, 'config.json'))
   if (!cfg || cfg.enabled === false || cfg.imageStudio === false) return null
   if (cfg.link && cfg.link.outfits === false) return null
-  const { date, minute } = zonedNow(cfg.timeZone || systemTimeZone(), now)
+  const { date, minute } = zonedNow(scheduleTimeZone(cfg), now)
   const day = readJson(path.join(root, 'days', `${date}.json`))
   if (!day || !Array.isArray(day.items)) return null
   const item = day.items.find((it) => {

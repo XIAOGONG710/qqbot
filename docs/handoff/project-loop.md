@@ -9,4 +9,5 @@
 格式：`- 轮次 N｜问题｜改了什么｜验证结果｜提交 hash`
 
 - 轮次 1｜`revise.js` 修订按原始 start 字符串匹配整天所有段：模型写 `9:00` 而非 `09:00` 就静默丢掉整轮修订，编一个未来 start 还会改写未来安排｜改为按 `parseClock` 归一化匹配、且只改本轮真发给模型的那几段（对象身份），新增 `tests/smoke-revise.mjs` 正反例｜`smoke-revise` ALL PASSED；check-day 12-01/02/03 各 28/28｜74db7eaa
-- 轮次 2｜`revise.js` 的 `extractJson` 用 `lastIndexOf('}')` 抓收尾：模型把修订 JSON 截在半截就整轮抛错丢弃，`generate.js` 已有截断捞回而这里没有｜改成从最靠前的 `}` 起逐个试解析（避开尾部说明文字里的 `}`），解析都不成就按分钟扫描捞回已写完整的 item 对象；新增 `tests/smoke-revise-json.mjs` 正反例｜`smoke-revise-json` / `smoke-revise` / `smoke-truncated` 全过｜待提交
+- 轮次 2｜`revise.js` 的 `extractJson` 用 `lastIndexOf('}')` 抓收尾：模型把修订 JSON 截在半截就整轮抛错丢弃，`generate.js` 已有截断捞回而这里没有｜改成从最靠前的 `}` 起逐个试解析（避开尾部说明文字里的 `}`），解析都不成就按分钟扫描捞回已写完整的 item 对象；新增 `tests/smoke-revise-json.mjs` 正反例｜`smoke-revise-json` / `smoke-revise` / `smoke-truncated` 全过｜d817d75b
+- 轮次 3｜`dsh-image-studio/lib/schedule-link.js` 读同一份 config：timeZone 留空时用系统时区，而日程插件留空时按默认值 Asia/Shanghai，机器不在中国时读成另一天的日程、生图穿错衣服｜新增 `scheduleTimeZone(cfg)`（空/无效回退 Asia/Shanghai，与原插件一致），`currentScheduleItem` 一律走它；新增 `tests/smoke-schedule-link.mjs`（设 TZ=UTC，16:30Z 应落到上海 12-02）正反例｜`smoke-schedule-link` ALL PASSED｜afab2e90
