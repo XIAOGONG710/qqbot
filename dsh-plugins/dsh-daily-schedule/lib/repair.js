@@ -154,8 +154,7 @@ export function rewriteDetails(items, date = '', root = repoRoot()) {
   const classes = timetable(root, date)
   return (Array.isArray(items) ? items : []).map((it) => {
     const a = String(it.activity ?? '')
-    const w = whenLabel(it.start)
-    const orig = String(it.detail ?? '').trim()
+        const orig = String(it.detail ?? '').trim()
     // 模型自己写的 detail 一律保留：后处理只补空，不许把好句子换成模板句，
     // 那等于把生成层降级成第二个模板生成器。
     if (orig) return it
@@ -169,22 +168,22 @@ export function rewriteDetails(items, date = '', root = repoRoot()) {
       半睡半醒躺会儿: '半睡半醒躺了一阵',
     }
     let detail
-    if (c) detail = `${w}上${c.fullName || c.name}，在${c.room || '教室'}跟着老师记了几页`
-    else if (/睡觉/.test(a)) detail = `${w}睡下，中间没怎么醒`
-    else if (wake[a]) detail = `${w}${wake[a]}`
-    else if (/洗衣服|收拾桌子/.test(a)) detail = `${w}${a.includes('洗衣服') ? '把衣服洗了晾上' : '把桌子擦干净了'}`
-    else if (/起床|洗漱/.test(a)) detail = `${w}起床洗漱，刚醒还有点迷糊`
-    else if (/吃|饭/.test(a)) detail = `${w}${orig && !/^吃/.test(orig) ? `吃的${orig}` : (orig || `吃了${/早饭/.test(a) ? '早饭' : /晚饭/.test(a) ? '晚饭' : '午饭'}`)}，慢慢吃完`
-    else if (/自习|看书|图书馆/.test(a)) detail = `${w}在图书馆，翻了会儿书，座位靠窗`
-    else if (/作业|写/.test(a)) detail = `${w}写东西，卡在中间那道题`
-    else if (/散步|走走|操场|出去/.test(a)) detail = `${w}出去转了转，校园里挺安静`
-    else if (/回宿舍|路上/.test(a)) detail = `${w}往回走，路上人不多`
-    else if (/追剧|看剧/.test(a)) detail = `${w}接着看剧，看到一半有点走神`
-    else if (/刷手机/.test(a)) detail = `${w}刷了会儿手机，没怎么说话`
-    else if (/打游戏/.test(a)) detail = `${w}开了两局游戏，输赢没放心上`
-    else if (/在宿舍休息|休息/.test(a)) detail = `${w}在宿舍歇着，刷了会儿手机`
-    else if (/洗|收拾/.test(a)) detail = `${w}收拾完，终于闲下来`
-    else detail = `${w}在${it.location || '那儿'}，${a}，没什么特别的事`
+    if (c) detail = `上${c.fullName || c.name}，在${c.room || '教室'}跟着老师记了几页`
+    else if (/睡觉/.test(a)) detail = `睡下，中间没怎么醒`
+    else if (wake[a]) detail = `${wake[a]}`
+    else if (/洗衣服|收拾桌子/.test(a)) detail = `${a.includes('洗衣服') ? '把衣服洗了晾上' : '把桌子擦干净了'}`
+    else if (/起床|洗漱/.test(a)) detail = `起床洗漱，刚醒还有点迷糊`
+    else if (/吃|饭/.test(a)) detail = `${orig && !/^吃/.test(orig) ? `吃的${orig}` : (orig || `吃了${/早饭/.test(a) ? '早饭' : /晚饭/.test(a) ? '晚饭' : '午饭'}`)}，慢慢吃完`
+    else if (/自习|看书|图书馆/.test(a)) detail = `在图书馆，翻了会儿书，座位靠窗`
+    else if (/作业|写/.test(a)) detail = `写东西，卡在中间那道题`
+    else if (/散步|走走|操场|出去/.test(a)) detail = `出去转了转，校园里挺安静`
+    else if (/回宿舍|路上/.test(a)) detail = `往回走，路上人不多`
+    else if (/追剧|看剧/.test(a)) detail = `接着看剧，看到一半有点走神`
+    else if (/刷手机/.test(a)) detail = `刷了会儿手机，没怎么说话`
+    else if (/打游戏/.test(a)) detail = `开了两局游戏，输赢没放心上`
+    else if (/在宿舍休息|休息/.test(a)) detail = `在宿舍歇着，刷了会儿手机`
+    else if (/洗|收拾/.test(a)) detail = `收拾完，终于闲下来`
+    else detail = `在${it.location || '那儿'}，${a}，没什么特别的事`
     return { ...it, detail }
   })
 }
