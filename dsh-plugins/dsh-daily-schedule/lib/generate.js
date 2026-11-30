@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
-import { dayFacts, personaText as cardPersona, repoRoot, timetable, worldState } from './herfacts.js'
+import { dayFacts, personaText as cardPersona, repoRoot, worldState } from './herfacts.js'
 import { ensureSegmentCount, fixLocations, fixShortSegments, insertClasses, makeMood, makeTitle, moodIssue, nameClasses, rewriteDetails, sanitizeItems, sanitizeText, titleIssue, weatherUnknownNow } from './repair.js'
 import { mergeAdjacent, normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
@@ -143,7 +143,6 @@ export function parseSchedule(textOut, date = '') {
   const counted = ensureSegmentCount(shortFixed, date)
   const items = rewriteDetails(fixLocations(counted, date), date)
   if (items.length < 4) throw new Error('模型给的日程太短了')
-  const classes = timetable(repoRoot(), date)
   // 模型给的 title/mood 只要不是周报味的空壳就照用，否则让修复层兜一句。
   const rawTitle = String(j.title ?? '').trim()
   const rawMood = String(j.mood ?? '').trim()
@@ -151,7 +150,7 @@ export function parseSchedule(textOut, date = '') {
   const cleanedTitle = sanitizeText(rawTitle, date, wx)
   const cleanedMood = sanitizeText(rawMood, date, wx)
   const title = titleIssue(cleanedTitle).length ? makeTitle(items, date) : cleanedTitle
-  const mood = moodIssue(cleanedMood).length ? makeMood(classes.length) : cleanedMood
+  const mood = moodIssue(cleanedMood).length ? makeMood(items, date) : cleanedMood
   return {
     title: sanitizeText(title, date, wx),
     mood: sanitizeText(mood, date, wx),

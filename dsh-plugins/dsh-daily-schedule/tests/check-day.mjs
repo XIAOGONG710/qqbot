@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { repoRoot, timetable, worldState } from '../lib/herfacts.js'
+import { moodIssue } from '../lib/repair.js'
 import { parseClock, zonedNow } from '../lib/time.js'
 
 const [, , dateArg = '', fileArg = ''] = process.argv
@@ -351,6 +352,24 @@ check('C2', items.length >= 12 && items.length <= 20, `段数 ${items.length}，
     seen.add(sig)
   }
   check('C23', bad.length === 0, bad.join('；'))
+}
+
+// C24 起：mood「罗列/总结式」判据的正反例。判据只认「时间流水账」和「四项以上列举」，
+// 不许靠逗号数一刀切——上一轮只有反例，判据一路收紧，把好句子也毙了。两条反例 + 四条正例。
+{
+  const isSummary = (s) => moodIssue(s).some((x) => x.includes('并列总结式'))
+  const negatives = [
+    '松散又有点赶，下午犯困，晚上拖着不睡', // 下午、晚上：≥2 分句以时间词开头
+    '困、饿、烦、想睡觉',                     // 四项列举
+  ]
+  const positives = [
+    '腿酸得要死，作业交完人还是虚的，饭也没好好吃', // 三个分句、有具体情绪，只是逗号多
+    '困是真困，作业那事我一直躲着',                 // 两个分句
+    '没睡够，但今天运气还行',                       // 「但今天」不以时间词开头
+    '高数听懵了，晚点得问他',                       // 「晚点」不是时间词表里的词
+  ]
+  negatives.forEach((s, i) => check(`C${24 + i}`, isSummary(s), `反例应判总结式：「${s}」`))
+  positives.forEach((s, i) => check(`C${26 + i}`, !isSummary(s), `正例不应判总结式：「${s}」`))
 }
 
 const failed = results.filter((r) => !r.ok)

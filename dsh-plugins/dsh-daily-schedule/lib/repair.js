@@ -247,26 +247,166 @@ export function rewriteDetails(items, date = '', root = repoRoot()) {
   })
 }
 
-/** C17/C21：标题像她自己给这天起的名——一个具体画面或一句自嘲，不写周报式总结。 */
+/** 同一类日子按日期轮换，连续几天不撞同一句；入口拿不到 date 时按进程内索引轮。 */
+function pickIndex(date, len, key, rot) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(date ?? ''))
+  let idx
+  if (m) {
+    const days = Math.floor(Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000)
+    idx = ((days % len) + len) % len
+  } else {
+    const prev = rot.get(key)
+    idx = prev === undefined ? 0 : (prev + 1) % len
+  }
+  rot.set(key, idx)
+  return idx
+}
+
+/** C17/C21：标题像她自己给这天起的名——一个具体画面或一句自嘲，不写周报式总结。
+ *  每类多备几句、按日期轮换，避免连着几天都是同一个句式。 */
+const TITLE_POOLS = {
+  homework: [
+    '被作业按在桌上写的一天',
+    '赶完那份作业，手还在抖',
+    '对着文档耗了一晚上',
+    '作业凑完，心里还是没底',
+    '交完作业那会儿，手心都是汗',
+  ],
+  sport: [
+    '上完体育课，腿都不是自己的',
+    '打完羽毛球，胳膊抬不起来',
+    '跑完那几圈，回去话都不想说',
+    '一身汗回来，衣服都潮了',
+    '打完球回宿舍，鞋袜子都湿了',
+  ],
+  cat: [
+    '为了楼下那只土豆，多蹲了十分钟',
+    '蹲在台阶上喂猫，手都凉了',
+    '土豆今天吃得香，我拍了半天',
+    '为了那只猫，绕了点远路',
+    '蹲了半天，土豆才肯过来',
+  ],
+  klass: [
+    '被课表牵着走，没敢走神',
+    '高数把我按在桌上听了一节',
+    '课排得满，脑子有点转不动',
+    '坐在阶梯教室，记了几页笔记',
+    '一上午的课，听到脑子发木',
+  ],
+  buy: [
+    '为了两个包子起了个大早',
+    '早起就为食堂那两个肉包',
+    '出门买完东西，回来就懒得动',
+    '为了一口热的，爬起来往食堂走',
+    '为了那口早饭，闹钟响了三遍',
+  ],
+  screen: [
+    '说好早睡，结果刷手机刷到十二点',
+    '躺床上追剧，一集接一集',
+    '手机举到半夜，眼睛都酸了',
+    '追完那集，天已经黑透了',
+    '手机刷到没电，才肯躺下',
+  ],
+  idle: [
+    '今天也没赶上早八，算了',
+    '睡到十点，欠着一份没写的作业',
+    '就这么躺了一天，也没多糟',
+    '什么都没干，倒也清闲',
+    '什么也没排，就这么过了一天',
+  ],
+}
+const TITLE_ROT = new Map()
 export function makeTitle(items, date = '', root = repoRoot()) {
   const list = Array.isArray(items) ? items : []
   const has = (re) => list.some((it) => re.test(String(it?.activity ?? '')))
-  if (has(/作业/)) return '被作业按在桌上写的一天'
-  if (has(/体育|羽毛球|操场|跑/)) return '上完体育课，腿都不是自己的'
-  if (has(/喂猫|土豆/)) return '为了楼下那只土豆，多蹲了十分钟'
-  if (has(/课/)) return '被课表牵着走，没敢走神'
-  if (has(/小卖部|买|包子|早饭/)) return '为了两个包子起了个大早'
-  if (has(/刷手机|追剧|看剧/)) return '说好早睡，结果刷手机刷到十二点'
-  return '今天也没赶上早八，算了'
+  let cat = 'idle'
+  if (has(/作业/)) cat = 'homework'
+  else if (has(/体育|羽毛球|操场|跑/)) cat = 'sport'
+  else if (has(/喂猫|土豆/)) cat = 'cat'
+  else if (has(/课/)) cat = 'klass'
+  else if (has(/小卖部|买|包子|早饭/)) cat = 'buy'
+  else if (has(/刷手机|追剧|看剧/)) cat = 'screen'
+  const pool = TITLE_POOLS[cat]
+  return pool[pickIndex(date, pool.length, cat, TITLE_ROT)]
 }
 
-export function makeMood(classesCount = 0) {
-  return classesCount ? '腿有点酸，不过心里挺踏实' : '懒洋洋的，什么都不太想干'
+/** C22 兜底池：短、不解释、不带总结腔。按当天有什么事挑，同类日子按日期轮换。
+ *  兼容旧调用 makeMood(classesCount)：只传数字时按「有课 / 什么都没有」两类处理。 */
+const MOOD_POOLS = {
+  homework: [
+    '作业压着，别的什么都没心思',
+    '对着文档发了一晚上呆，进度还是那样',
+    '写不完，索性合上电脑躺了会儿',
+    '心里挂着那道题，饭都吃得不香',
+    '写写停停，最后还是硬着头皮交了',
+  ],
+  sport: [
+    '腿有点酸，晚上倒是睡得早',
+    '胳膊抬不起来，动一下就疼',
+    '出了身汗，整个人反倒松了',
+    '跑完那几圈，回来话都不想说',
+    '腿软得下楼梯都慢',
+  ],
+  cat: [
+    '蹲楼下喂了会儿猫，手都凉了',
+    '土豆今天吃得香，我看着也高兴',
+    '拍那几张糊照片，折腾半天',
+    '猫蹭了我裤腿，心情好了一点',
+    '猫没来，蹲了一会儿就回去了',
+  ],
+  klass: [
+    '困得脑子发木，课上还是硬撑着',
+    '腿有点酸，不过心里挺踏实',
+    '第一节就走神，后半截全靠撑',
+    '课排得满，脑子有点转不动',
+    '坐了一天，腰背都僵了',
+  ],
+  out: [
+    '出门了一趟，回来就懒得动了',
+    '外面挺冷，缩着脖子走完全程',
+    '买完东西往回赶，腿有点沉',
+    '就出去转了一圈，也没多兴奋',
+    '出去那趟挺累，回来倒头就睡',
+  ],
+  none: [
+    '懒洋洋的，什么都不太想干',
+    '就这么过完了，也没多糟',
+    '一整天没干嘛，脑子空空的',
+    '躺了一天，连手机都懒得举',
+    '没什么事发生，就这么过去了',
+  ],
+}
+const MOOD_ROT = new Map()
+export function makeMood(arg = 0, date = '') {
+  const list = Array.isArray(arg) ? arg : []
+  const has = (re) => list.some((it) => re.test(String(it?.activity ?? '')))
+  const classesCount = Array.isArray(arg)
+    ? list.filter((it) => /课/.test(String(it?.activity ?? ''))).length
+    : (Number(arg) || 0)
+  let cat = 'none'
+  if (has(/作业/)) cat = 'homework'
+  else if (has(/体育|羽毛球|操场|跑/)) cat = 'sport'
+  else if (has(/喂猫|土豆/)) cat = 'cat'
+  else if (classesCount > 0 || has(/课/)) cat = 'klass'
+  else if (has(/出门|逛|出去|买/)) cat = 'out'
+  const pool = MOOD_POOLS[cat]
+  return pool[pickIndex(date, pool.length, cat, MOOD_ROT)]
 }
 
 // C21/C22：生成层写出周报味的 title / mood 时不采用，交给上面的兜底。
 const TITLE_BANNED = /平平|普通|平凡|又是新的一天|过完的一天|新的一天|开始新一周|新的一周/
-const MOOD_SUMMARY = /[，,][^，,]*[，,]/
+
+// C22：罗列/总结式只认两个特征——时间流水账（≥2 个分句以时间词开头）或四项以上列举。
+// 旧规则「两个逗号就毙」会把「腿酸得要死，作业交完人还是虚的，饭也没好好吃」这种好句子误杀。
+const MOOD_TIME = /^(早上|上午|中午|下午|傍晚|晚上|夜里|凌晨|半夜|今天|明天)/
+const MOOD_SPLIT = /[，,；;、]/
+function isMoodSummary(s) {
+  const parts = String(s ?? '').split(MOOD_SPLIT).map((x) => x.trim()).filter(Boolean)
+  if (parts.length >= 4) return true
+  if (parts.length < 2) return false
+  return parts.filter((p) => MOOD_TIME.test(p)).length >= 2
+}
+
 export function titleIssue(t) {
   const s = String(t ?? '').trim()
   const bad = []
@@ -285,7 +425,7 @@ export function moodIssue(m) {
   const bad = []
   const n = [...s].length
   if (n < 6 || n > 30) bad.push(`mood ${n} 字，要求 6–30`)
-  if (MOOD_SUMMARY.test(s)) bad.push(`mood 并列总结式：「${s}」`)
+  if (isMoodSummary(s)) bad.push(`mood 并列总结式：「${s}」`)
   return bad
 }
 
