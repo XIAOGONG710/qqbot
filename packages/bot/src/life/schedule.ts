@@ -135,7 +135,16 @@ export function herDay(schedule: Schedule, now: Date): Date {
 
 /** 某一天要上的课，按开始时间排好 */
 export function classesOn(schedule: Schedule, day: Date): { lessons: ClassToday[]; outsideSemester: boolean } {
-    const week = Math.floor((startOfDay(day).getTime() - parseDate(schedule.semester.start).getTime()) / (7 * DAY_MS)) + 1;
+    // 学期第几周按日历天算，不用本地零点的毫秒差：跨夏令时那一周本地只有 23 小时，
+    // 除 7*DAY_MS 会少算一周，课表整周消失（和日程插件的 semesterWeek 同一个坑）。
+    const [sy, sm, sd] = schedule.semester.start.split('-').map(Number);
+    // Date.UTC 会把 0–99 年当成 1900+，这里用 setUTCFullYear 保住零年的日子。
+    const utcDay = (y: number, m: number, d: number) => {
+        const t = new Date(0); t.setUTCFullYear(y, m, d); return t.getTime();
+    };
+    const dayUtc = utcDay(day.getFullYear(), day.getMonth(), day.getDate());
+    const startUtc = utcDay(sy!, sm! - 1, sd!);
+    const week = Math.floor((dayUtc - startUtc) / (7 * DAY_MS)) + 1;
     const outsideSemester = week < 1 || week > schedule.semester.weeks;
     if (outsideSemester || holidayOn(schedule, day)) return { lessons: [], outsideSemester };
     const makeup = schedule.makeups.find(m => m.date === formatDate(day));
