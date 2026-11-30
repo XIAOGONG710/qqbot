@@ -1,9 +1,9 @@
 {
-  "name": "dsh-linmengyao-schedule",
-  "version": "0.1.0",
+  "name": "dsh-daily-schedule",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "林梦瑶的每日日程：每晚按她自己的卡和世界账生成第二天的全天日程（课、饭点、约好的事照账写，空档才自己排），联动生图工作室给每段配穿搭和场景，把日期、时间、此刻在做什么注入对话。改自 aa1355721445-lgtm/dsh-daily-schedule（MIT）。",
+  "description": "每日日程（改造版）：每晚按角色自己的卡和世界账生成第二天的全天日程，课、饭点、约好的事照账写，空档才自己排，联动生图工作室给每段配穿搭和场景，把日期、时间、此刻在做什么注入对话。原版 aa1355721445-lgtm/dsh-daily-schedule（MIT），本仓库在其上改造，改动见 README「我们改的地方」。",
   "keywords": [
     "dsh",
     "dsh-plugin",
