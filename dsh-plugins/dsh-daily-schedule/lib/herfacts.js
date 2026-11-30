@@ -138,7 +138,11 @@ export function timetable(root, date) {
         .filter((c) => Number(c.day) === day && (!start || weekHit(c.weeks, week)))
         .map((c) => {
             const [from, to] = periods[c.slot] ?? []
-            return { name: c.name, slot: c.slot, room: c.room ?? '', from, to }
+            // 日程 activity 要 ≤14 字（buildPrompt 自己也是这么要求的）。极长的课名放不进
+            // activity，这里给一个可用的短名；完整课名留在 fullName，写进 detail 不丢信息。
+            const chars = [...String(c.name ?? '')]
+            const name = chars.length > 12 ? chars.slice(0, 12).join('') : String(c.name ?? '')
+            return { name, fullName: String(c.name ?? ''), slot: c.slot, room: c.room ?? '', from, to }
         })
         .filter((c) => c.from && c.to)
         .sort((a, b) => a.from.localeCompare(b.from))
@@ -183,7 +187,7 @@ export function dayFacts(root, date) {
 
     const classes = timetable(root, date)
     if (classes.length) {
-        lines.push(`- 课：${classes.map((c) => `${c.slot} 节 ${c.from}–${c.to} ${c.name}${c.room ? `（${c.room}）` : ''}`).join('；')}`)
+        lines.push(`- 课：${classes.map((c) => `${c.slot} 节 ${c.from}–${c.to} ${c.fullName || c.name}${c.room ? `（${c.room}）` : ''}`).join('；')}`)
     } else {
         lines.push('- 课：这天没课')
     }

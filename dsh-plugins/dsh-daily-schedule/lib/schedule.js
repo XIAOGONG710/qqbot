@@ -36,7 +36,37 @@ function cleanItem(raw) {
   return item
 }
 
-const SLEEP = { activity: '睡觉', location: '家', detail: '' }
+const SLEEP = { activity: '睡觉', location: '宿舍', detail: '' }
+
+/**
+ * 相邻两段 activity 与 location 完全相同的并成一段（C13）。
+ * 同一件事连着切两段不是「细分」，是同一段被挤出来两次；合并后时长、覆盖不变。
+ * 操作范围是内部分钟数组，issues 用来记录被合并的段。
+ */
+function mergeMinuteItems(arr, issues = []) {
+  const merged = []
+  for (const it of arr) {
+    const prev = merged[merged.length - 1]
+    if (prev && prev.activity === it.activity && prev.location === it.location) {
+      prev.e = it.e
+      if (!prev.detail && it.detail) prev.detail = it.detail
+      issues.push(`合并相邻重复段：${clock(it.s)}–${clock(it.e)} ${it.activity} @${it.location}`)
+    } else {
+      merged.push({ ...it })
+    }
+  }
+  return merged
+}
+
+/** 对已转成 'HH:MM' 的 items 再做一次相邻去重，供处理链末段调用。 */
+export function mergeAdjacent(items) {
+  const arr = (Array.isArray(items) ? items : []).map((it) => {
+    const { start, end, ...rest } = it ?? {}
+    return { s: parseClock(start), e: parseClock(end), ...rest }
+  }).filter((x) => x.s !== null && x.e !== null && x.e > x.s)
+  arr.sort((a, b) => a.s - b.s || a.e - b.e)
+  return mergeMinuteItems(arr).map(({ s, e, ...rest }) => ({ start: clock(s), end: clock(e), ...rest }))
+}
 
 /**
  * 排序、去重叠、补空档，保证覆盖 00:00–24:00。返回 'HH:MM' 形式的数组。
@@ -80,8 +110,8 @@ export function normalizeItems(list) {
     return result
   }
   if (out.length === 0) {
-    issues.push('没有有效时间段，整天补成「在家」')
-    return finish([{ s: 0, e: 1440, ...SLEEP, activity: '在家' }])
+    issues.push('没有有效时间段，整天补成「在宿舍」')
+    return finish([{ s: 0, e: 1440, ...SLEEP, activity: '在宿舍' }])
   }
   if (out[0].s > 0) {
     issues.push(`断口：00:00–${clock(out[0].s)} 空着，补了睡觉`)
@@ -89,14 +119,14 @@ export function normalizeItems(list) {
   }
   const last = out[out.length - 1]
   if (last.e < 1380) {
-    issues.push(`断口：${clock(last.e)}–23:00 空着，补了「在家休息」`)
-    out.push({ s: last.e, e: 1380, activity: '在家休息', location: '家', detail: '' })
+    issues.push(`断口：${clock(last.e)}–23:00 空着，补了「在宿舍休息」`)
+    out.push({ s: last.e, e: 1380, activity: '在宿舍休息', location: '宿舍', detail: '' })
   }
   if (out[out.length - 1].e < 1440) {
     issues.push(`断口：${clock(out[out.length - 1].e)}–24:00 空着，补了睡觉`)
     out.push({ s: out[out.length - 1].e, e: 1440, ...SLEEP })
   }
-  return finish(out)
+  return finish(mergeMinuteItems(out, issues))
 }
 
 export function findItem(day, minute) {

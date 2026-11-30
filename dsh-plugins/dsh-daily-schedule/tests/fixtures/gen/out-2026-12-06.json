@@ -1,91 +1,91 @@
 {
   "date": "2026-12-06",
-  "title": "里闲散的一天",
-  "mood": "懒洋洋",
+  "title": "起床、收拾桌子，这天过得挺松快",
+  "mood": "松快，懒洋洋的挺舒服",
   "items": [
     {
       "start": "00:00",
-      "end": "02:30",
+      "end": "07:00",
       "activity": "睡觉",
       "location": "宿舍",
-      "detail": "睡得挺沉，中间没醒"
+      "detail": "半夜12点睡下，中间没怎么醒"
     },
     {
-      "start": "02:30",
-      "end": "05:00",
-      "activity": "睡觉",
+      "start": "07:00",
+      "end": "08:00",
+      "activity": "翻身没起来",
       "location": "宿舍",
-      "detail": "睡得挺沉，中间没醒"
+      "detail": "早上7点翻了个身又眯了会儿"
     },
     {
-      "start": "05:00",
-      "end": "07:30",
-      "activity": "睡觉",
+      "start": "08:00",
+      "end": "09:00",
+      "activity": "醒了躺会儿",
       "location": "宿舍",
-      "detail": "睡得挺沉，中间没醒"
+      "detail": "早上8点醒了没马上起，躺着发了会儿呆"
     },
     {
-      "start": "07:30",
+      "start": "09:00",
       "end": "10:00",
-      "activity": "睡觉",
+      "activity": "赖床收拾",
       "location": "宿舍",
-      "detail": "睡得挺沉，中间没醒"
+      "detail": "早上9点收拾了一下才从床上起来"
     },
     {
       "start": "10:00",
       "end": "11:00",
       "activity": "起床、收拾桌子",
       "location": "宿舍",
-      "detail": "刚醒，还有点迷糊"
+      "detail": "早上10点把桌子擦干净了"
     },
     {
       "start": "11:00",
       "end": "12:30",
       "activity": "刷手机",
       "location": "宿舍",
-      "detail": "正在刷手机，没什么特别的事"
+      "detail": "早上11点刷了会儿手机，没怎么说话"
     },
     {
       "start": "12:30",
       "end": "13:30",
       "activity": "吃午饭",
       "location": "食堂",
-      "detail": "吃得挺香，慢慢吃完了"
+      "detail": "中午12点30分吃了午饭，慢慢吃完"
     },
     {
       "start": "13:30",
       "end": "16:00",
       "activity": "看剧",
       "location": "宿舍",
-      "detail": "穿厚卫衣躺着"
+      "detail": "下午1点30分接着看剧，看到一半有点走神"
     },
     {
       "start": "16:00",
       "end": "18:20",
       "activity": "出去走走",
       "location": "校园",
-      "detail": "正在出去走走，没什么特别的事"
+      "detail": "下午4点出去转了转，校园里挺安静"
     },
     {
       "start": "18:20",
       "end": "19:00",
       "activity": "吃晚饭",
       "location": "食堂",
-      "detail": "吃得挺香，慢慢吃完了"
+      "detail": "晚上6点20分吃了晚饭，慢慢吃完"
     },
     {
       "start": "19:00",
       "end": "23:30",
       "activity": "刷手机",
       "location": "宿舍",
-      "detail": "正在刷手机，没什么特别的事"
+      "detail": "晚上7点刷了会儿手机，没怎么说话"
     },
     {
       "start": "23:30",
       "end": "24:00",
       "activity": "睡觉",
-      "location": "家",
-      "detail": "睡得挺沉，中间没醒"
+      "location": "宿舍",
+      "detail": "晚上11点30分睡下，中间没怎么醒"
     }
   ]
 }

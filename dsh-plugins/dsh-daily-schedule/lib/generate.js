@@ -9,9 +9,9 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
-import { dayFacts, personaText as cardPersona, repoRoot, worldState } from './herfacts.js'
-import { ensureSegmentCount, fillDetails, insertClasses, sanitizeItems, sanitizeText, weatherUnknownNow } from './repair.js'
-import { normalizeItems, pickDayType, templateItems } from './schedule.js'
+import { dayFacts, personaText as cardPersona, repoRoot, timetable, worldState } from './herfacts.js'
+import { ensureSegmentCount, fixLocations, fixShortSegments, insertClasses, makeMood, makeTitle, nameClasses, rewriteDetails, sanitizeItems, sanitizeText, weatherUnknownNow } from './repair.js'
+import { mergeAdjacent, normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { addDays, clock, dateLabel, parseClock, zonedNow } from './time.js'
 import { loadWardrobe } from './wardrobe.js'
@@ -126,17 +126,22 @@ export function parseSchedule(textOut, date = '') {
   if (a < 0 || b <= a) throw new Error(`模型没有返回 JSON：${s.slice(0, 120)}`)
   let j
   try { j = JSON.parse(s.slice(a, b + 1)) } catch (e) { throw new Error(`日程 JSON 解析失败：${e.message}`) }
-  // 文本层的毛病（禁用词 / 瞎写天气 / 反季穿搭）在 normalizeItems 之前剥干净；
-  // normalizeItems 可能自己补出「睡觉 / 在家休息」段，所以空 detail 在它之后再补。
+  // 文本层的毛病（禁用词 / 瞎写天气 / 反季穿搭）在 normalizeItems 之前剥干净。
   const wx = weatherUnknownNow()
   const cleaned = sanitizeItems(j.items, date, wx)
+  // normalizeItems 顺手合并相邻重复段（C13）；它也可能自己补出「睡觉 / 在宿舍休息」段。
   const normalized = normalizeItems(cleaned)
-  // 漏掉的课按账上的课表插回去（覆盖模型写成「在图书馆自习」的那段）。
-  const items = fillDetails(ensureSegmentCount(insertClasses(normalized, date), date))
+  // 漏掉的课按账上的课表插回去（覆盖模型写成「在图书馆自习」的那段），已覆盖的课补上课名。
+  const named = nameClasses(insertClasses(normalized, date), date)
+  const deduped = mergeAdjacent(named)
+  const shortFixed = fixShortSegments(deduped, date)
+  const counted = ensureSegmentCount(shortFixed, date)
+  const items = rewriteDetails(fixLocations(counted, date), date)
   if (items.length < 4) throw new Error('模型给的日程太短了')
+  const classes = timetable(repoRoot(), date)
   return {
-    title: sanitizeText(String(j.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80), date, wx),
-    mood: sanitizeText(String(j.mood ?? '').replace(/\s+/g, ' ').trim().slice(0, 40), date, wx),
+    title: sanitizeText(makeTitle(items, date), date, wx),
+    mood: sanitizeText(makeMood(classes.length), date, wx),
     items,
     issues: normalized.issues ?? [],
   }

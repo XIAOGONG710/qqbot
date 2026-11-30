@@ -213,6 +213,97 @@ check('C2', items.length >= 12 && items.length <= 20, `段数 ${items.length}，
   check('C12', rate >= 0.8 && tooLong === 0, `detail 非空率 ${(rate * 100).toFixed(0)}%（${filled}/${items.length}），超长 activity ${tooLong} 条`)
 }
 
+// C13 不重复：相邻两段 activity 与 location 完全相同 → FAIL。
+// 依据：同一件事连着切成两段不是「细分」，是同一段被挤出来两次（如 08:20–09:40 / 09:40–09:55 都是「在图书馆自习 @图书馆」）。
+{
+  const bad = []
+  for (let i = 1; i < items.length; i++) {
+    if (val(items[i].activity) === val(items[i - 1].activity) && val(items[i].location) === val(items[i - 1].location)) {
+      bad.push(`第 ${i}→${i + 1} 段重复：${val(items[i].activity)} @${val(items[i].location)}`)
+    }
+  }
+  check('C13', bad.length === 0, bad.join('；'))
+}
+
+// C14 段太碎：单段时长 < 15 分钟的全天最多 2 段，且这类段的 activity 必须含
+// 「赶、回、拿、走、洗」之一（过渡动作）。依据：10 分钟的「自习」不是一段生活，是切时间轴切出来的碎片。
+{
+  const short = items.filter((it) => {
+    const [s, e] = times(it)
+    return s !== null && e !== null && e > s && e - s < 15
+  })
+  const bad = []
+  if (short.length > 2) bad.push(`${short.length} 段短于 15 分钟，全天最多 2 段`)
+  const transit = /赶|回|拿|走|洗/
+  for (const it of short) {
+    if (!transit.test(val(it.activity))) bad.push(`${val(it.start)}-${val(it.end)}「${val(it.activity)}」不是过渡动作`)
+  }
+  check('C14', bad.length === 0, bad.join('；'))
+}
+
+// C15 课名：timetable() 给出的每节课，覆盖它的那段 activity 必须包含该课 name。
+// 依据：只写「上课 / 课程」等于没写是哪门课，账上的课名是硬事实。
+{
+  const bad = []
+  for (const c of classes) {
+    const cs = parseClock(c.from)
+    const ce = parseClock(c.to)
+    const hit = items.some((it) => {
+      const [s, e] = times(it)
+      return s !== null && e !== null && s <= cs && e >= ce && val(it.activity).includes(String(c.name))
+    })
+    if (!hit) bad.push(`${c.from}-${c.to} ${c.name} 的覆盖段 activity 没写课名`)
+  }
+  check('C15', bad.length === 0, bad.join('；'))
+}
+
+// C16 地点：周一到周五 location 与 activity 都不许出现「家」（她住校），周六日允许。
+// 依据：账上在学校、住宿舍；工作日写「家」跟住校事实冲突。
+{
+  const wd = new Date(`${date}T00:00:00`).getDay()
+  const workday = wd >= 1 && wd <= 5
+  const bad = []
+  if (workday) {
+    items.forEach((it, i) => {
+      for (const k of ['activity', 'location']) if (/家/.test(val(it[k]))) bad.push(`第 ${i + 1} 段 ${k}="${val(it[k])}"`)
+    })
+  }
+  check('C16', bad.length === 0, bad.join('；'))
+}
+
+// C17 标题：title 长度 ≥6、mood 长度 ≥4，且 title 不是「过完的一天」这类空壳。
+// 依据：标题要用当天最具体的一件事概括，不能拿万能句糊过去。
+{
+  const t = val(day.title)
+  const m = val(day.mood)
+  const shell = /^(.{0,4}的一天|开始新一周|新的一周|又一周|新的一天)$/
+  const bad = []
+  if ([...t].length < 6) bad.push(`title 只有 ${[...t].length} 字`)
+  if ([...m].length < 4) bad.push(`mood 只有 ${[...m].length} 字`)
+  if (shell.test(t)) bad.push(`title 是空壳：「${t}」`)
+  check('C17', bad.length === 0, bad.join('；'))
+}
+
+// C18 detail 不重复：所有 detail 文本里，同一句出现超过 1 次 → FAIL。
+// 依据：detail 要写这一段的状态 / 小插曲；同一句到处糊等于没写。
+{
+  const counts = new Map()
+  for (const it of items) {
+    const d = val(it.detail).trim()
+    if (d) counts.set(d, (counts.get(d) || 0) + 1)
+  }
+  const bad = [...counts].filter(([, n]) => n > 1).map(([d, n]) => `「${d}」×${n}`)
+  check('C18', bad.length === 0, bad.join('；'))
+}
+
+// C19 睡觉地点：所有 activity 含「睡觉」的段，location 必须一致。
+// 依据：一次睡觉不能在两处；末尾补出来的 23:40–24:00 睡觉按通常住处写。
+{
+  const places = new Set()
+  for (const it of items) if (/睡觉/.test(val(it.activity))) places.add(val(it.location))
+  check('C19', places.size <= 1, `睡觉地点不一致：${[...places].join('、')}`)
+}
+
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${date}：${results.length - failed.length}/${results.length} PASS${failed.length ? `，失败：${failed.map((r) => r.id).join(' ')}` : '，全绿'}`)
 process.exit(failed.length ? 1 : 0)
