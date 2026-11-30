@@ -111,9 +111,11 @@ function weekHit(spec, week) {
 
 /** 学期第几周（第 1 周从 semester.start 那天算，7 天一周）。 */
 function semesterWeek(startDate, date) {
-    const start = new Date(`${startDate}T00:00:00`)
-    const d = new Date(`${date}T00:00:00`)
-    const days = Math.floor((d.getTime() - start.getTime()) / 86_400_000)
+    // 一律按 UTC 的日历零点算天数：本地零点跨夏令时那周只有 23 小时，
+    // 拿本地毫秒差除以 86400000 会少算一天，开学后第一周整周错位。
+    const start = new Date(`${startDate}T00:00:00Z`)
+    const d = new Date(`${date}T00:00:00Z`)
+    const days = Math.round((d.getTime() - start.getTime()) / 86_400_000)
     return days < 0 ? 0 : Math.floor(days / 7) + 1
 }
 
