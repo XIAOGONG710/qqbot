@@ -27,3 +27,4 @@
 - 轮次 17｜`packages/bot/src/life/promises.ts` 的 `parsePromises` 同样用 `lastIndexOf('}')`：模型在抽取结果后补带 } 的说明就解析失败，整轮承诺/回答抽取作废、本该记下的事丢了｜改为配对括号扫描，新增 `packages/bot/test/promises-json-review.test.ts` 正反例｜新用例 + `promises.test.ts` 共 26/26 过｜dd6c36d9
 - 轮次 18｜`packages/bot/src/proactive/follow-ups.ts` 的 `parseExtraction` 同样用 `lastIndexOf('}')`：模型在抽取结果后补带 } 的说明就整轮作废，待跟进事项没记下｜改为配对括号扫描，新增 `packages/bot/test/follow-ups-json-review.test.ts` 正反例｜新用例 + `follow-ups.test.ts` 共 17/17 过｜6e97c5aa
 - 轮次 19｜`packages/bot/src/life/her-guesses.ts` 的 `parseGuessDecision` 同样用 `lastIndexOf('}')`：模型在整理结果后补带 } 的说明就抓错收尾，整批「她对他的猜」作废｜改为配对括号扫描，新增 `packages/bot/test/her-guesses-json-review.test.ts` 正反例｜新用例 + `her-guesses.test.ts` 共 16/16 过｜d29be691
+- 轮次 20｜`packages/bot/src/life/open-questions.ts` 的 `parseQuestionsDecision` 同样用 `lastIndexOf('}')`：模型在整理结果后补带 } 的说明就抓错收尾，今晚「想事情」整理作废｜改为配对括号扫描，新增 `packages/bot/test/open-questions-json-review.test.ts` 正反例｜新用例 + `open-questions.test.ts` 共 26/26 过｜6d757966
