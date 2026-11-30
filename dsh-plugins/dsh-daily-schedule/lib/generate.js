@@ -124,13 +124,66 @@ export function buildPrompt({ cfg, date, type, hint }) {
   return lines.filter(Boolean).join('\n')
 }
 
+/**
+ * 模型偶尔把 JSON 截在半截（没有收尾的 }）或留个尾逗号，整日就退回模板。
+ * 捞回已经写完整的 items 段和 title/mood；不足 4 段就不算可用的日程。
+ */
+export function salvageTruncated(text) {
+  const s = String(text ?? '')
+  const a = s.indexOf('{')
+  const itemsAt = /"items"\s*:\s*\[/.exec(s.slice(a < 0 ? 0 : a))
+  if (a < 0 || !itemsAt) return null
+  const head = s.slice(a)
+  let i = itemsAt.index + itemsAt[0].length
+  let depth = 0
+  let start = -1
+  let inStr = false
+  let esc = false
+  const items = []
+  for (; i < head.length; i++) {
+    const ch = head[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+    } else if (ch === '}') {
+      depth--
+      if (depth === 0 && start >= 0) {
+        try {
+          const o = JSON.parse(head.slice(start, i + 1))
+          if (o && typeof o === 'object' && o.start && o.end && o.activity) items.push(o)
+        } catch { /* 半截对象丢掉 */ }
+        start = -1
+      }
+      if (depth < 0) break
+    } else if (ch === ']' && depth === 0) break
+  }
+  if (items.length < 4) return null
+  const grab = (key) => {
+    const m = new RegExp(`"${key}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`).exec(head)
+    if (!m) return ''
+    try { return JSON.parse(m[1]) } catch { return '' }
+  }
+  return { title: grab('title'), mood: grab('mood'), items }
+}
+
 export function parseSchedule(textOut, date = '') {
   let s = String(textOut ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
   const a = s.indexOf('{')
   const b = s.lastIndexOf('}')
-  if (a < 0 || b <= a) throw new Error(`模型没有返回 JSON：${s.slice(0, 120)}`)
+  if (a < 0) throw new Error(`模型没有返回 JSON：${s.slice(0, 120)}`)
   let j
-  try { j = JSON.parse(s.slice(a, b + 1)) } catch (e) { throw new Error(`日程 JSON 解析失败：${e.message}`) }
+  try { j = JSON.parse(s.slice(a, b + 1)) } catch {
+    j = salvageTruncated(s)
+    if (!j) throw new Error(`日程 JSON 解析失败：${s.slice(a, a + 120)}`)
+  }
+  if (!j || !Array.isArray(j.items)) throw new Error(`模型没有返回可用的 items：${s.slice(a, a + 120)}`)
   // 文本层的毛病（禁用词 / 瞎写天气 / 反季穿搭）在 normalizeItems 之前剥干净。
   const wx = weatherUnknownNow()
   const cleaned = sanitizeItems(j.items, date, wx)
