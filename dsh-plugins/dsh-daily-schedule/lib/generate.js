@@ -10,7 +10,7 @@ import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
 import { dayFacts, personaText as cardPersona, repoRoot, worldState } from './herfacts.js'
-import { fillDetails, sanitizeItems, sanitizeText, weatherUnknownNow } from './repair.js'
+import { fillDetails, insertClasses, sanitizeItems, sanitizeText, weatherUnknownNow } from './repair.js'
 import { normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { addDays, clock, dateLabel, parseClock, zonedNow } from './time.js'
@@ -131,7 +131,8 @@ export function parseSchedule(textOut, date = '') {
   const wx = weatherUnknownNow()
   const cleaned = sanitizeItems(j.items, date, wx)
   const normalized = normalizeItems(cleaned)
-  const items = fillDetails(normalized)
+  // 漏掉的课按账上的课表插回去（覆盖模型写成「在图书馆自习」的那段）。
+  const items = fillDetails(insertClasses(normalized, date))
   if (items.length < 4) throw new Error('模型给的日程太短了')
   return {
     title: sanitizeText(String(j.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80), date, wx),

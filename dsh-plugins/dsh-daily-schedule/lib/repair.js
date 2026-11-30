@@ -5,7 +5,8 @@
  * 12 月穿短袖、一半 detail 留空。这些都是**文本**问题，不改时间轴，
  * 由 parseSchedule 在 normalizeItems 前后各调一次修掉。
  */
-import { worldState, repoRoot } from './herfacts.js'
+import { timetable, worldState, repoRoot } from './herfacts.js'
+import { clock, parseClock } from './time.js'
 
 // C7 依据：voice.js / inject.js 的说话方式——她按自己的生活说，不说「按照日程…」。
 const BANNED = /按照日程|计划表|根据安排|时间表|schedule/gi
@@ -72,4 +73,50 @@ export function fillDetails(items) {
   return (Array.isArray(items) ? items : []).map((it) => (
     String(it?.detail ?? '').trim() ? it : { ...it, detail: detailFor(it?.activity) }
   ))
+}
+
+// C4 依据：课表是账上的硬事实。模型常把上课时间写成「在图书馆自习」，
+// 这里按 timetable() 把漏掉的课段插回去（覆盖那段错误安排），不是去改 raw。
+const OTHER = /自习|图书馆|睡觉|吃饭|喂猫|刷手机|逛街|打游戏|回宿舍/
+
+function classCovered(items, c) {
+  const cs = parseClock(c.from)
+  const ce = parseClock(c.to)
+  const building = String(c.room ?? '').replace(/\d.*$/, '').trim()
+  return items.some((it) => {
+    const s = parseClock(it.start)
+    const e = parseClock(it.end)
+    const act = String(it.activity ?? '')
+    return s !== null && e !== null && s <= cs && e >= ce
+      && (!building || String(it.location ?? '').includes(building))
+      && /上课|课/.test(act) && !OTHER.test(act)
+  })
+}
+
+/** 把 timetable() 里没被正确覆盖的课段插进时间轴；上课段本身不在这里截断。 */
+export function insertClasses(items, date = '', root = repoRoot()) {
+  let out = Array.isArray(items) ? items.map((it) => ({ ...it })) : []
+  for (const c of timetable(root, date)) {
+    if (classCovered(out, c)) continue
+    const cs = parseClock(c.from)
+    const ce = parseClock(c.to)
+    if (cs === null || ce === null || ce <= cs) continue
+    const next = []
+    for (const it of out) {
+      const s = parseClock(it.start)
+      const e = parseClock(it.end)
+      if (s === null || e === null || e <= cs || s >= ce) { next.push(it); continue }
+      if (s < cs) next.push({ ...it, end: clock(cs) })
+      if (e > ce) next.push({ ...it, start: clock(ce) })
+    }
+    next.push({
+      start: c.from, end: c.to,
+      activity: '上课',
+      location: c.room || '教室',
+      detail: `上${c.name}，跟着老师往下听`,
+    })
+    next.sort((a, b) => (parseClock(a.start) ?? 0) - (parseClock(b.start) ?? 0))
+    out = next
+  }
+  return out
 }

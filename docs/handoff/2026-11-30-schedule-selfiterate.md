@@ -13,3 +13,9 @@
 - 哪条不过：第 0 圈的 C6（瞎写天气）、C7（禁用词）、C11（短袖）、C12（空 detail）全挂；C2（段数不足）、C4（漏课）仍挂。
 - 怎么改的：新增 `lib/repair.js`——`sanitizeText` 剥「按照日程/计划表/根据安排/时间表/schedule」，仅在账上 `weatherUnknown` 为真时剥晴/阴/雨/雪/风/降温/升温/气温/度，按月份把短袖/短裤/凉鞋/T恤换成厚卫衣/长裤/运动鞋/厚外套；`sanitizeItems` 对每段所有字符串字段做同一套清洗；`fillDetails` 按 activity 给空 detail 补一句。`parseSchedule` 接上 `date`，在 `normalizeItems` 前清洗、在它之后补 detail（因为 normalize 会自己补「睡觉/在家休息」段），并把 `issues` 挂到返回对象上；`generateDay` 调用时把 `o.date` 传进去。raw 和 check-day.mjs 一个字节没动。
 - 改完几条过：12-01/02/03/07 各 10/12 PASS，12-05/06 各 11/12 PASS；剩下的全是 C2 与（有课那几天的）C4。
+
+## 第 2 圈：课表对齐（C4）
+
+- 哪条不过：第 1 圈剩下的 C4——有课的 5 天里，课段全被写成「在图书馆自习」，没有一段完整覆盖课区间且 location 含教室。
+- 怎么改的：`lib/repair.js` 新增 `insertClasses()`——按 `timetable(root, date)` 逐节查，若没有一段完整覆盖 [from,to]、location 含楼名、activity 是上课而非「自习/睡觉/吃饭」等别的事，就把压在这段上的安排按课区间两头切开，插进一段 `上课`（location 用账上的教室、detail 写课名）。`parseSchedule` 在 `normalizeItems` 之后调用它；切分保持 00:00–24:00 连续，不碰 raw。
+- 改完几条过：12-01/02/07 各 12/12 全绿；12-03/04/05/06 各 11/12，只剩 C2（段数不足）。
