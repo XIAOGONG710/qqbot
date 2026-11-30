@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import os from 'node:os'
 import path from 'node:path'
 
-import { isDateKey, parseClock, systemTimeZone, validTimeZone } from './time.js'
+import { isDateKey, parseClock, validTimeZone } from './time.js'
 
 export function dshHome() {
   const env = process.env.DSH_HOME
@@ -166,7 +166,8 @@ function deepMerge(base, patch) {
 
 let config = normalizeConfig({})
 export function getConfig() { return config }
-export function timeZoneOf(cfg = config) { return cfg.timeZone || systemTimeZone() }
+/** 一律按设置里的时区走（留空用插件默认 Asia/Shanghai），不跟电脑时区——用户可能在别处跑。 */
+export function timeZoneOf(cfg = config) { return validTimeZone(cfg.timeZone) ? String(cfg.timeZone).trim() : DEFAULT_CONFIG.timeZone }
 
 function writeJson(file, value) {
   mkdirSync(path.dirname(file), { recursive: true })

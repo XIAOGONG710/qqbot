@@ -704,7 +704,7 @@ window.__ModuleLoader__.load({
           h('div', { key: 't', className: 'ds-panel-title' }, [h(Icon, { key: 'i', name: 'sparkle' }), '生成']),
           h('div', { key: 'r', className: 'ds-row', style: { gap: '18px', alignItems: 'flex-end' } }, [
             h(Field, { key: 'a', label: '每晚几点生成明天的' }, h('input', { className: 'ds-input ds-time ds-mono', type: 'time', value: draft.generateAt, onChange: function (e) { set('generateAt', e.target.value) } })),
-            h(Field, { key: 'b', label: '时区', hint: '留空跟随电脑' }, h('input', { className: 'ds-input ds-mono', style: { width: '200px' }, value: draft.timeZone, placeholder: s.systemTimeZone, onChange: function (e) { set('timeZone', e.target.value) } })),
+            h(Field, { key: 'b', label: '时区', hint: '按这里填的走，留空用默认的 Asia/Shanghai，不跟电脑时区' }, h('input', { className: 'ds-input ds-mono', style: { width: '200px' }, value: draft.timeZone, placeholder: 'Asia/Shanghai', onChange: function (e) { set('timeZone', e.target.value) } })),
           ]),
           h(Field, { key: 'm', label: '生成用的模型' }, h('select', { className: 'ds-select', value: draft.model, onChange: function (e) { set('model', e.target.value) } }, modelOpts)),
           h('div', { key: 'n', className: 'ds-note' }, 'DSH 没开着的时候错过了生成时间也没关系：下次启动时，今天没有日程会马上补上，明天的会在到点后生成。'),
