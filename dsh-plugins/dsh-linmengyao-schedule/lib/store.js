@@ -1,0 +1,230 @@
+/**
+ * dsh-daily-schedule —— 配置、日程类型与每日日程的存储。
+ *
+ * 数据都在 <DSH_HOME>/daily-schedule/：
+ *   config.json        配置（含日程类型）
+ *   days/YYYY-MM-DD.json  每天的日程
+ *
+ * 只 import node: 内置模块（本地 link 安装时裸包名解析不到宿主的包）。
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { isDateKey, parseClock, systemTimeZone, validTimeZone } from './time.js'
+
+export function dshHome() {
+  const env = process.env.DSH_HOME
+  if (typeof env === 'string' && env.trim() !== '') return env
+  return path.join(process.env.USERPROFILE || process.env.HOME || os.homedir(), '.dsh')
+}
+export function dataRoot() { return path.join(dshHome(), 'daily-schedule') }
+export function daysDir() { return path.join(dataRoot(), 'days') }
+export function configPath() { return path.join(dataRoot(), 'config.json') }
+
+// ---- 日程类型 -----------------------------------------------------------------
+
+export const DAY_SCOPES = ['weekday', 'weekend', 'any']
+export const SCOPE_LABEL = { weekday: '工作日', weekend: '周末', any: '每天' }
+
+export const DEFAULT_DAY_TYPES = [
+  {
+    id: 'schoolday', name: '上课日', enabled: true, weight: 5, days: 'weekday',
+    guide: '有课的一天：按课表起，早上赶去教室，两节之间换楼或者去小卖部买水，中午去食堂（人多要排队），下午还有课就更困，没课的空档回宿舍或者在图书馆待着，晚上写作业、刷手机、洗澡，拖到很晚才睡。日子是平的，别安排成大事发生的一天。',
+  },
+  {
+    id: 'freeday', name: '没课日', enabled: true, weight: 2, days: 'weekday',
+    guide: '一天没课：睡到自然醒，上午赖在床上刷手机，中午随便吃，下午要么去图书馆占座（常常占不到靠窗的），要么在宿舍写作业，傍晚出门走一圈买点吃的。',
+  },
+  {
+    id: 'campusweekend', name: '周末在校', enabled: true, weight: 3, days: 'weekend',
+    guide: '周末没回家：睡到中午，起来洗衣服、收拾桌子，下午去操场走两圈或者去小卖部买冰的，晚上在宿舍追剧、打游戏，和室友有一搭没一搭地说话。',
+  },
+  {
+    id: 'outing', name: '出去逛一天', enabled: true, weight: 1, days: 'weekend',
+    guide: '出校门的一天：坐车进城，逛街、找一家不是食堂的店坐下慢慢吃一顿热的，吃完再逛，傍晚回来，人有点累但心情好。',
+  },
+  {
+    id: 'examweek', name: '考试周', enabled: true, weight: 1, days: 'any',
+    guide: '要考试的那几天：泡图书馆或者自习室，一坐一下午，中间出去买咖啡，晚上回宿舍继续看，看得烦了就刷一会儿手机再接着看。',
+  },
+  {
+    id: 'lazy', name: '赖床日', enabled: true, weight: 1, days: 'any',
+    guide: '哪儿也不想去的一天：几乎一整天窝在宿舍，刷手机、躺着、点外卖，作息有点乱，晚上反而精神。',
+  },
+]
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '')
+const int = (v, min, max, d) => {
+  const n = Math.round(Number(v))
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d
+}
+
+export function normalizeDayTypes(list) {
+  const src = Array.isArray(list) ? list : DEFAULT_DAY_TYPES
+  const out = []
+  const seen = new Set()
+  for (const raw of src.slice(0, 30)) {
+    if (!isObj(raw)) continue
+    const name = str(raw.name, 20).trim()
+    if (!name) continue
+    let id = str(raw.id, 40).trim().replace(/[^\w-]/g, '') || `type-${out.length + 1}`
+    while (seen.has(id)) id = `${id}-x`
+    seen.add(id)
+    out.push({
+      id,
+      name,
+      enabled: raw.enabled !== false,
+      weight: int(raw.weight, 0, 100, 1),
+      days: DAY_SCOPES.includes(raw.days) ? raw.days : 'any',
+      guide: str(raw.guide, 1000).trim(),
+    })
+  }
+  return out
+}
+
+// ---- 配置 ---------------------------------------------------------------------
+
+export const PRECISIONS = ['minute', 'halfhour', 'block']
+
+export const DEFAULT_CONFIG = {
+  enabled: true,
+  characterName: '林梦瑶',
+  partnerName: '宝宝',
+  personaFrom: 'agent-md',
+  personaText: '',
+  extraRules: '',
+  timeZone: 'Asia/Shanghai',
+  generateAt: '22:00',
+  model: '',
+  // 我们自己的账：人设从 characters/ 的卡读，当天事实从 QQ 侧世界账读。关掉就退回 AGENT.md + 纯生成。
+  useHerCards: true,
+  useHerWorld: true,
+  inject: {
+    enabled: true,
+    precision: 'halfhour',
+    tomorrowAfter: '18:00',
+    upcoming: 3,
+    voiceOn: true,
+    voice: '', // 留空 = 用默认的说话方式（lib/voice.js）
+    scope: 'all', // all = 所有会话（单个会话可 /life off）；session = 只在 /life on 打开的会话
+  },
+  imageStudio: true,
+  imageCharacter: '',
+  link: { outfits: true, scenes: true, props: true, people: true },
+  dayTypes: DEFAULT_DAY_TYPES,
+}
+
+export function normalizeConfig(raw) {
+  const d = DEFAULT_CONFIG
+  const r = isObj(raw) ? raw : {}
+  const inj = isObj(r.inject) ? r.inject : {}
+  const link = isObj(r.link) ? r.link : {}
+  const bool = (v, dflt) => (typeof v === 'boolean' ? v : dflt)
+  const at = parseClock(r.generateAt) === null || parseClock(r.generateAt) >= 1440 ? d.generateAt : String(r.generateAt).trim().replace('：', ':').padStart(5, '0')
+  const after = parseClock(inj.tomorrowAfter) === null ? d.inject.tomorrowAfter : String(inj.tomorrowAfter).trim().replace('：', ':').padStart(5, '0')
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : d.enabled,
+    characterName: str(r.characterName, 30).trim() || d.characterName,
+    partnerName: str(r.partnerName, 30).trim(),
+    personaFrom: r.personaFrom === 'custom' ? 'custom' : 'agent-md',
+    personaText: str(r.personaText, 8000),
+    extraRules: str(r.extraRules, 3000),
+    timeZone: validTimeZone(r.timeZone) ? String(r.timeZone).trim() : '',
+    generateAt: at,
+    model: str(r.model, 200).trim(),
+    useHerCards: bool(r.useHerCards, d.useHerCards),
+    useHerWorld: bool(r.useHerWorld, d.useHerWorld),
+    inject: {
+      enabled: typeof inj.enabled === 'boolean' ? inj.enabled : d.inject.enabled,
+      precision: PRECISIONS.includes(inj.precision) ? inj.precision : d.inject.precision,
+      tomorrowAfter: after,
+      upcoming: int(inj.upcoming, 0, 8, d.inject.upcoming),
+      voiceOn: bool(inj.voiceOn, d.inject.voiceOn),
+      voice: str(inj.voice, 4000),
+      scope: inj.scope === 'session' ? 'session' : 'all',
+    },
+    imageStudio: typeof r.imageStudio === 'boolean' ? r.imageStudio : d.imageStudio,
+    imageCharacter: str(r.imageCharacter, 120).trim(),
+    link: {
+      outfits: bool(link.outfits, d.link.outfits),
+      scenes: bool(link.scenes, d.link.scenes),
+      props: bool(link.props, d.link.props),
+      people: bool(link.people, d.link.people),
+    },
+    dayTypes: normalizeDayTypes(r.dayTypes),
+  }
+}
+
+function deepMerge(base, patch) {
+  if (!isObj(patch)) return base
+  const out = { ...base }
+  for (const [k, v] of Object.entries(patch)) out[k] = isObj(v) && isObj(base[k]) ? deepMerge(base[k], v) : v
+  return out
+}
+
+let config = normalizeConfig({})
+export function getConfig() { return config }
+export function timeZoneOf(cfg = config) { return cfg.timeZone || systemTimeZone() }
+
+function writeJson(file, value) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = `${file}.tmp-${process.pid}`
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  renameSync(tmp, file)
+}
+
+export function loadConfig() {
+  try { config = normalizeConfig(JSON.parse(readFileSync(configPath(), 'utf8'))) } catch {
+    config = normalizeConfig({})
+    try { if (!existsSync(configPath())) writeJson(configPath(), config) } catch {}
+  }
+  return config
+}
+
+export function updateConfig(patch) {
+  const p = isObj(patch) ? { ...patch } : {}
+  const merged = deepMerge(config, p)
+  if (Array.isArray(p.dayTypes)) merged.dayTypes = p.dayTypes
+  config = normalizeConfig(merged)
+  writeJson(configPath(), config)
+  return config
+}
+
+// ---- 每日日程 -----------------------------------------------------------------
+
+function dayFile(date) {
+  if (!isDateKey(date)) throw Object.assign(new Error(`日期格式不对：${date}`), { status: 400 })
+  return path.join(daysDir(), `${date}.json`)
+}
+
+// 注入每轮都会读今天 / 明天，留一个短缓存；写入时同步更新
+const dayCache = new Map()
+const DAY_TTL_MS = 30_000
+
+export function readDay(date) {
+  const hit = dayCache.get(date)
+  if (hit && Date.now() - hit.at < DAY_TTL_MS) return hit.day
+  let day = null
+  try { day = JSON.parse(readFileSync(dayFile(date), 'utf8')) } catch {}
+  dayCache.set(date, { day, at: Date.now() })
+  if (dayCache.size > 60) dayCache.delete(dayCache.keys().next().value)
+  return day
+}
+
+export function writeDay(day) {
+  writeJson(dayFile(day.date), day)
+  dayCache.set(day.date, { day, at: Date.now() })
+  return day
+}
+
+export function clearDayCache() { dayCache.clear() }
+
+/** 最近的若干天（新的在前），只读摘要字段。 */
+export function listDays(limit = 30) {
+  let names = []
+  try { names = readdirSync(daysDir()).filter((n) => /^\d{4}-\d{2}-\d{2}\.json$/.test(n)) } catch { return [] }
+  names.sort().reverse()
+  return names.slice(0, limit).map((n) => readDay(n.slice(0, 10))).filter(Boolean)
+}

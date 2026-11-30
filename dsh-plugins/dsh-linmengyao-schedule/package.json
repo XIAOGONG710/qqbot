@@ -1,0 +1,45 @@
+{
+  "name": "dsh-linmengyao-schedule",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "林梦瑶的每日日程：每晚按她自己的卡和世界账生成第二天的全天日程（课、饭点、约好的事照账写，空档才自己排），联动生图工作室给每段配穿搭和场景，把日期、时间、此刻在做什么注入对话。改自 aa1355721445-lgtm/dsh-daily-schedule（MIT）。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "companion",
+    "schedule",
+    "roleplay"
+  ],
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node tests/smoke-host.mjs && node tests/smoke-wardrobe.mjs && node tests/smoke-client.mjs",
+    "check": "node --check lib/client.js"
+  }
+}
