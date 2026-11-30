@@ -38,26 +38,65 @@ function cleanItem(raw) {
 
 const SLEEP = { activity: '睡觉', location: '家', detail: '' }
 
-/** 排序、去重叠、补空档，保证覆盖 00:00–24:00。返回 'HH:MM' 形式的数组。 */
+/**
+ * 排序、去重叠、补空档，保证覆盖 00:00–24:00。返回 'HH:MM' 形式的数组。
+ * 校验不过（重叠 / 断口 / 非法段）时不静默吞掉：原因写在返回数组的 `issues` 和 `reason` 上
+ * （挂在数组上的额外属性，不进 JSON，调用方照旧当数组用）。
+ */
 export function normalizeItems(list) {
-  const items = (Array.isArray(list) ? list : []).map(cleanItem).filter(Boolean).filter((x) => x.e > x.s)
+  const issues = []
+  const raw = Array.isArray(list) ? list : []
+  const items = raw.map(cleanItem).filter(Boolean).filter((x) => x.e > x.s)
+  if (items.length !== raw.length) issues.push(`有 ${raw.length - items.length} 段时间或活动不合法，已丢掉`)
   items.sort((a, b) => a.s - b.s || a.e - b.e)
   const out = []
   for (const it of items) {
     const prev = out[out.length - 1]
     if (prev) {
-      if (it.e <= prev.e) continue
-      if (it.s < prev.e) it.s = prev.e
-      else if (it.s > prev.e) prev.e = it.s
+      if (it.e <= prev.e) {
+        issues.push(`重叠：${clock(it.s)}–${clock(it.e)} 整段落在 ${clock(prev.s)}–${clock(prev.e)} 里，已丢掉后一段`)
+        continue
+      }
+      if (it.s < prev.e) {
+        issues.push(`重叠：${clock(it.s)} 早于前一段结束 ${clock(prev.e)}，后一段从 ${clock(prev.e)} 开始`)
+        it.s = prev.e
+      } else if (it.s > prev.e) {
+        issues.push(`断口：${clock(prev.e)}–${clock(it.s)} 空着，前一段已延长到 ${clock(it.s)}`)
+        prev.e = it.s
+      }
     }
     if (it.e > it.s) out.push(it)
   }
-  if (out.length === 0) return [{ start: '00:00', end: '24:00', ...SLEEP, activity: '在家' }]
-  if (out[0].s > 0) out.unshift({ s: 0, e: out[0].s, ...SLEEP })
+  const finish = (arr) => {
+    if (arr.length > 40) {
+      issues.push(`段数 ${arr.length} 超过 40，已截断，末尾可能不完整`)
+      arr.length = 40
+    }
+    const result = arr.map(({ s, e, ...rest }) => ({ start: clock(s), end: clock(e), ...rest }))
+    if (issues.length) {
+      result.issues = issues
+      result.reason = issues.join('；')
+    }
+    return result
+  }
+  if (out.length === 0) {
+    issues.push('没有有效时间段，整天补成「在家」')
+    return finish([{ s: 0, e: 1440, ...SLEEP, activity: '在家' }])
+  }
+  if (out[0].s > 0) {
+    issues.push(`断口：00:00–${clock(out[0].s)} 空着，补了睡觉`)
+    out.unshift({ s: 0, e: out[0].s, ...SLEEP })
+  }
   const last = out[out.length - 1]
-  if (last.e < 1380) out.push({ s: last.e, e: 1380, activity: '在家休息', location: '家', detail: '' })
-  if (out[out.length - 1].e < 1440) out.push({ s: out[out.length - 1].e, e: 1440, ...SLEEP })
-  return out.slice(0, 40).map(({ s, e, ...rest }) => ({ start: clock(s), end: clock(e), ...rest }))
+  if (last.e < 1380) {
+    issues.push(`断口：${clock(last.e)}–23:00 空着，补了「在家休息」`)
+    out.push({ s: last.e, e: 1380, activity: '在家休息', location: '家', detail: '' })
+  }
+  if (out[out.length - 1].e < 1440) {
+    issues.push(`断口：${clock(out[out.length - 1].e)}–24:00 空着，补了睡觉`)
+    out.push({ s: out[out.length - 1].e, e: 1440, ...SLEEP })
+  }
+  return finish(out)
 }
 
 export function findItem(day, minute) {
