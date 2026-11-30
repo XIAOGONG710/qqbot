@@ -155,6 +155,9 @@ export function createHandler(ctx = {}) {
         const date = resolveDate(body.date)
         const prev = readDay(date)
         if (!prev) throw bad('这一天还没有日程，先生成一份再改', 404)
+        // normalizeItems 会把空/非数组补成「整天在宿舍」。设置页真提交时items 至少一段；
+        // 空数据一律拒绝，不能让一次畸形请求把已有的一整天抹成兜底模板。
+        if (!Array.isArray(body.items) || body.items.length === 0) throw bad('items 至少要有一段时间，不能提交空日程')
         const items = linkItems(normalizeItems(body.items), getConfig(), { fill: false })
         const next = {
           ...prev,
