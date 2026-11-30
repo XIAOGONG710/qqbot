@@ -1,0 +1,91 @@
+{
+  "date": "2026-12-07",
+  "title": "开始新一周",
+  "mood": "还行",
+  "items": [
+    {
+      "start": "00:00",
+      "end": "07:30",
+      "activity": "睡觉",
+      "location": "宿舍",
+      "detail": "睡得挺沉，中间没醒"
+    },
+    {
+      "start": "07:30",
+      "end": "08:20",
+      "activity": "起床、吃早饭",
+      "location": "宿舍",
+      "detail": "刚醒，还有点迷糊"
+    },
+    {
+      "start": "08:20",
+      "end": "09:40",
+      "activity": "上课",
+      "location": "知行楼612",
+      "detail": "上Linux操作系统，跟着老师往下听"
+    },
+    {
+      "start": "09:40",
+      "end": "09:55",
+      "activity": "在图书馆自习",
+      "location": "图书馆",
+      "detail": "在图书馆待着，翻了会儿书"
+    },
+    {
+      "start": "09:55",
+      "end": "11:15",
+      "activity": "上课",
+      "location": "知行楼303",
+      "detail": "上大数据应用技术，跟着老师往下听"
+    },
+    {
+      "start": "11:15",
+      "end": "13:40",
+      "activity": "吃午饭、午休",
+      "location": "食堂",
+      "detail": "吃得挺香，慢慢吃完了"
+    },
+    {
+      "start": "13:40",
+      "end": "15:15",
+      "activity": "在宿舍休息",
+      "location": "宿舍",
+      "detail": "换了厚卫衣"
+    },
+    {
+      "start": "15:15",
+      "end": "16:35",
+      "activity": "上课",
+      "location": "知行楼509",
+      "detail": "上MySQL数据库应用，跟着老师往下听"
+    },
+    {
+      "start": "16:35",
+      "end": "18:00",
+      "activity": "回宿舍",
+      "location": "宿舍",
+      "detail": "一路慢慢走回去"
+    },
+    {
+      "start": "18:00",
+      "end": "19:00",
+      "activity": "吃晚饭",
+      "location": "食堂",
+      "detail": "吃得挺香，慢慢吃完了"
+    },
+    {
+      "start": "19:00",
+      "end": "23:40",
+      "activity": "写作业",
+      "location": "宿舍",
+      "detail": "写了一会儿，卡在中间那道题"
+    },
+    {
+      "start": "23:40",
+      "end": "24:00",
+      "activity": "睡觉",
+      "location": "家",
+      "detail": "睡得挺沉，中间没醒"
+    }
+  ]
+}

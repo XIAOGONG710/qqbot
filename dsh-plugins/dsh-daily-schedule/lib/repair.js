@@ -120,3 +120,47 @@ export function insertClasses(items, date = '', root = repoRoot()) {
   }
   return out
 }
+
+// C2 依据：buildPrompt「一般 12–20 段」。模型给得太少时，把长的自由段一分为二；
+// 上课段不能切（C4 要求一整段覆盖课区间），切完仍保持 00:00–24:00 连续。
+export function ensureSegmentCount(items, date = '', root = repoRoot()) {
+  let out = (Array.isArray(items) ? items : []).map((it) => ({ ...it }))
+  const classKeys = new Set(timetable(root, date).map((c) => `${c.from}-${c.to}`))
+  const isClass = (it) => classKeys.has(`${it.start}-${it.end}`)
+  let guard = 0
+  while (out.length < 12 && guard++ < 40) {
+    let best = -1
+    let bestLen = 0
+    out.forEach((it, i) => {
+      if (isClass(it)) return
+      const s = parseClock(it.start)
+      const e = parseClock(it.end)
+      if (s === null || e === null || e - s < 40) return
+      if (e - s > bestLen) { best = i; bestLen = e - s }
+    })
+    if (best < 0) break
+    const it = out[best]
+    const s = parseClock(it.start)
+    const e = parseClock(it.end)
+    const mid = Math.round((s + e) / 10) * 5
+    if (mid <= s || mid >= e) break
+    out.splice(best, 1, { ...it, end: clock(mid) }, { ...it, start: clock(mid) })
+  }
+  // 反向：段数过多时合并最短的相邻自由段（本批脏输入用不到，但规则是双向的）。
+  guard = 0
+  while (out.length > 20 && guard++ < 40) {
+    let best = -1
+    let bestSum = Infinity
+    for (let i = 0; i + 1 < out.length; i++) {
+      if (isClass(out[i]) || isClass(out[i + 1])) continue
+      const s = parseClock(out[i].start)
+      const m = parseClock(out[i].end)
+      const e = parseClock(out[i + 1].end)
+      if (s === null || m === null || e === null || m !== parseClock(out[i + 1].start)) continue
+      if (m - s + e - m < bestSum) { bestSum = m - s + e - m; best = i }
+    }
+    if (best < 0) break
+    out.splice(best, 2, { ...out[best], end: out[best + 1].end, detail: out[best].detail || out[best + 1].detail })
+  }
+  return out.sort((a, b) => (parseClock(a.start) ?? 0) - (parseClock(b.start) ?? 0))
+}

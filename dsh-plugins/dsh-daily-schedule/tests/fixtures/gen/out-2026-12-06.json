@@ -1,0 +1,91 @@
+{
+  "date": "2026-12-06",
+  "title": "里闲散的一天",
+  "mood": "懒洋洋",
+  "items": [
+    {
+      "start": "00:00",
+      "end": "02:30",
+      "activity": "睡觉",
+      "location": "宿舍",
+      "detail": "睡得挺沉，中间没醒"
+    },
+    {
+      "start": "02:30",
+      "end": "05:00",
+      "activity": "睡觉",
+      "location": "宿舍",
+      "detail": "睡得挺沉，中间没醒"
+    },
+    {
+      "start": "05:00",
+      "end": "07:30",
+      "activity": "睡觉",
+      "location": "宿舍",
+      "detail": "睡得挺沉，中间没醒"
+    },
+    {
+      "start": "07:30",
+      "end": "10:00",
+      "activity": "睡觉",
+      "location": "宿舍",
+      "detail": "睡得挺沉，中间没醒"
+    },
+    {
+      "start": "10:00",
+      "end": "11:00",
+      "activity": "起床、收拾桌子",
+      "location": "宿舍",
+      "detail": "刚醒，还有点迷糊"
+    },
+    {
+      "start": "11:00",
+      "end": "12:30",
+      "activity": "刷手机",
+      "location": "宿舍",
+      "detail": "正在刷手机，没什么特别的事"
+    },
+    {
+      "start": "12:30",
+      "end": "13:30",
+      "activity": "吃午饭",
+      "location": "食堂",
+      "detail": "吃得挺香，慢慢吃完了"
+    },
+    {
+      "start": "13:30",
+      "end": "16:00",
+      "activity": "看剧",
+      "location": "宿舍",
+      "detail": "穿厚卫衣躺着"
+    },
+    {
+      "start": "16:00",
+      "end": "18:20",
+      "activity": "出去走走",
+      "location": "校园",
+      "detail": "正在出去走走，没什么特别的事"
+    },
+    {
+      "start": "18:20",
+      "end": "19:00",
+      "activity": "吃晚饭",
+      "location": "食堂",
+      "detail": "吃得挺香，慢慢吃完了"
+    },
+    {
+      "start": "19:00",
+      "end": "23:30",
+      "activity": "刷手机",
+      "location": "宿舍",
+      "detail": "正在刷手机，没什么特别的事"
+    },
+    {
+      "start": "23:30",
+      "end": "24:00",
+      "activity": "睡觉",
+      "location": "家",
+      "detail": "睡得挺沉，中间没醒"
+    }
+  ]
+}

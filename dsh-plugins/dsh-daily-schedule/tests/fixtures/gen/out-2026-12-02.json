@@ -1,0 +1,98 @@
+{
+  "date": "2026-12-02",
+  "title": "里忙碌的一天",
+  "mood": "有点困",
+  "items": [
+    {
+      "start": "00:00",
+      "end": "07:20",
+      "activity": "睡觉",
+      "location": "宿舍",
+      "detail": "睡得挺沉，中间没醒"
+    },
+    {
+      "start": "07:20",
+      "end": "08:10",
+      "activity": "起床洗漱",
+      "location": "宿舍",
+      "detail": "不太想起"
+    },
+    {
+      "start": "08:10",
+      "end": "09:55",
+      "activity": "在图书馆自习",
+      "location": "图书馆",
+      "detail": "在图书馆待着，翻了会儿书"
+    },
+    {
+      "start": "09:55",
+      "end": "11:15",
+      "activity": "上课",
+      "location": "知行楼704",
+      "detail": "上高等数学，跟着老师往下听"
+    },
+    {
+      "start": "11:15",
+      "end": "13:40",
+      "activity": "吃午饭、午休",
+      "location": "食堂",
+      "detail": "吃了米饭"
+    },
+    {
+      "start": "13:40",
+      "end": "15:00",
+      "activity": "上课",
+      "location": "笃行楼414",
+      "detail": "上大学生创业基础，跟着老师往下听"
+    },
+    {
+      "start": "15:00",
+      "end": "15:05",
+      "activity": "在图书馆自习",
+      "location": "图书馆",
+      "detail": "在图书馆待着，翻了会儿书"
+    },
+    {
+      "start": "15:05",
+      "end": "15:15",
+      "activity": "在图书馆自习",
+      "location": "图书馆",
+      "detail": "在图书馆待着，翻了会儿书"
+    },
+    {
+      "start": "15:15",
+      "end": "16:35",
+      "activity": "上课",
+      "location": "知行楼303",
+      "detail": "上习近平新时代中国特色社会主义思想概论，跟着老师往下听"
+    },
+    {
+      "start": "16:35",
+      "end": "18:00",
+      "activity": "回宿舍",
+      "location": "宿舍",
+      "detail": "一路慢慢走回去"
+    },
+    {
+      "start": "18:00",
+      "end": "18:50",
+      "activity": "吃晚饭",
+      "location": "食堂",
+      "detail": "砂锅米线"
+    },
+    {
+      "start": "18:50",
+      "end": "23:30",
+      "activity": "刷手机",
+      "location": "宿舍",
+      "detail": "穿着厚卫衣，有点单薄"
+    },
+    {
+      "start": "23:30",
+      "end": "24:00",
+      "activity": "睡觉",
+      "location": "家",
+      "detail": "睡得挺沉，中间没醒"
+    }
+  ]
+}
