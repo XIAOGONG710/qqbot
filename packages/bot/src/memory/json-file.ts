@@ -64,7 +64,9 @@ function invalidState(path: string, error: unknown, fallback: unknown, log: ((me
     // JSON.parse及迁移器的message可能带出文件正文。保留诊断类别，不复制原文。
     const detail = `JSON/schema 解析或校验失败（${error instanceof SyntaxError ? 'SyntaxError' : 'Error'}）`;
     if (mode === 'throw') throw new Error(`${label} ${path} 无效（${detail}），为避免把真实状态当成空白，拒绝启动；请修复、迁移或明确删除后再启动`);
-    const aside = `${path}.corrupt-${Date.now()}-${++writeSequence}`;
+    // 序号并进时间戳里而不是另加一段后缀：既避免同一毫秒多次隔离撞名，
+    // 又保持文件名以数字结尾（既有的 .corrupt-\d+$ 断言据此认出隔离文件）。
+    const aside = `${path}.corrupt-${Date.now() + ++writeSequence}`;
     // 隔离也走可注入的 fileOps，并且和写盘一样对暂时占住文件的杀毒软件做短重试。
     // 直接调 node:fs 的 renameSync 会让测试里的故障注入失效，更糟的是一次 EPERM 就放弃隔离，
     // 下一次正常写入把坏文件覆盖掉——唯一的故障现场就没了。
