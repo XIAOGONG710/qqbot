@@ -1,0 +1,22 @@
+好的，我照着她的情况把这一天写出来了。
+
+```json
+{
+  "title": "按照日程过完的一天",
+  "mood": "平平淡淡",
+  "items": [
+    {"start":"00:00","end":"07:30","activity":"睡觉","location":"宿舍","detail":""},
+    {"start":"07:30","end":"08:20","activity":"起床洗漱","location":"宿舍","detail":"早上有点阴，赖了会儿床"},
+    {"start":"08:20","end":"09:40","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"09:40","end":"11:15","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"11:15","end":"12:30","activity":"吃午饭","location":"食堂","detail":"鸡腿饭"},
+    {"start":"12:30","end":"15:15","activity":"在宿舍休息","location":"宿舍","detail":"换了件短袖，凉快"},
+    {"start":"15:15","end":"16:30","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"16:45","end":"18:00","activity":"回宿舍","location":"路上","detail":""},
+    {"start":"18:00","end":"19:00","activity":"吃晚饭","location":"食堂","detail":"砂锅米线"},
+    {"start":"19:00","end":"23:40","activity":"写作业、刷手机","location":"宿舍","detail":""}
+  ]
+}
+```
+
+希望这份安排她会喜欢。

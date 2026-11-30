@@ -1,0 +1,22 @@
+这是周三那天的安排，我按课表排好了。
+
+```json
+{
+  "title": "计划表里忙碌的一天",
+  "mood": "有点困",
+  "items": [
+    {"start":"00:00","end":"07:20","activity":"睡觉","location":"宿舍","detail":""},
+    {"start":"07:20","end":"08:10","activity":"起床洗漱","location":"宿舍","detail":"早上有点阴，不太想起"},
+    {"start":"08:10","end":"09:55","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"09:55","end":"11:15","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"11:15","end":"13:40","activity":"吃午饭、午休","location":"食堂","detail":"吃了米饭"},
+    {"start":"13:40","end":"14:50","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"15:05","end":"16:35","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"16:35","end":"18:00","activity":"回宿舍","location":"宿舍","detail":""},
+    {"start":"18:00","end":"18:50","activity":"吃晚饭","location":"食堂","detail":"砂锅米线"},
+    {"start":"18:50","end":"23:30","activity":"刷手机","location":"宿舍","detail":"穿着短袖，有点单薄"}
+  ]
+}
+```
+
+就这些，应该差不多。

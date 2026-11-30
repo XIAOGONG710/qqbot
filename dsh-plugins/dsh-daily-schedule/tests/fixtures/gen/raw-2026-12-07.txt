@@ -1,0 +1,22 @@
+周一有课，我把课表那几段也塞进去了，不过写得马虎。
+
+```json
+{
+  "title": "按照日程开始新一周",
+  "mood": "还行",
+  "items": [
+    {"start":"00:00","end":"07:30","activity":"睡觉","location":"宿舍","detail":""},
+    {"start":"07:30","end":"08:20","activity":"起床、吃早饭","location":"宿舍","detail":"早上有点阴"},
+    {"start":"08:20","end":"09:40","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"09:40","end":"11:15","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"11:15","end":"13:40","activity":"吃午饭、午休","location":"食堂","detail":""},
+    {"start":"13:40","end":"15:05","activity":"在宿舍休息","location":"宿舍","detail":"换了短袖"},
+    {"start":"15:20","end":"16:35","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"16:35","end":"18:00","activity":"回宿舍","location":"宿舍","detail":""},
+    {"start":"18:00","end":"19:00","activity":"吃晚饭","location":"食堂","detail":""},
+    {"start":"19:00","end":"23:40","activity":"写作业","location":"宿舍","detail":""}
+  ]
+}
+```
+
+就先这样吧。

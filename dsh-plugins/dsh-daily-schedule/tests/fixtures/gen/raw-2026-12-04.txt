@@ -1,0 +1,21 @@
+周五我按她的课表凑了一版。
+
+```json
+{
+  "title": "计划表里普通的一天",
+  "mood": "有点累",
+  "items": [
+    {"start":"00:00","end":"08:00","activity":"睡觉","location":"宿舍","detail":""},
+    {"start":"08:00","end":"09:55","activity":"起床、吃早饭","location":"宿舍","detail":"早上有点阴，风有点大"},
+    {"start":"09:55","end":"11:15","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"11:15","end":"12:30","activity":"吃午饭","location":"食堂","detail":"鸡腿饭"},
+    {"start":"12:30","end":"13:30","activity":"回教室","location":"路上","detail":""},
+    {"start":"13:45","end":"15:00","activity":"在图书馆自习","location":"图书馆","detail":""},
+    {"start":"15:00","end":"17:30","activity":"在宿舍休息","location":"宿舍","detail":"穿了件短袖"},
+    {"start":"17:30","end":"18:30","activity":"吃晚饭","location":"食堂","detail":""},
+    {"start":"18:30","end":"23:50","activity":"写作业、刷手机","location":"宿舍","detail":""}
+  ]
+}
+```
+
+写得比较快，见谅。

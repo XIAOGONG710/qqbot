@@ -1,0 +1,20 @@
+周日我排得随意了点，她应该能睡个懒觉。
+
+```json
+{
+  "title": "计划表里闲散的一天",
+  "mood": "懒洋洋",
+  "items": [
+    {"start":"00:00","end":"10:00","activity":"睡觉","location":"宿舍","detail":""},
+    {"start":"10:00","end":"11:00","activity":"起床、收拾桌子","location":"宿舍","detail":"早上有点阴"},
+    {"start":"11:00","end":"12:30","activity":"刷手机","location":"宿舍","detail":""},
+    {"start":"12:30","end":"13:30","activity":"吃午饭","location":"食堂","detail":""},
+    {"start":"13:30","end":"16:00","activity":"看剧","location":"宿舍","detail":"穿短袖躺着"},
+    {"start":"16:00","end":"18:20","activity":"出去走走","location":"校园","detail":""},
+    {"start":"18:00","end":"19:00","activity":"吃晚饭","location":"食堂","detail":""},
+    {"start":"19:00","end":"23:30","activity":"刷手机","location":"宿舍","detail":""}
+  ]
+}
+```
+
+我写完了。

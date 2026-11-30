@@ -1,0 +1,21 @@
+周六没课，我给她排了个轻松的日子。
+
+```json
+{
+  "title": "按照日程放松的一天",
+  "mood": "松快",
+  "items": [
+    {"start":"00:00","end":"09:30","activity":"睡觉","location":"宿舍","detail":""},
+    {"start":"09:30","end":"10:30","activity":"起床、洗衣服","location":"宿舍","detail":"早上有点阴"},
+    {"start":"10:30","end":"12:00","activity":"刷手机","location":"宿舍","detail":""},
+    {"start":"12:00","end":"13:00","activity":"吃午饭","location":"食堂","detail":"米饭"},
+    {"start":"13:00","end":"15:00","activity":"追剧","location":"宿舍","detail":"穿短袖窝着"},
+    {"start":"15:00","end":"16:20","activity":"操场散步","location":"操场","detail":""},
+    {"start":"16:40","end":"17:30","activity":"小卖部买东西","location":"小卖部","detail":""},
+    {"start":"17:30","end":"18:30","activity":"吃晚饭","location":"食堂","detail":""},
+    {"start":"18:30","end":"23:30","activity":"打游戏","location":"宿舍","detail":""}
+  ]
+}
+```
+
+这样应该够闲的。
