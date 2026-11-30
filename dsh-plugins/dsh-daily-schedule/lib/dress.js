@@ -5,7 +5,7 @@
  * 规则（和生图插件选服饰的顺序一致）：
  *   模型给的 > 延续上一段 > 她在这个情境的专属穿搭 > 情境默认 > 场景默认 > 她的默认服饰
  */
-import { findSituation, herEntry, loadWardrobe, otherPeople, resolveEntry } from './wardrobe.js'
+import { findSituation, herEntry, loadWardrobe, otherPeople, plainOutfit, resolveEntry } from './wardrobe.js'
 
 const oneLine = (s, max) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim()
@@ -46,7 +46,15 @@ export function habitLines(cfg, w) {
 /** 生成提示词里关于衣柜 / 场景 / 物品 / 人物的部分。返回 { sections: string, rules: string[], example: object } */
 export function wardrobePrompt(cfg, w = loadWardrobe()) {
   const on = linkOn(cfg)
-  if (!w.available || !(on.outfits || on.scenes || on.props || on.people)) return { sections: '', rules: [], fields: {} }
+  if (!w.available) {
+    // 降级：没有衣柜也让模型给她写穿着，但只按人设写文字，不指定库里的衣服。
+    return {
+      sections: on.outfits ? `【她怎么穿（没有生图衣柜，按人设写文字）】${plainOutfit()}\n宿舍是 8 人间，她爱拍照修图，不爱打扮但会挑；不写品牌，也不写具体是哪件衣服。` : '',
+      rules: on.outfits ? ['- outfit 留空，把这一段穿着写进 outfit_note：只写挑衣服的方式和颜色取向，别编品牌、别写具体衣服名字。'] : [],
+      fields: {},
+    }
+  }
+  if (!(on.outfits || on.scenes || on.props || on.people)) return { sections: '', rules: [], fields: {} }
   const sec = []
   const rules = []
   const fields = {}
@@ -130,6 +138,15 @@ function genericHome(loc) {
   return l === '' || (/家|屋|房|公寓/.test(l) && placeCore(l) === '')
 }
 
+/** 没有衣柜时按活动挑一句说法，只为区分场合，不指定具体衣服。 */
+function plainKind(it) {
+  const hay = `${it.activity || ''} ${it.location || ''}`
+  if (/睡觉|入睡|午睡|睡前/.test(hay)) return 'sleep'
+  if (/上课|教室|图书馆|自习|写作业|考试/.test(hay)) return 'class'
+  if (/出门|逛街|散步|外出|约会|公园|城里/.test(hay)) return 'out'
+  return 'daily'
+}
+
 /**
  * 把模型给的穿搭 / 场景 / 物品 / 人物对上库里的名字，缺的按规则补。
  * 补穿搭时：这一段按规则该穿的和上一段一样（还是同一种场合），就延续上一段的穿着
@@ -139,7 +156,15 @@ function genericHome(loc) {
  */
 export function linkItems(items, cfg, opts = {}, w = loadWardrobe()) {
   const on = linkOn(cfg)
-  if (!w.available) return items
+  if (!w.available) {
+    if (!opts.fill || !on.outfits) return items
+    return items.map((raw) => {
+      const it = { ...raw }
+      delete it.outfit
+      if (!String(it.outfitNote || '').trim()) it.outfitNote = plainOutfit(plainKind(it))
+      return it
+    })
+  }
   const her = herEntry(cfg, w)
   const people = on.people ? otherPeople(cfg, w) : []
   const ruleOutfit = (it) => {

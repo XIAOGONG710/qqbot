@@ -87,6 +87,19 @@ export function loadWardrobe(force = false) {
   return w
 }
 
+/**
+ * 没有生图工作室的衣柜时，按她自己的人设写一段文字穿搭：
+ * 学生、8 人间宿舍、爱拍照、不爱打扮但会挑。只写挑衣服的方式和颜色取向，
+ * 不编品牌，也不编具体是哪件衣服（卡里没有这些事实）。
+ */
+const PLAIN_OUTFIT = {
+  sleep: '这会儿怎么舒服怎么来，穿最随便的一套；不爱打扮但会挑，颜色低调耐看',
+  class: '穿着方便去教室、坐得住的一套，挑合身耐看的；不刻意打扮',
+  out: '出门会挑一身方便拍照、自己看着顺眼的；不追求牌子，颜色低调耐看',
+  daily: '不爱打扮但会挑，穿得舒服、合身、耐看，方便上课和拍照',
+}
+export function plainOutfit(kind = 'daily') { return PLAIN_OUTFIT[kind] || PLAIN_OUTFIT.daily }
+
 const norm = (s) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, '')
 
 /** 按 id / 名字 / 别名找条目；再退一步找唯一的包含匹配（和生图插件同一套规则）。 */
