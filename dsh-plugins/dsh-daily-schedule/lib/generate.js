@@ -9,10 +9,10 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
-import { dayFacts, personaText as cardPersona, repoRoot } from './herfacts.js'
+import { dayFacts, personaText as cardPersona, repoRoot, worldState } from './herfacts.js'
 import { normalizeItems, pickDayType, templateItems } from './schedule.js'
-import { dshHome, getConfig, readDay, writeDay } from './store.js'
-import { addDays, dateLabel } from './time.js'
+import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
+import { addDays, clock, dateLabel, parseClock, zonedNow } from './time.js'
 import { loadWardrobe } from './wardrobe.js'
 
 function service(ctx, name) {
@@ -134,6 +134,60 @@ export function parseSchedule(textOut) {
   }
 }
 
+/**
+ * 账里的饭点比日程优先：把日程压在饭点上的段切开、插进账上的饭。
+ * 账读不到 / 是另一天的 / 关了 useHerWorld 就原样返回（ADR 0347：日程只补账没写的时段）。
+ */
+export function alignMeals(items, cfg, date) {
+  if (cfg.useHerWorld === false || !Array.isArray(items)) return items
+  const w = worldState(repoRoot())
+  if (!w || w.day !== date) return items
+  const tz = timeZoneOf(cfg)
+  const meals = []
+  for (const m of w.routine?.meals ?? []) {
+    if (!m?.start || !m?.end) continue
+    const a = zonedNow(tz, new Date(m.start))
+    const b = zonedNow(tz, new Date(m.end))
+    if (a.date !== date || b.date !== date || b.minute <= a.minute) continue
+    meals.push({
+      s: a.minute, e: b.minute,
+      item: {
+        start: clock(a.minute), end: clock(b.minute),
+        activity: m.kind === 'lunch' ? '吃午饭' : m.kind === 'dinner' ? '吃晚饭' : '吃东西',
+        location: m.where === 'canteen' ? '食堂' : m.where === 'takeout' ? '外卖' : '宿舍',
+        detail: String(m.dish || ''),
+      },
+    })
+  }
+  if (!meals.length) return items
+  const out = []
+  for (const raw of items) {
+    const s = parseClock(raw.start)
+    const e = parseClock(raw.end)
+    if (s === null || e === null || e <= s) { out.push(raw); continue }
+    let pieces = [{ s, e }]
+    for (const meal of meals) {
+      const next = []
+      for (const p of pieces) {
+        if (meal.e <= p.s || meal.s >= p.e) { next.push(p); continue }
+        if (p.s < meal.s) next.push({ s: p.s, e: meal.s })
+        if (p.e > meal.e) next.push({ s: meal.e, e: p.e })
+      }
+      pieces = next
+    }
+    for (const p of pieces) {
+      if (p.e <= p.s) continue
+      out.push(p.s === s && p.e === e ? raw : { ...raw, start: clock(p.s), end: clock(p.e) })
+    }
+  }
+  for (const meal of meals) {
+    const already = out.some((x) => parseClock(x.start) <= meal.s && parseClock(x.end) >= meal.e && /吃|饭/.test(String(x.activity)))
+    if (!already) out.push(meal.item)
+  }
+  out.sort((a, b) => parseClock(a.start) - parseClock(b.start))
+  return normalizeItems(out)
+}
+
 async function askModel(ctx, cfg, prompt, signal) {
   const llm = service(ctx, 'llm')
   if (!llm || typeof llm.stream !== 'function') throw new Error('DSH 的模型服务不可用')
@@ -167,11 +221,11 @@ export async function generateDay(o) {
   try {
     const { text, route } = await askModel(o.ctx, cfg, buildPrompt({ cfg, date: o.date, type, hint }), o.signal)
     const parsed = parseSchedule(text)
-    day = { ...base, ...parsed, items: linkItems(parsed.items, cfg, { fill: true }), source: 'llm', model: route }
+    day = { ...base, ...parsed, items: linkItems(alignMeals(parsed.items, cfg, o.date), cfg, { fill: true }), source: 'llm', model: route }
   } catch (e) {
     if (o.signal && o.signal.aborted) throw e
     if (o.fallback === false) throw e
-    day = { ...base, title: `${type.name}`, mood: '', items: linkItems(templateItems(type), cfg, { fill: true }), source: 'template', model: '', error: String(e?.message || e) }
+    day = { ...base, title: `${type.name}`, mood: '', items: linkItems(alignMeals(templateItems(type), cfg, o.date), cfg, { fill: true }), source: 'template', model: '', error: String(e?.message || e) }
   }
   if (linkOn(cfg).outfits) day.dressedAt = new Date().toISOString()
   writeDay(day)

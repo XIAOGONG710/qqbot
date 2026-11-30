@@ -9,8 +9,10 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), 'dsh-ds-now-'))
 process.env.DSH_HOME = tmp
 
 const store = await import('../lib/store.js')
-const { normalizeItems } = await import('../lib/schedule.js')
+const { normalizeItems, pickDayType, templateItems } = await import('../lib/schedule.js')
 const { injectionText } = await import('../lib/inject.js')
+const { alignMeals } = await import('../lib/generate.js')
+const { clock, zonedNow } = await import('../lib/time.js')
 const { repoRoot, worldState } = await import('../lib/herfacts.js')
 
 const root = repoRoot()
@@ -52,5 +54,11 @@ store.updateConfig({ useHerWorld: false })
 text = injectionText(store.getConfig(), lunch)
 assert.match(text, /她正在：在公司写代码（公司）/), '关掉后退回日程原文'
 store.updateConfig({ useHerWorld: true })
+
+// 4) 生成 / 兜底时也要以账为准：饭点从账里来，日程里的上课段被切开让位。
+const lunchLocal = zonedNow('Asia/Shanghai', new Date(w.routine.meals.find((m) => m.kind === 'lunch').start))
+const aligned = alignMeals(templateItems(pickDayType(store.DEFAULT_DAY_TYPES, date)), store.getConfig(), date)
+assert.ok(aligned.some((x) => x.start === clock(lunchLocal.minute) && x.activity === '吃午饭' && x.location === '食堂'), '兜底模板按账插入午饭')
+assert.ok(aligned.every((x, i) => i === 0 || x.start === aligned[i - 1].end), '切分后仍然连续')
 
 console.log('ALL NOW TESTS PASSED')
