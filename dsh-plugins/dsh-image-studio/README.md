@@ -200,7 +200,13 @@ node --check lib/client.js
 
 ## 我们改的地方
 
-暂无；这一版按原版搬进仓库，改造从下一轮开始，逐条记在这里。
+| 原版 | 改造版 |
+| --- | --- |
+| 生图说明只有发图策略、关键词和参考库目录 | 多一段「她此刻」：从 `characters/linmengyao/st/*.json` 取人设事实段，从 `runtime/bot-shadow/world/state.json` 取在学校 / 饭点 / 约定 / 天气；路径从 `lib/herfacts.js` 的 `import.meta.url` 往上找仓库根，两处都只读（`lib/herfacts.js`、`lib/prompt.js`、`lib/index.js`） |
+
+读不到时退回什么：仓库根找不到、卡或 `state.json` 读不出来，就返回空串，注入里**不出现这一段**，
+其余发图说明、参考库目录和 `image_generate` / `image_library` 完全按原版走；
+`state.json` 里 `weatherUnknown: true` 时只写「天气没取到，别自己编」，不描述天气。
 
 ## 许可
 

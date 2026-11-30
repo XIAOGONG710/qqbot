@@ -11,6 +11,7 @@
 import { readFileSync } from 'node:fs'
 
 import { abortAllJobs, outputAbs, runGeneration } from './engine.js'
+import { herFactsText, repoRoot } from './herfacts.js'
 import { createHandler, API_PREFIX } from './http.js'
 import { scanAll } from './library.js'
 import { getPresets, loadPresets } from './presets.js'
@@ -215,7 +216,7 @@ export function apply(ctx) {
         name: 'image-studio:guide',
         order: 270,
         text: () => {
-          try { return guideText(getConfig(), scanAll(), getPresets()) } catch { return '' }
+          try { return guideText(getConfig(), scanAll(), getPresets(), herFactsText(repoRoot())) } catch { return '' }
         },
       })
     } catch (error) {

@@ -1,3 +1,4 @@
 # DSH 插件 10 轮改造交接（2026-11-30）
 
 - 第 1 轮：把 `.tmp/plugins/dsh-image-studio/` 原样搬到 `dsh-plugins/dsh-image-studio/`（13 个 lib 文件 + package.json，包名不变）；原目录缺 README/LICENSE/cordis.patch.yml（package.json 里都引用了），从上游补回，README 顶部加了「这是原版，改造见文末」。验证：`node --check` 13 个 lib/*.js 全过。剩余问题：README 的自检段列了 6 个 smoke 脚本，但 .tmp 源包里没有 tests/ 目录，这些脚本目前跑不了；未装插件、未重启 DSH（按硬约束）。
+- 第 2 轮：新增 `lib/herfacts.js`（只读角色卡 `st/linmengyao-boyfriend.json` 的事实段 + `state.json` 的在学校/饭点/约定/天气，路径从 `import.meta.url` 上溯仓库根，读不到返回空串/空对象不抛），接入 `guideText()` 的第 4 个参数并由 `lib/index.js` 传入；README 记了读什么、读不到退回「不出现这一段」。验证：`node --check` 三个改过的 js 全过；实调 `herFactsText` 真/假根都不抛、天气未知时有「别自己编」、`guideText` 带/不带事实段行为正确。**基线问题（非本轮引入）**：`dsh-daily-schedule` 三个 smoke 本来就失败——smoke-host 断言卡里有「贪吃又爱摸鱼」、smoke-wardrobe 断言库里「小鱼→鱼鱼」、smoke-client 断言「小鱼的每日日程」，都与当前卡/无图库不符；本轮未改它们。剩余问题：没装插件、没重启 DSH。
