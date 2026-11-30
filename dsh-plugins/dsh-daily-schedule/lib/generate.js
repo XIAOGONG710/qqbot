@@ -10,7 +10,7 @@ import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
 import { dayFacts, personaText as cardPersona, repoRoot, timetable, worldState } from './herfacts.js'
-import { ensureSegmentCount, fixLocations, fixShortSegments, insertClasses, makeMood, makeTitle, nameClasses, rewriteDetails, sanitizeItems, sanitizeText, weatherUnknownNow } from './repair.js'
+import { ensureSegmentCount, fixLocations, fixShortSegments, insertClasses, makeMood, makeTitle, moodIssue, nameClasses, rewriteDetails, sanitizeItems, sanitizeText, titleIssue, weatherUnknownNow } from './repair.js'
 import { mergeAdjacent, normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { addDays, clock, dateLabel, parseClock, zonedNow } from './time.js'
@@ -112,10 +112,14 @@ export function buildPrompt({ cfg, date, type, hint }) {
     `- 符合人设的性格和习惯，但别夸张成闹剧；睡觉时间合理。`,
     '- 这一天只写她自己的那半。跟他有关的事，只写她这一边的动作：给他发了什么、拍了张照片想给他看、想问又没问、等了多久没等到。不写他会怎么回、不写他说了什么、不写两个人约好的结果——他那边是真的，提前编出来一定对不上。',
     facts ? '- 上面【她这天的事实】里的课、约好的事、已经发生过的、饭点和作业，时间地点一律照写，不改、不漏、不提前也不推后；那几段之外才是你安排的。' : '',
+    '- location 只写一个地点（如「东体育馆」「食堂」「宿舍」「路上」），不要写「从A到B」「A、B」「A和B」「A路上」这种把两个地方连在一起的写法；赶路的过程写进 detail。',
+    '- title 像她自己给这天起的名，6–24 字，带一个具体画面或一句自嘲（如「高数把我按在桌上的一天」「为了两个包子起了个大早」）；不要写「平平」「普通」「又是新的一天」「过完的一天」，不要写「A、B、C，周二的X」这种罗列句式，也不要写「周X：…」这种周报式开头。',
+    '- mood 是她自己的一句口气，6–30 字，短，带点情绪或小念头；不要写「松散又有点赶，下午犯困，晚上拖着不睡」这种四项并列的总结。',
+    '- 同一件事（刷手机、自习、躺着发呆这类）一天里出现两次以上时，detail 写不同的具体情形，别每次都用同一类动作凑数。',
     situations.length ? `- situation：从这些情境里挑最贴近的一个（${situations.join('、')}），都不贴近就留空。` : '',
     ...wp.rules,
     '只输出一个 JSON 对象，不要任何其他文字或代码块标记：',
-    JSON.stringify({ title: '一句话概括这一天', mood: '这一天整体的心情', items: [example] }),
+    JSON.stringify({ title: '为了两个包子起了个大早', mood: '腿有点酸，想早点躺下', items: [example] }),
   ]
   return lines.filter(Boolean).join('\n')
 }
@@ -140,15 +144,14 @@ export function parseSchedule(textOut, date = '') {
   const items = rewriteDetails(fixLocations(counted, date), date)
   if (items.length < 4) throw new Error('模型给的日程太短了')
   const classes = timetable(repoRoot(), date)
-  // 模型给的 title/mood 只要不是空壳就照用，只有空的才让修复层兜一句。
+  // 模型给的 title/mood 只要不是周报味的空壳就照用，否则让修复层兜一句。
   const rawTitle = String(j.title ?? '').trim()
   const rawMood = String(j.mood ?? '').trim()
   // 先剥禁用词再判空壳：否则「按照日程开始新一周」剥完只剩 5 字，会被当成好标题漏过去。
   const cleanedTitle = sanitizeText(rawTitle, date, wx)
   const cleanedMood = sanitizeText(rawMood, date, wx)
-  const shellTitle = /^(过完的一天|平平淡淡的一天|普通的一天|又是新的一天)/.test(cleanedTitle) || /一天。?$/.test(cleanedTitle)
-  const title = cleanedTitle.length >= 6 && !shellTitle ? cleanedTitle : makeTitle(items, date)
-  const mood = cleanedMood.length >= 4 ? cleanedMood : makeMood(classes.length)
+  const title = titleIssue(cleanedTitle).length ? makeTitle(items, date) : cleanedTitle
+  const mood = moodIssue(cleanedMood).length ? makeMood(classes.length) : cleanedMood
   return {
     title: sanitizeText(title, date, wx),
     mood: sanitizeText(mood, date, wx),

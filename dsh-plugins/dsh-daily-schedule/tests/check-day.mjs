@@ -295,6 +295,64 @@ check('C2', items.length >= 12 && items.length <= 20, `段数 ${items.length}，
   check('C19', places.size <= 1, `睡觉地点不一致：${[...places].join('、')}`)
 }
 
+// C20 一个段只能在一个地点：location 不许用连接词把两个地方串起来（「到」「路过」「、」「，」「和」「然后」）。
+// 依据：修日程质量问题；「小卖部到东体育馆」「宿舍、一食堂」不是单一段。
+{
+  const bad = []
+  items.forEach((it, i) => {
+    if (/到|路过|、|，|和|然后/.test(val(it.location))) bad.push(`第 ${i + 1} 段 location="${val(it.location)}"`)
+  })
+  check('C20', bad.length === 0, bad.join('；'))
+}
+
+// C21 title 像她自己给这天起的名：6–24 字，无空壳词、无罗列句式、无周报式开头。
+// 依据：title 不许「平平 / 普通 / 又是新的一天 / 过完的一天」，不许「A、B、C，周二的X」。
+{
+  const t = val(day.title)
+  const bad = []
+  const n = [...t].length
+  if (n < 6 || n > 24) bad.push(`title ${n} 字，要求 6–24`)
+  if (/平平|普通|平凡|又是新的一天|过完的一天|新的一天|开始新一周|新的一周/.test(t)) bad.push(`空壳词：「${t}」`)
+  if (/^(.{0,4}的一天)$/.test(t)) bad.push(`空壳「…的一天」：「${t}」`)
+  if (/^周[一二三四五六日天][：:]/.test(t)) bad.push(`周报式开头：「${t}」`)
+  if ((t.match(/、/g) || []).length >= 2 || (/、/.test(t) && /周[一二三四五六日天]/.test(t))) bad.push(`罗列句式：「${t}」`)
+  check('C21', bad.length === 0, bad.join('；'))
+}
+
+// C22 mood 是她自己的一句口气：6–30 字，不许四项并列的总结式。
+// 依据：mood 不许「松散又有点赶，下午犯困，晚上拖着不睡」这种周报腔。
+{
+  const m = val(day.mood)
+  const bad = []
+  const n = [...m].length
+  if (n < 6 || n > 30) bad.push(`mood ${n} 字，要求 6–30`)
+  if (/[，,][^，,]*[，,]/.test(m)) bad.push(`并列总结式：「${m}」`)
+  check('C22', bad.length === 0, bad.join('；'))
+}
+
+// C23 同一 activity（或同一活动簇）下，detail 的关键词簇一天最多出现 1 次。
+// 关键词簇：刷手机/看视频/刷到/翻照片；自习/看书/写作业；发呆/躺着/什么都不想干。
+// 依据：12:30「刷手机」和 22:30「刷手机」写同一件事不算两段生活。
+{
+  const clusters = [
+    /刷.{0,4}手机|看视频|刷到|翻.{0,6}照片|看剧|追剧|刷剧|短视频|举着手机/,
+    /自习|看书|写作业|翻.{0,3}书|复习|对着课件/,
+    /发呆|躺着|什么都不想干|放空|赖着|发愣|盯着天花板/,
+  ]
+  const clusterOf = (s) => clusters.findIndex((re) => re.test(val(s)))
+  const keyOf = (a) => { const k = clusterOf(a); return k >= 0 ? `簇${k}` : val(a) }
+  const seen = new Set()
+  const bad = []
+  for (const it of items) {
+    const ck = clusterOf(it.detail)
+    if (ck < 0) continue
+    const sig = `${keyOf(it.activity)}|簇${ck}`
+    if (seen.has(sig)) bad.push(`${val(it.start)}-${val(it.end)}「${val(it.activity)}」detail 撞簇：${val(it.detail)}`)
+    seen.add(sig)
+  }
+  check('C23', bad.length === 0, bad.join('；'))
+}
+
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${date}：${results.length - failed.length}/${results.length} PASS${failed.length ? `，失败：${failed.map((r) => r.id).join(' ')}` : '，全绿'}`)
 process.exit(failed.length ? 1 : 0)

@@ -21,6 +21,21 @@ const HOT = /羽绒服|棉袄|毛衣/g
 const coldSwap = { 短袖: '厚卫衣', 短裤: '长裤', 凉鞋: '运动鞋', T恤单穿: '厚外套', T恤: '厚外套' }
 const hotSwap = { 羽绒服: '薄外套', 棉袄: '薄外套', 毛衣: 'T恤' }
 
+// C20 依据：一个段只能在一个地点。「小卖部到东体育馆」「宿舍、一食堂」这类
+// 把两个地方用连接词串起来的 location 不是单一段，取一处、把过渡并进 detail。
+const LOC_JOIN = /到|路过|、|，|和|然后|再|接着|转|至/
+const LOC_WAY = /^(.+?)(路上|途中)$/
+
+// C23 关键词簇：刷手机/看视频/刷到/翻照片、自习/看书/写作业、发呆/躺着/什么都不想干。
+// 同一活动（或同一活动簇）下每个簇一天最多出现一次。
+const CLUSTERS = [
+  { id: 'phone', re: /刷.{0,4}手机|看视频|刷到|翻.{0,6}照片|看剧|追剧|刷剧|短视频|举着手机/ },
+  { id: 'study', re: /自习|看书|写作业|翻.{0,3}书|复习|对着课件/ },
+  { id: 'idle', re: /发呆|躺着|什么都不想干|放空|赖着|发愣|盯着天花板/ },
+]
+export const clusterOf = (s) => CLUSTERS.find((c) => c.re.test(String(s ?? '')))?.id || ''
+const activityKey = (a) => clusterOf(a) || String(a ?? '').trim()
+
 /** 当前账是不是「天气未知」；只对这种账剥天气词，正常账不碰。 */
 export function weatherUnknownNow() {
   return worldState(repoRoot())?.weatherUnknown === true
@@ -124,18 +139,40 @@ export function fixShortSegments(items, date = '', root = repoRoot()) {
   return out
 }
 
-/** C16/C19：工作日不出现「家」；所有睡觉段按通常住处（宿舍）统一。 */
+/** C20：把塞了两个地点的 location 收成单一地点，过渡动作并进本段 detail。
+ *  不另切段——切出来容易造出 <15 分钟的碎片（C14），也把已经写好的 detail 拆散。 */
+function foldLocation(it) {
+  const loc = String(it.location ?? '').trim()
+  if (!loc) return it
+  let place = loc
+  let extra = ''
+  if (LOC_JOIN.test(loc)) {
+    const parts = loc.split(LOC_JOIN).map((x) => x.trim()).filter(Boolean)
+    if (parts.length > 1) { place = parts[0]; extra = parts.slice(1).join('、') }
+  }
+  if (!extra) {
+    const m = loc.match(LOC_WAY) // 「知行楼路上」→ 地点是「路上」，知行楼并进 detail
+    if (m && m[1]) { place = m[2]; extra = m[1] }
+  }
+  if (!extra) return { ...it, location: place }
+  const detail = String(it.detail ?? '').trim()
+  const note = `顺路去${extra}`
+  return { ...it, location: place, detail: detail && !detail.includes(extra) ? `${detail}，${note}` : (detail || note) }
+}
+
+/** C16/C19/C20：工作日不出现「家」；睡觉段按通常住处统一；location 只留一个地点。 */
 export function fixLocations(items, date = '') {
   const wd = new Date(`${date}T00:00:00`).getDay()
   const workday = wd >= 1 && wd <= 5
   return (Array.isArray(items) ? items : []).map((it) => {
-    const next = { ...it }
+    let next = { ...it }
     if (workday) {
       for (const k of ['activity', 'location']) {
         if (typeof next[k] === 'string') next[k] = next[k].replace(/家/g, '宿舍')
       }
     }
     if (/睡觉/.test(String(next.activity ?? ''))) next.location = '宿舍'
+    else next = foldLocation(next)
     return next
   })
 }
@@ -149,15 +186,33 @@ function whenLabel(start) {
   return `${period}${hh}点${m ? `${m}分` : ''}`
 }
 
-/** C18：detail 按「时段 + 这段在做什么 + 具体细节」重写；时段不同就不会撞句。 */
+/** C18/C23：detail 按「时段 + 这段在做什么 + 具体细节」重写；时段不同就不会撞句。
+ *  C23：同一活动（或同一活动簇）下每个关键词簇一天最多一次，撞的那段单独重写。 */
 export function rewriteDetails(items, date = '', root = repoRoot()) {
   const classes = timetable(root, date)
-  return (Array.isArray(items) ? items : []).map((it) => {
+  const seen = new Map() // activityKey -> Set<clusterId>
+  // 完全不沾任何关键词簇的备句：撞簇重写时用它，保证重写后不会再撞。
+  const NEUTRAL = [
+    '换了只手撑着下巴，往窗外看了会儿',
+    '把杯里的水喝完，又续了一点',
+    '旁边有人说了句什么，她笑了一下没接',
+    '低头把袖口卷了卷，没急着起身',
+    '戴上一只耳机，没记清听到哪首',
+    '把外套拉链拉到下巴，缩了缩脖子',
+  ]
+  return (Array.isArray(items) ? items : []).map((it, i) => {
     const a = String(it.activity ?? '')
-        const orig = String(it.detail ?? '').trim()
-    // 模型自己写的 detail 一律保留：后处理只补空，不许把好句子换成模板句，
-    // 那等于把生成层降级成第二个模板生成器。
-    if (orig) return it
+    const key = activityKey(a)
+    let used = seen.get(key)
+    if (!used) { used = new Set(); seen.set(key, used) }
+    const orig = String(it.detail ?? '').trim()
+    const origCluster = clusterOf(orig)
+    // 模型自己写的 detail 一律保留：后处理只补空，不许把好句子换成模板句。
+    // 唯一的例外：和前面同一活动撞了同一关键词簇——只重写超出的那一段。
+    if (orig && !(origCluster && used.has(origCluster))) {
+      if (origCluster) used.add(origCluster)
+      return it
+    }
     const c = classes.find((x) => a.includes(x.name))
     // 睡不醒的几段按各自活动写，别连着三句「醒着躺了会儿」（C18 要的是真不重复）。
     const wake = {
@@ -167,41 +222,71 @@ export function rewriteDetails(items, date = '', root = repoRoot()) {
       眯了个回笼觉: '眯了个回笼觉，醒得有点懵',
       半睡半醒躺会儿: '半睡半醒躺了一阵',
     }
-    let detail
-    if (c) detail = `上${c.fullName || c.name}，在${c.room || '教室'}跟着老师记了几页`
-    else if (/睡觉/.test(a)) detail = `睡下，中间没怎么醒`
-    else if (wake[a]) detail = `${wake[a]}`
-    else if (/洗衣服|收拾桌子/.test(a)) detail = `${a.includes('洗衣服') ? '把衣服洗了晾上' : '把桌子擦干净了'}`
-    else if (/起床|洗漱/.test(a)) detail = `起床洗漱，刚醒还有点迷糊`
-    else if (/吃|饭/.test(a)) detail = `${orig && !/^吃/.test(orig) ? `吃的${orig}` : (orig || `吃了${/早饭/.test(a) ? '早饭' : /晚饭/.test(a) ? '晚饭' : '午饭'}`)}，慢慢吃完`
-    else if (/自习|看书|图书馆/.test(a)) detail = `在图书馆，翻了会儿书，座位靠窗`
-    else if (/作业|写/.test(a)) detail = `写东西，卡在中间那道题`
-    else if (/散步|走走|操场|出去/.test(a)) detail = `出去转了转，校园里挺安静`
-    else if (/回宿舍|路上/.test(a)) detail = `往回走，路上人不多`
-    else if (/追剧|看剧/.test(a)) detail = `接着看剧，看到一半有点走神`
-    else if (/刷手机/.test(a)) detail = `刷了会儿手机，没怎么说话`
-    else if (/打游戏/.test(a)) detail = `开了两局游戏，输赢没放心上`
-    else if (/在宿舍休息|休息/.test(a)) detail = `在宿舍歇着，刷了会儿手机`
-    else if (/洗|收拾/.test(a)) detail = `收拾完，终于闲下来`
-    else detail = `在${it.location || '那儿'}，${a}，没什么特别的事`
+    let pool = []
+    if (c) pool = [`上${c.fullName || c.name}，在${c.room || '教室'}跟着老师记了几页`, '听老师讲到这里，顺手在书角画了个记号']
+    else if (/睡觉/.test(a)) pool = ['睡下，中间没怎么醒', '被子裹紧了些，一觉到天亮']
+    else if (wake[a]) pool = [wake[a], '睁开眼又闭上，赖了会儿才起身']
+    else if (/洗衣服|收拾桌子/.test(a)) pool = [a.includes('洗衣服') ? '把衣服洗了晾上' : '把桌子擦干净了', '水凉，搓完手都红了']
+    else if (/起床|洗漱/.test(a)) pool = ['起床洗漱，刚醒还有点迷糊', '对着镜子把头发拢了拢']
+    else if (/吃|饭/.test(a)) pool = [`吃了${/早饭/.test(a) ? '早饭' : /晚饭/.test(a) ? '晚饭' : '午饭'}，慢慢吃完`, '端到桌上，趁热吃了几口']
+    else if (/自习|看书|图书馆/.test(a)) pool = ['在图书馆，翻了会儿书，座位靠窗', '对着讲义划了几处重点']
+    else if (/作业|写/.test(a)) pool = ['写东西，卡在中间那道题', '一边写一边咬笔帽，进度不快']
+    else if (/散步|走走|操场|出去/.test(a)) pool = ['出去转了转，校园里挺安静', '绕着操场走了一圈，风有点凉']
+    else if (/回宿舍|路上/.test(a)) pool = ['往回走，路上人不多', '走得不快，到楼下才停住']
+    else if (/追剧|看剧/.test(a)) pool = ['接着看剧，看到一半有点走神', '这一集看完了，没急着点下一集']
+    else if (/刷手机/.test(a)) pool = ['刷了会儿手机，没怎么说话', '举着手机翻了翻相册，又放下']
+    else if (/打游戏/.test(a)) pool = ['开了两局游戏，输赢没放心上', '打到一半有人喊，先退了出来']
+    else if (/在宿舍休息|休息/.test(a)) pool = ['在宿舍歇着，刷了会儿手机', '靠着椅背缓了缓，没急着动']
+    else if (/洗|收拾/.test(a)) pool = ['收拾完，终于闲下来', '把东西归置好，手才算空出来']
+    else pool = [`在${it.location || '那儿'}，${a}，没什么特别的事`, '待了一会儿，没什么特别的事发生']
+    // 只挑第一个不撞已用簇的：宁可写中性句，也不让同簇的 detail 再出现一次。
+    const detail = pool.find((d) => { const cl = clusterOf(d); return !cl || !used.has(cl) }) ?? NEUTRAL[i % NEUTRAL.length]
+    const cl = clusterOf(detail)
+    if (cl) used.add(cl)
     return { ...it, detail }
   })
 }
 
-/** C17：标题用当天最具体的一件事，空壳标题一律不用。 */
+/** C17/C21：标题像她自己给这天起的名——一个具体画面或一句自嘲，不写周报式总结。 */
 export function makeTitle(items, date = '', root = repoRoot()) {
-  const classes = timetable(root, date)
-  if (classes.length) {
-    const names = classes.slice(0, 2).map((c) => String(c.name))
-    return `${names.join('和')}那几节课，上得挺踏实`
-  }
-  const pick = (Array.isArray(items) ? items : []).find((it) => /散步|走走|操场|小卖部|洗衣服|收拾桌子|出去/.test(String(it?.activity ?? '')))
-  const what = pick ? String(pick.activity) : '起床收拾屋子'
-  return `${what}，这天过得挺松快`
+  const list = Array.isArray(items) ? items : []
+  const has = (re) => list.some((it) => re.test(String(it?.activity ?? '')))
+  if (has(/作业/)) return '被作业按在桌上写的一天'
+  if (has(/体育|羽毛球|操场|跑/)) return '上完体育课，腿都不是自己的'
+  if (has(/喂猫|土豆/)) return '为了楼下那只土豆，多蹲了十分钟'
+  if (has(/课/)) return '被课表牵着走，没敢走神'
+  if (has(/小卖部|买|包子|早饭/)) return '为了两个包子起了个大早'
+  if (has(/刷手机|追剧|看剧/)) return '说好早睡，结果刷手机刷到十二点'
+  return '今天也没赶上早八，算了'
 }
 
 export function makeMood(classesCount = 0) {
-  return classesCount ? '有点累但心里挺踏实' : '松快，懒洋洋的挺舒服'
+  return classesCount ? '腿有点酸，不过心里挺踏实' : '懒洋洋的，什么都不太想干'
+}
+
+// C21/C22：生成层写出周报味的 title / mood 时不采用，交给上面的兜底。
+const TITLE_BANNED = /平平|普通|平凡|又是新的一天|过完的一天|新的一天|开始新一周|新的一周/
+const MOOD_SUMMARY = /[，,][^，,]*[，,]/
+export function titleIssue(t) {
+  const s = String(t ?? '').trim()
+  const bad = []
+  const n = [...s].length
+  if (n < 6 || n > 24) bad.push(`title ${n} 字，要求 6–24`)
+  if (TITLE_BANNED.test(s)) bad.push(`title 含空壳词：「${s}」`)
+  // 与 C17 的 shell 规则对齐：前缀 ≤4 字的「…的一天」是空壳，不采用；
+  // 「被作业按在桌上写的一天」这种具体画面前缀长，不受影响。
+  if (/^(.{0,4}的一天)$/.test(s)) bad.push(`title 空壳「…的一天」：「${s}」`)
+  if (/^周[一二三四五六日天][：:]/.test(s)) bad.push(`title 周报式开头：「${s}」`)
+  if ((s.match(/、/g) || []).length >= 2 || (/、/.test(s) && /周[一二三四五六日天]/.test(s))) bad.push(`title 罗列句式：「${s}」`)
+  return bad
+}
+export function moodIssue(m) {
+  const s = String(m ?? '').trim()
+  const bad = []
+  const n = [...s].length
+  if (n < 6 || n > 30) bad.push(`mood ${n} 字，要求 6–30`)
+  if (MOOD_SUMMARY.test(s)) bad.push(`mood 并列总结式：「${s}」`)
+  return bad
 }
 
 // C4 依据：课表是账上的硬事实。模型常把上课时间写成「在图书馆自习」，
