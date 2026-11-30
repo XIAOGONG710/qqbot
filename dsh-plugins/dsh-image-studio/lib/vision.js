@@ -59,10 +59,25 @@ export function analyzePrompt(category, hint) {
 export function parseFields(text) {
   let s = String(text ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
   const a = s.indexOf('{')
-  const b = s.lastIndexOf('}')
-  if (a < 0 || b <= a) throw new Error(`识图结果不是 JSON：${s.slice(0, 120)}`)
+  if (a < 0) throw new Error(`识图结果不是 JSON：${s.slice(0, 120)}`)
+  // 用配对括号找对象结尾，不用 lastIndexOf('}')：模型在 JSON 后面补的说明文字里若带 }，
+  // 老写法会抓错收尾、整段识图结果作废。字符串里的 { } 不算括号。
+  let depth = 0, end = -1, inStr = false, esc = false
+  for (let i = a; i < s.length; i++) {
+    const ch = s[i]
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === '{') depth++
+    else if (ch === '}') { if (--depth === 0) { end = i; break } }
+  }
+  if (end < 0) throw new Error(`识图结果不是 JSON：${s.slice(0, 120)}`)
   let j
-  try { j = JSON.parse(s.slice(a, b + 1)) } catch (e) { throw new Error(`识图结果解析失败：${e.message}`) }
+  try { j = JSON.parse(s.slice(a, end + 1)) } catch (e) { throw new Error(`识图结果解析失败：${e.message}`) }
   const list = (v) => (Array.isArray(v) ? v : typeof v === 'string' ? v.split(/[,，、]/) : [])
     .map((x) => String(x).trim().replace(/^#/, '')).filter(Boolean).slice(0, 12)
   return {
