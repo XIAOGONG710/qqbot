@@ -211,7 +211,7 @@ export function alignMeals(items, cfg, date) {
   return normalizeItems(out)
 }
 
-async function askModel(ctx, cfg, prompt, signal) {
+export async function askModel(ctx, cfg, prompt, signal) {
   const llm = service(ctx, 'llm')
   if (!llm || typeof llm.stream !== 'function') throw new Error('DSH 的模型服务不可用')
   const { provider, model, route } = await resolveRoute(ctx, cfg)

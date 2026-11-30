@@ -15,6 +15,7 @@ import { abortAll, tick } from './runner.js'
 import { linkItems } from './dress.js'
 import { applyChange, findItem } from './schedule.js'
 import { parseClock } from './time.js'
+import { reviseDay } from './revise.js'
 import { getConfig, loadConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { lifeCommand, sessionDecision, sessionFromAssembly } from './sessions.js'
 import { addDays, zonedNow } from './time.js'
@@ -165,6 +166,48 @@ export function apply(ctx) {
     return () => { clearTimeout(first); clearInterval(timer) }
   }, 'dsh-daily-schedule: timer')
 
+  // 他真回了消息之后，把当天已经过去、跟他有关的那几段补成真的（revise.js）。
+  // 昨晚生成时他那半边是猜的，这里换成真的；限流两次至少 20 分钟、一天最多 15 次。
+  ctx.effect(() => {
+    const offs = []
+    let last = 0
+    let used = 0
+    let usedDay = ''
+    const collect = (agent) => {
+      const pending = []
+      offs.push(agent.ctx.on('agent/inbox/claimed', ({ message }) => {
+        if (message?.source?.kind !== 'user') return
+        const text = messageText(message)
+        if (text) pending.push(text)
+      }))
+      offs.push(agent.ctx.on('agent/turn-stopping', () => {
+        if (!pending.length) return
+        const facts = pending.splice(0).join('\n').slice(0, 1500)
+        const cfg = getConfig()
+        if (!cfg.enabled) return
+        const now = zonedNow(timeZoneOf(cfg))
+        if (now.date !== usedDay) { usedDay = now.date; used = 0 }
+        if (used >= 15 || Date.now() - last < 20 * 60_000) return
+        last = Date.now()
+        used++
+        reviseDay({ ctx, date: now.date, facts }).catch((e) => log('warn', `补日程失败：${e?.message || e}`))
+      }))
+    }
+    if (typeof ctx.on === 'function') {
+      offs.push(ctx.on('agent/created', ({ agent }) => {
+        try { collect(agent) } catch (e) { log('warn', `补日程挂不上：${e?.message || e}`) }
+      }))
+    }
+    return () => { for (const off of offs) { try { off?.() } catch {} } }
+  }, 'dsh-daily-schedule: revise')
+
   const cfg = getConfig()
   log('info', `每日日程已加载：${cfg.enabled ? '开' : '关'} · ${cfg.characterName} · 每晚 ${cfg.generateAt} 生成 · ${timeZoneOf(cfg)}`)
+}
+
+function messageText(message) {
+  const c = message?.content
+  if (typeof c === 'string') return c.trim()
+  if (Array.isArray(c)) return c.map((x) => (typeof x === 'string' ? x : x?.text || '')).join(' ').trim()
+  return ''
 }
