@@ -99,8 +99,23 @@ export function normalizeItems(list) {
   }
   const finish = (arr) => {
     if (arr.length > 40) {
-      issues.push(`段数 ${arr.length} 超过 40，已截断，末尾可能不完整`)
-      arr.length = 40
+      // 直接 arr.length = 40 会把当天最后几小时（通常正是睡觉）整段扔掉，
+      // 破坏「00:00–24:00 连续覆盖」这条最硬的契约。改成合并最短的相邻段压到 40，
+      // 细节折进 detail，覆盖不变。
+      issues.push(`段数 ${arr.length} 超过 40，合并相邻段压到 40，覆盖不变`)
+      let guard = 0
+      while (arr.length > 40 && guard++ < 200) {
+        let best = -1
+        let bestLen = Infinity
+        for (let i = 0; i + 1 < arr.length; i++) {
+          const len = arr[i].e - arr[i].s + arr[i + 1].e - arr[i + 1].s
+          if (len < bestLen) { bestLen = len; best = i }
+        }
+        if (best < 0) break
+        const a = arr[best], b = arr[best + 1]
+        const detail = [a.detail, b.detail && b.detail !== a.detail ? b.detail : ''].filter(Boolean).join('；').slice(0, 240)
+        arr.splice(best, 2, { ...a, e: b.e, detail })
+      }
     }
     const result = arr.map(({ s, e, ...rest }) => ({ start: clock(s), end: clock(e), ...rest }))
     if (issues.length) {
