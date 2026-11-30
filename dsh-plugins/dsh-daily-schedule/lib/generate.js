@@ -187,6 +187,15 @@ export function parseSchedule(textOut, date = '') {
   // 文本层的毛病（禁用词 / 瞎写天气 / 反季穿搭）在 normalizeItems 之前剥干净。
   const wx = weatherUnknownNow()
   const cleaned = sanitizeItems(j.items, date, wx)
+  // 必须先查模型自己写出了几段：normalizeItems 会把空数据补成整日「在宿舍」，
+  // 放在它之后再查 <4 段永远是 12/20 段，形同虚设——模型吐 {"items":[{}]} 也会被当成
+  // 一次成功的 LLM 生成存下来，不再走类型模板兜底。
+  const usable = cleaned.filter((it) => {
+    if (!it || typeof it !== 'object') return false
+    const s = parseClock(it.start), e = parseClock(it.end)
+    return s !== null && e !== null && e > s && String(it.activity ?? '').trim() !== ''
+  }).length
+  if (usable < 4) throw new Error(`模型给的日程只有 ${usable} 段能用（要至少 4 段）`)
   // normalizeItems 顺手合并相邻重复段（C13）；它也可能自己补出「睡觉 / 在宿舍休息」段。
   const normalized = normalizeItems(cleaned)
   // 漏掉的课按账上的课表插回去（覆盖模型写成「在图书馆自习」的那段），已覆盖的课补上课名。
