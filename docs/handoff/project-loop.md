@@ -25,3 +25,4 @@
 - 轮次 15｜`packages/bot/src/language/chat-review.ts` 的 `parseReviewDecision` 同样用 `lastIndexOf('}')`：模型在回顾 JSON 后补说明就抓错收尾，整晚自我回顾作废｜改为配对括号扫描（忽略字符串内括号），新增 `packages/bot/test/chat-review-json-review.test.ts` 正反例｜新用例 + `chat-review.test.ts` 共 8/8 过｜38889e7a
 - 轮次 16｜`packages/bot/src/language/speech-notes.ts` 的 `parseNotesDecision` 同样用 `lastIndexOf('}')`：模型在整理结果后补带 } 的说明就抓错收尾，整批口头习惯整理作废｜改为配对括号扫描，新增 `packages/bot/test/speech-notes-json-review.test.ts` 正反例｜新用例 + `speech-notes.test.ts` 共 24/24 过｜fd77b38a
 - 轮次 17｜`packages/bot/src/life/promises.ts` 的 `parsePromises` 同样用 `lastIndexOf('}')`：模型在抽取结果后补带 } 的说明就解析失败，整轮承诺/回答抽取作废、本该记下的事丢了｜改为配对括号扫描，新增 `packages/bot/test/promises-json-review.test.ts` 正反例｜新用例 + `promises.test.ts` 共 26/26 过｜dd6c36d9
+- 轮次 18｜`packages/bot/src/proactive/follow-ups.ts` 的 `parseExtraction` 同样用 `lastIndexOf('}')`：模型在抽取结果后补带 } 的说明就整轮作废，待跟进事项没记下｜改为配对括号扫描，新增 `packages/bot/test/follow-ups-json-review.test.ts` 正反例｜新用例 + `follow-ups.test.ts` 共 17/17 过｜6e97c5aa

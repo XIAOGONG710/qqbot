@@ -71,8 +71,23 @@ export interface Extracted {
 /** 模型的输出 → 结构；不是要的格式就抛错（下次再抽） */
 export function parseExtraction(text: string): Extracted {
     const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end < start) throw new Error('模型输出里没有 JSON');
+    if (start < 0) throw new Error('模型输出里没有 JSON');
+    // 按配对括号取结尾：模型在抽取结果后补一句带 } 的说明时，lastIndexOf('}')
+    // 会抓错收尾，本该记下的待跟进事项整轮抽不出来。字符串里的括号不算。
+    let depth = 0, end = -1, inStr = false, esc = false;
+    for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '{') depth++;
+        else if (ch === '}') { if (--depth === 0) { end = i; break; } }
+    }
+    if (end < 0) throw new Error('模型输出里没有 JSON');
     let data: unknown;
     try { data = JSON.parse(text.slice(start, end + 1)); }
     catch { throw new Error('待跟进模型输出不是有效 JSON'); }
