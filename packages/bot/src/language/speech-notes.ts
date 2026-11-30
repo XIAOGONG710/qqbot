@@ -259,8 +259,23 @@ export interface NotesDecision {
 /** 从模型的回复里取出那个 JSON（可能带代码围栏、前后有话）；取不出返回 undefined。空对象 = 今天没什么想法 */
 export function parseNotesDecision(text: string): NotesDecision | undefined {
     const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end <= start) return undefined;
+    if (start < 0) return undefined;
+    // 按配对括号取 JSON 结尾：模型在结果后补一句带 } 的说明时，lastIndexOf('}')
+    // 会抓错收尾，一整批口头习惯的整理被当没做。字符串里的括号不算。
+    let depth = 0, end = -1, inStr = false, esc = false;
+    for (let i = start; i < text.length; i++) {
+        const ch = text[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === '{') depth++;
+        else if (ch === '}') { if (--depth === 0) { end = i; break; } }
+    }
+    if (end < 0) return undefined;
     let value: unknown;
     try { value = JSON.parse(text.slice(start, end + 1)); } catch { return undefined; }
     if (!isObject(value)) return undefined;
