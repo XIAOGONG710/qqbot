@@ -19,9 +19,44 @@ const RELATED = /他|宝宝|发消息|给他|等他|连麦/
 function extractJson(text) {
   const s = String(text ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
   const a = s.indexOf('{')
-  const b = s.lastIndexOf('}')
-  if (a < 0 || b <= a) throw new Error(`修订没有返回 JSON：${s.slice(0, 120)}`)
-  return JSON.parse(s.slice(a, b + 1))
+  if (a < 0) throw new Error(`修订没有返回 JSON：${s.slice(0, 120)}`)
+  const body = s.slice(a)
+  // 从最靠前的 } 起逐个试：完整 JSON 会在它自己的收尾 } 处解析成功，
+  // 不会误抓模型在 JSON 后面补的说明文字里的 }。
+  for (let b = body.indexOf('}'); b >= 0; b = body.indexOf('}', b + 1)) {
+    try { return JSON.parse(body.slice(0, b + 1)) } catch { /* 继续找 */ }
+  }
+  // 模型把 JSON 截在半截（没有收尾 ] }）：捞回已经写完整的 item 对象，
+  // 跟 generate.js 的 salvageTruncated 一个思路——别因为少个括号丢掉整轮修订。
+  const itemsAt = /"items"\s*:\s*\[/.exec(body)
+  if (itemsAt) {
+    const items = []
+    let depth = 0, start = -1, inStr = false, esc = false
+    for (let i = itemsAt.index + itemsAt[0].length; i < body.length; i++) {
+      const ch = body[i]
+      if (inStr) {
+        if (esc) esc = false
+        else if (ch === '\\') esc = true
+        else if (ch === '"') inStr = false
+        continue
+      }
+      if (ch === '"') { inStr = true; continue }
+      if (ch === '{') { if (depth === 0) start = i; depth++ }
+      else if (ch === '}') {
+        depth--
+        if (depth === 0 && start >= 0) {
+          try {
+            const o = JSON.parse(body.slice(start, i + 1))
+            if (o && typeof o === 'object' && typeof o.start === 'string' && typeof o.detail === 'string') items.push(o)
+          } catch { /* 半截对象丢掉 */ }
+          start = -1
+        }
+        if (depth < 0) break
+      } else if (ch === ']' && depth === 0) break
+    }
+    if (items.length) return { items }
+  }
+  throw new Error(`修订没有返回 JSON：${s.slice(0, 120)}`)
 }
 
 function revisePrompt(day, segs, facts) {
