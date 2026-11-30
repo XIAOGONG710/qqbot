@@ -156,6 +156,9 @@ export function rewriteDetails(items, date = '', root = repoRoot()) {
     const a = String(it.activity ?? '')
     const w = whenLabel(it.start)
     const orig = String(it.detail ?? '').trim()
+    // 模型自己写的 detail 一律保留：后处理只补空，不许把好句子换成模板句，
+    // 那等于把生成层降级成第二个模板生成器。
+    if (orig) return it
     const c = classes.find((x) => a.includes(x.name))
     // 睡不醒的几段按各自活动写，别连着三句「醒着躺了会儿」（C18 要的是真不重复）。
     const wake = {
@@ -190,7 +193,7 @@ export function rewriteDetails(items, date = '', root = repoRoot()) {
 export function makeTitle(items, date = '', root = repoRoot()) {
   const classes = timetable(root, date)
   if (classes.length) {
-    const names = classes.slice(0, 2).map((c) => String(c.fullName || c.name).slice(0, 8))
+    const names = classes.slice(0, 2).map((c) => String(c.name))
     return `${names.join('和')}那几节课，上得挺踏实`
   }
   const pick = (Array.isArray(items) ? items : []).find((it) => /散步|走走|操场|小卖部|洗衣服|收拾桌子|出去/.test(String(it?.activity ?? '')))

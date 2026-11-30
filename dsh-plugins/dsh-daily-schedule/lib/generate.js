@@ -139,9 +139,18 @@ export function parseSchedule(textOut, date = '') {
   const items = rewriteDetails(fixLocations(counted, date), date)
   if (items.length < 4) throw new Error('模型给的日程太短了')
   const classes = timetable(repoRoot(), date)
+  // 模型给的 title/mood 只要不是空壳就照用，只有空的才让修复层兜一句。
+  const rawTitle = String(j.title ?? '').trim()
+  const rawMood = String(j.mood ?? '').trim()
+  // 先剥禁用词再判空壳：否则「按照日程开始新一周」剥完只剩 5 字，会被当成好标题漏过去。
+  const cleanedTitle = sanitizeText(rawTitle, date, wx)
+  const cleanedMood = sanitizeText(rawMood, date, wx)
+  const shellTitle = /^(过完的一天|平平淡淡的一天|普通的一天|又是新的一天)/.test(cleanedTitle) || /一天。?$/.test(cleanedTitle)
+  const title = cleanedTitle.length >= 6 && !shellTitle ? cleanedTitle : makeTitle(items, date)
+  const mood = cleanedMood.length >= 4 ? cleanedMood : makeMood(classes.length)
   return {
-    title: sanitizeText(makeTitle(items, date), date, wx),
-    mood: sanitizeText(makeMood(classes.length), date, wx),
+    title: sanitizeText(title, date, wx),
+    mood: sanitizeText(mood, date, wx),
     items,
     issues: normalized.issues ?? [],
   }

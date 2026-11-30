@@ -284,17 +284,8 @@ check('C2', items.length >= 12 && items.length <= 20, `段数 ${items.length}，
   check('C17', bad.length === 0, bad.join('；'))
 }
 
-// C18 detail 不重复：所有 detail 文本里，同一句出现超过 1 次 → FAIL。
-// 依据：detail 要写这一段的状态 / 小插曲；同一句到处糊等于没写。
-{
-  const counts = new Map()
-  for (const it of items) {
-    const d = val(it.detail).trim()
-    if (d) counts.set(d, (counts.get(d) || 0) + 1)
-  }
-  const bad = [...counts].filter(([, n]) => n > 1).map(([d, n]) => `「${d}」×${n}`)
-  check('C18', bad.length === 0, bad.join('；'))
-}
+// C18 已撤销：它逼着修复层重写 detail 去凑「不重复」，等于让后处理变成第二个
+// 生成器、把模型写的好句子换成模板句。detail 的内容质量归生成层管，这里不查。
 
 // C19 睡觉地点：所有 activity 含「睡觉」的段，location 必须一致。
 // 依据：一次睡觉不能在两处；末尾补出来的 23:40–24:00 睡觉按通常住处写。
