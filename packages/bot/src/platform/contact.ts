@@ -267,7 +267,7 @@ export interface ContactPipelineOptions {
     onSilence?: (info: SilenceInfo) => void;
     /**
      * 开了长期记忆时原始聊天只放最近几轮、更早的整理成要点（ADR 0043 离线实验，只有模拟器传）。
-     * 不传是最近 80 条（ADR 0036 决策 3），线上不传
+     * 不传是最近 120 条（ADR 0036 决策 3），线上不传
      */
     contextWindow?: TurnWindow & { summarize: Summarizer };
     /** 解释器上注册的、要参与一轮回复的模块（ADR 0336）；拼提示词时排在迁移前的旧逻辑前面，各段按槽位表排 */

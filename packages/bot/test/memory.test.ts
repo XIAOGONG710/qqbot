@@ -399,7 +399,7 @@ describe('长期记忆：召回与关系概况', () => {
 
     test('记忆变淡（ADR 0018）：请求带实体名和背后的事实、多取一些；他这次的话里有实体名就想起，名单里的称呼不算', async () => {
         const now = T0 + 24 * 60 * MIN;
-        const old = new Date(now - 45 * 24 * 60 * MIN).toISOString();
+        const old = new Date(now - 200 * 24 * 60 * MIN).toISOString();
         const results: RecallResult[] = [
             { id: '1', text: '阿明去了海底捞', occurred_start: old, entities: ['阿明', '海底捞'] },
             { id: '2', text: '阿明感冒了', occurred_start: old, entities: ['阿明'] },

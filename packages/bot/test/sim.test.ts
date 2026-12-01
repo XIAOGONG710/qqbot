@@ -496,7 +496,7 @@ describe('模拟器：跑场景（假模型、假 Hindsight）', () => {
         }
     });
 
-    test('长上下文场景（DSH 复核 ADR 0036 P2-8）：开场就超过 80 条；她照抄事先聊天里的收尾，每一轮 noRepeat 都不过', async () => {
+    test('长上下文场景（DSH 复核 ADR 0036 P2-8）：事先三天的聊天都在窗口里；她照抄事先聊天里的收尾，每一轮 noRepeat 都不过', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'qqbot-sim-long-'));
         const hindsight: SimHindsight = {
             putBank: async () => {}, retain: async () => {}, recall: async () => [],
@@ -510,13 +510,15 @@ describe('模拟器：跑场景（假模型、假 Hindsight）', () => {
             const scenario = loadScenario(join(repoRoot, 'packages/bot/sim/long-context-memory.json'));
             const result = await runScenario(scenario, { runId: 'long', dataDir: dir, card, llm, prompt, hindsight, generate, settle: { quietMs: 50, maxMs: 200 } });
             const all = result.steps.flatMap(s => s.checks);
-            assert.ok(all.some(c => c.pipeline && c.ok && c.text.includes('较早的聊天原文')), '开场就有原文不放');
+            const trimmed = all.find(c => c.text.includes('较早的聊天原文'));
+            assert.ok(trimmed?.ok, `开场就按 120 条上限剪掉最早的原文（${trimmed?.text ?? '没有这条检查'}）`);
             const repeats = all.filter(c => c.text.startsWith('没把这次运行里说过的话再说一遍'));
             assert.equal(repeats.length, 9);
             assert.ok(repeats.every(c => !c.ok && c.text.includes('前面的「别熬太晚」')));
-            // 放进提示词的原文最多 80 条（ADR 0036 决策 3）：10-07 说的面试不在里面
+            // 放进提示词的原文最多 120 条（2026-11-27 由 80 放宽）：事先聊天补到 126 条，开场就把最早的 7 条剪掉，
+            // 10-07 说的面试被剪出窗口、只靠记忆；10-09 傍晚的电饭锅还在窗口里
             const said = (m: OpenAIMessage[]) => m.map(x => x.content).join('\n');
-            assert.ok(!said(prompts[0]!).includes('下周三下午两点有个面试'));
+            assert.ok(!said(prompts[0]!).includes('下周三下午两点有个面试'), '120 条窗口外的更早原文不放：10-07 的面试只靠记忆');
             assert.ok(said(prompts[0]!).includes('电饭锅煮糊了'));
         } finally {
             rmSync(dir, { recursive: true, force: true });

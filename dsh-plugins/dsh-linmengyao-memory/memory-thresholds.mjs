@@ -21,8 +21,8 @@ const DAY = 24 * HOUR
  */
 export const MEMORY_THRESHOLD_SPECS = Object.freeze({
   // ── 两边共用 ──
-  clearDays: { value: 7, min: 1, max: 365, readers: ['qq', 'dsh'], where: 'fading.ts CLEAR_DAYS；index.js MEMORY_CLEAR_DAYS', note: '只提过一次的事几天以内记得清楚（提过两次以上、周记和阶段总结翻倍）；QQ 提示词里的聊天原文也只放这么多天以内的' },
-  vagueDays: { value: 30, min: 1, max: 3650, readers: ['qq', 'dsh'], where: 'fading.ts VAGUE_DAYS；index.js MEMORY_VAGUE_DAYS', note: '几天以内记个大概；再早的想不起来，他提到相关的人和事才想起' },
+  clearDays: { value: 30, min: 1, max: 365, readers: ['qq', 'dsh'], where: 'fading.ts CLEAR_DAYS；index.js MEMORY_CLEAR_DAYS', note: '只提过一次的事几天以内记得清楚（提过两次以上、周记和阶段总结翻倍）；QQ 提示词里的聊天原文也只放这么多天以内的' },
+  vagueDays: { value: 180, min: 1, max: 3650, readers: ['qq', 'dsh'], where: 'fading.ts VAGUE_DAYS；index.js MEMORY_VAGUE_DAYS', note: '几天以内记个大概；再早的想不起来，他提到相关的人和事才想起' },
   crossWindowMs: { value: 6 * HOUR, min: 10 * MINUTE, max: 7 * DAY, readers: ['qq', 'dsh'], where: 'cross-recent.ts CROSS_WINDOW_MS；index.js CROSS_WINDOW_MS', note: '两边互读最近几轮时只看这么久以内的（更早的靠语义召回）' },
   crossLineChars: { value: 200, min: 20, max: 2000, readers: ['qq', 'dsh'], where: 'cross-recent.ts CROSS_LINE_CHARS；index.js CROSS_LINE_CHARS', note: '互读最近几轮时每句最多放多少字' },
   crossTailBytes: { value: 64 * 1024, min: 4 * 1024, max: 1024 * 1024, readers: ['qq', 'dsh'], where: 'cross-recent.ts TAIL_BYTES；index.js CROSS_TAIL_BYTES', note: '互读时从聊天 / 桌面记录文件尾部最多读多少字节' },
@@ -32,8 +32,8 @@ export const MEMORY_THRESHOLD_SPECS = Object.freeze({
   recallTimeoutMs: { value: 3000, min: 200, max: 30_000, readers: ['qq', 'dsh'], where: 'config.ts DEFAULTS.memory.recallTimeoutMs；index.js recallAll 的 3000', note: '每一轮召回最多等多久，到点就不带记忆照常聊（QQ 的 config.json 里 memory.recallTimeoutMs 写了数时仍以它为准）' },
   feelingCoarseAfterDays: { value: 90, min: 7, max: 3650, readers: ['qq', 'dsh'], where: 'feeling-ledger.ts COARSE_AFTER_DAYS；index.js FEELING_COARSE_AFTER_DAYS', note: '感觉账里多少天以前的降成「粗」（开心、松口气不降）' },
   // ── 只有 QQ 读 ──
-  rawMessages: { value: 80, min: 10, max: 1000, readers: ['qq'], where: 'fading.ts RAW_MESSAGES', note: '提示词里的原始聊天最多几条' },
-  maxRecalled: { value: 12, min: 1, max: 50, readers: ['qq'], where: 'long-term.ts MAX_RECALLED', note: '他的私人记忆最多放几条' },
+  rawMessages: { value: 120, min: 10, max: 1000, readers: ['qq'], where: 'fading.ts RAW_MESSAGES', note: '提示词里的原始聊天最多几条' },
+  maxRecalled: { value: 16, min: 1, max: 50, readers: ['qq'], where: 'long-term.ts MAX_RECALLED', note: '他的私人记忆最多放几条' },
   sharedRecalled: { value: 6, min: 1, max: 50, readers: ['qq'], where: 'long-term.ts SHARED_RECALLED', note: '公共记忆最多放几条' },
   personRecalled: { value: 6, min: 1, max: 50, readers: ['qq'], where: 'long-term.ts PERSON_RECALLED', note: '被提起的人的记忆最多放几条' },
   todayOthers: { value: 3, min: 0, max: 20, readers: ['qq'], where: 'long-term.ts TODAY_OTHERS', note: '新一段对话里「今天跟别人聊过的」最多几条' },

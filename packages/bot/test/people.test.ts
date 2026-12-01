@@ -307,9 +307,9 @@ describe('模拟器里名单的其他人（ADR 0016，假模型、假 Hindsight�
             putBank: async () => {},
             retain: async () => {},
             recall: async () => [
-                { id: '1', text: '鸽鸽去杭州出差', document_id: 'diary:2026-08-27', tags: ['qq-public'], occurred_start: '2026-08-27T12:00:00+08:00', entities: ['鸽鸽', '杭州'] },
-                { id: '2', text: '鸽鸽换了工作', document_id: 'diary:2026-08-20', tags: ['qq-public'], occurred_start: '2026-08-20T12:00:00+08:00', entities: ['鸽鸽'] },
-                { id: '3', text: '鸽鸽去看了演唱会', document_id: 'diary:2026-09-25', tags: ['qq-public'], occurred_start: '2026-09-25T12:00:00+08:00' },
+                { id: '1', text: '鸽鸽去杭州出差', document_id: 'diary:2026-02-10', tags: ['qq-public'], occurred_start: '2026-02-10T12:00:00+08:00', entities: ['鸽鸽', '杭州'] },
+                { id: '2', text: '鸽鸽换了工作', document_id: 'diary:2026-01-15', tags: ['qq-public'], occurred_start: '2026-01-15T12:00:00+08:00', entities: ['鸽鸽'] },
+                { id: '3', text: '鸽鸽去看了演唱会', document_id: 'diary:2026-06-20', tags: ['qq-public'], occurred_start: '2026-06-20T12:00:00+08:00' },
             ],
             getMentalModel: async () => undefined,
             createMentalModel: async () => {},
@@ -329,8 +329,8 @@ describe('模拟器里名单的其他人（ADR 0016，假模型、假 Hindsight�
             const say = result.steps.find(step => step.kind === 'say')!;
             assert.ok(say.logs.includes('召回公共记忆 2 条（线索：杭州；记个大概 1，一提想起 1，想不起来 1）'), say.logs.join('\n'));
             const text = prompts[0]!.map(m => m.content).join('\n');
-            assert.match(text, /- 8月27日（可明说·你的日记，他一提才想起来，记不太清了）：鸽鸽去杭州出差/);
-            assert.match(text, /- 9月25日（可明说·你的日记，记不太清了）：鸽鸽去看了演唱会/);
+            assert.match(text, /- 2月10日（可明说·你的日记，他一提才想起来，记不太清了）：鸽鸽去杭州出差/);
+            assert.match(text, /- 6月20日（可明说·你的日记，记不太清了）：鸽鸽去看了演唱会/);
             assert.doesNotMatch(text, /换了工作/);
         } finally {
             rmSync(dir, { recursive: true, force: true });

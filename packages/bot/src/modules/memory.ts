@@ -237,14 +237,14 @@ export function memoryModule(): Module {
                 const recentOnly = Boolean(ctx.context?.recentOnly);
                 // 聊天原文只放最近几天的（ADR 0018 实现时的调整 12）：开了长期记忆的才这样，更早的靠记忆想；没有记忆的照旧全放
                 let shown: { chat: ChatMessage[]; omitted: number } = recentOnly ? recentChat(chat, time) : { chat: chat as ChatMessage[], omitted: 0 };
-                // ADR 0043（配置 contextTurns，默认关）：最近几轮原文 + 更早的要点，代替最近 80 条
+                // ADR 0043（配置 contextTurns，默认关）：最近几轮原文 + 更早的要点，代替最近 120 条
                 let summary: string | undefined;
                 const window = ctx.context?.window;
                 if (recentOnly && window) {
                     const lastDays = recentChat(chat, time, Infinity);
                     const cut = turnCut(lastDays.chat, window);
                     const state = cut > 0 ? window.summarize(lastDays.chat.slice(0, cut)) : { ready: true as const, text: undefined };
-                    // 要点还在后台整理（或整理失败）：不等它，这一轮照旧最近 80 条，什么都不丢
+                    // 要点还在后台整理（或整理失败）：不等它，这一轮照旧最近 120 条，什么都不丢
                     if (state.ready) {
                         // 要点里她的名字换成「你」，和记忆一样（ADR 0018 决策 4）
                         summary = turn.card ? youFor(turn.card, ctx.context?.contacts ?? [])(state.text) : state.text;

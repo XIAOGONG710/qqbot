@@ -4,11 +4,11 @@ import { clarity, lastTouched, lastTouchedDay } from '../src/memory/fading.ts';
 import { localDate } from '../src/local-date.ts';
 import { civilDayInWindow, civilDayNumber, providerTime } from '../src/memory/civil-time.ts';
 
-test('Apia缺失的文档日期不滚到次日，日记8天与阶段15天正常变淡', () => {
+test('Apia缺失的文档日期不滚到次日，日记31天与阶段62天正常变淡', () => {
  const previous = process.env.TZ; process.env.TZ = 'Pacific/Apia';
  try { const fact = { id: 'synthetic', text: '合成记忆' };
-  assert.equal(clarity({ ...fact, document_id: 'diary:2011-12-30' }, { now: localDate(2012, 0, 7, 12), heard: '', ignore: [] }), 'vague');
-  assert.equal(clarity({ ...fact, document_id: 'phase:合成:2011-12-30' }, { now: localDate(2012, 0, 14, 12), heard: '', ignore: [] }), 'vague');
+  assert.equal(clarity({ ...fact, document_id: 'diary:2011-12-30' }, { now: localDate(2012, 0, 30, 12), heard: '', ignore: [] }), 'vague');
+  assert.equal(clarity({ ...fact, document_id: 'phase:合成:2011-12-30' }, { now: localDate(2012, 2, 1, 12), heard: '', ignore: [] }), 'vague');
  } finally { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; }
 });
 
@@ -30,13 +30,13 @@ test('合法低年闰日/跨年周末及epoch零日按民用日计算，lastTouc
  assert.equal(lastTouchedDay(week), civilDayNumber('0100-01-03'));
  assert.equal(lastTouched(week)!.getFullYear(), 100); assert.equal(lastTouched(week)!.getDate(), 3);
  assert.equal(lastTouchedDay({ ...week, document_id: 'diary:1970-01-01' }), 0);
- assert.equal(clarity({ ...week, document_id: 'diary:1970-01-01' }, { now: localDate(1970, 0, 9), heard: '', ignore: [] }), 'vague');
+ assert.equal(clarity({ ...week, document_id: 'diary:1970-01-01' }, { now: localDate(1970, 1, 1), heard: '', ignore: [] }), 'vague');
  assert.equal(civilDayNumber('0100-02-29'), undefined); assert.equal(civilDayNumber('2026-02-30'), undefined);
 });
 
-test('DST23小时与25小时日不改变8个civil日后的模糊边界', () => {
+test('DST23小时与25小时日不改变31个civil日后的模糊边界', () => {
  const previous = process.env.TZ; process.env.TZ = 'America/New_York';
- try { for (const [start, end] of [['2026-03-07', localDate(2026, 2, 15, 12)], ['2026-10-31', localDate(2026, 10, 8, 12)]] as const)
+ try { for (const [start, end] of [['2026-03-07', localDate(2026, 3, 7, 12)], ['2026-10-31', localDate(2026, 11, 1, 12)]] as const)
   assert.equal(clarity({ id: 'synthetic', text: '合成日记', document_id: `diary:${start}` }, { now: end, heard: '', ignore: [] }), 'vague');
  } finally { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; }
 });

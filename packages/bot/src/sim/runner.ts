@@ -112,7 +112,7 @@ export interface RunOptions {
     diaryWorldSchedule?: Schedule;
     /** 虚拟时钟底下的真实时间，默认 Date.now；测试传一个不动的，虚拟时间只靠 advance 走，两遍跑出来的时刻一样（ADR 0039） */
     realNow?: () => number;
-    /** 原始聊天只放最近几轮、更早的整理成要点（ADR 0043 离线实验，run.ts 的 --context-turns）；不传是线上的最近 80 条 */
+    /** 原始聊天只放最近几轮、更早的整理成要点（ADR 0043 离线实验，run.ts 的 --context-turns）；不传是线上的最近 120 条 */
     contextTurns?: TurnWindow;
 }
 
@@ -163,7 +163,7 @@ export interface RunResult {
     runId: string;
     dataDir: string;
     bankId?: string;
-    /** 原始聊天只放最近几轮 + 要点（ADR 0043 实验）；没有就是线上的最近 80 条 */
+    /** 原始聊天只放最近几轮 + 要点（ADR 0043 实验）；没有就是线上的最近 120 条 */
     contextTurns?: TurnWindow;
     steps: StepRecord[];
     /** 全部检查；reply 是查她说了什么、怎么回的，pipeline 是管线自检（CheckResult.pipeline） */
@@ -723,7 +723,7 @@ async function runOwnedScenario(scenario: Scenario, options: RunOptions, owners:
     /** 等她把这一轮（含插话之后的回复）都发完，或者停在「到点才看到」的等待上 */
     async function settle(): Promise<void> {
         for (;;) {
-            // 要点在后台整理（ADR 0043）：线上不等，模拟器每轮等它做完，结果可复现（切口刚挪的那一轮照旧放最近 80 条，下一轮起用要点）
+            // 要点在后台整理（ADR 0043）：线上不等，模拟器每轮等它做完，结果可复现（切口刚挪的那一轮照旧放最近 120 条，下一轮起用要点）
             await contextWindow?.summarize.idle();
             await responder.whenQuiet();
             const before = history.load(contact.qq).length;

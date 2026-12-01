@@ -27,19 +27,19 @@ describe('记忆变淡（ADR 0018 决策 1）', () => {
 
     test('没标【长期】、没有发生日期的（Hindsight 只给带时间词的写发生日期）：按哪天说的变淡（实现时的调整 11）', () => {
         const said = (days: number) => clarity(fact('1', { text: '你说宝宝这二十天没影，是在偷偷练吉他', mentioned_at: ago(days) }), options());
-        assert.deepEqual([3, 20, 45].map(said), ['clear', 'vague', 'forgotten']);
+        assert.deepEqual([3, 45, 200].map(said), ['clear', 'vague', 'forgotten']);
         assert.equal(clarity(fact('2'), options()), 'lasting', '一个时间都没有的照旧不变淡');
     });
 
-    test('某天的事：7 天内清楚、30 天内记个大概、更早的想不起来', () => {
+    test('某天的事：30 天内清楚、180 天内记个大概、更早的想不起来', () => {
         const at = (days: number) => clarity(fact('1', { occurred_start: ago(days) }), options());
-        assert.deepEqual([0, 7, 8, 30, 31, 90].map(at), ['clear', 'clear', 'vague', 'vague', 'forgotten', 'forgotten']);
+        assert.deepEqual([0, 29, 30, 31, 180, 181, 400].map(at), ['clear', 'clear', 'clear', 'vague', 'vague', 'forgotten', 'forgotten']);
     });
 
-    test('提过 2 次以上（观察背后 2 条以上事实）期限翻倍：14 天、60 天', () => {
+    test('提过 2 次以上（观察背后 2 条以上事实）期限翻倍：60 天、360 天', () => {
         const at = (days: number, ids: string[]) => clarity(fact('1', { type: 'observation', occurred_start: ago(days), source_fact_ids: ids }), options());
-        assert.deepEqual([14, 15, 60, 61].map(days => at(days, ['a', 'b'])), ['clear', 'vague', 'vague', 'forgotten']);
-        assert.equal(at(14, ['a']), 'vague', '只有 1 条事实不翻倍');
+        assert.deepEqual([59, 60, 61, 360, 361].map(days => at(days, ['a', 'b'])), ['clear', 'clear', 'vague', 'vague', 'forgotten']);
+        assert.equal(at(31, ['a']), 'vague', '只有 1 条事实不翻倍');
     });
 
     test('从最后一次沾到它算：发生、结束、最后一次被提起取最晚的；日记按那篇的日子', () => {
@@ -51,15 +51,15 @@ describe('记忆变淡（ADR 0018 决策 1）', () => {
         // 日记里的事按那篇的日子（哪怕抽出来的事实没有发生日期）
         const diary = fact('4', { document_id: 'diary:2026-10-10' });
         assert.equal(lastTouched(diary)!.getTime(), new Date(2026, 9, 10).getTime());
-        assert.equal(clarity(diary, options()), 'forgotten');
+        assert.equal(clarity(diary, options()), 'vague');
     });
 
     test('一提就想起：想不起来的，他这次的话里有它的实体名（至少 2 个字，不算她和名单里的称呼）', () => {
-        const old = fact('1', { occurred_start: ago(45), entities: ['宝宝', '海底捞', '杭', '鸽鸽'] });
+        const old = fact('1', { occurred_start: ago(200), entities: ['宝宝', '海底捞', '杭', '鸽鸽'] });
         assert.equal(clarity(old, options('上次那家海底捞还开着吗')), 'recognized');
         assert.equal(clarity(old, options('宝宝想你了')), 'forgotten', '名单里的称呼不算');
         assert.equal(clarity(old, options('鸽鸽去杭州了')), 'forgotten', '单字、名单里的人都不算');
-        assert.equal(clarity(fact('2', { occurred_start: ago(10), entities: ['海底捞'] }), options('海底捞')), 'vague', '没忘的照常是记个大概');
+        assert.equal(clarity(fact('2', { occurred_start: ago(45), entities: ['海底捞'] }), options('海底捞')), 'vague', '没忘的照常是记个大概');
     });
 
     test('周记按周日、阶段总结按最后一天算，期限翻倍；问到那段时间时算一提就想起（ADR 0018 决策 3）', () => {
@@ -68,14 +68,16 @@ describe('记忆变淡（ADR 0018 决策 1）', () => {
         assert.equal(lastTouched(week)!.getTime(), new Date(2026, 9, 4).getTime());
         assert.equal(lastTouched(phase)!.getTime(), new Date(2026, 9, 7).getTime());
         assert.ok(isSummary(week) && isSummary(phase) && !isSummary(fact('3', { document_id: 'diary:2026-10-04' })));
-        assert.equal(clarity(week, options()), 'vague', '翻倍之后 60 天以内');
-        const old = fact('4', { document_id: 'week:2026-08-31' }); // 到 9-06，75 天
+        assert.equal(clarity(week, options()), 'clear', '翻倍之后 60 天以内');
+        const vague = fact('4', { document_id: 'week:2026-07-27' }); // 到 8-02，110 天
+        assert.equal(clarity(vague, options()), 'vague');
+        const old = fact('4b', { document_id: 'week:2025-08-25' }); // 到 2025-08-31，446 天
         assert.equal(clarity(old, options()), 'forgotten');
-        assert.equal(clarity(old, { ...options(), window: { start: new Date(2026, 7, 31), end: new Date(2026, 8, 7, 2) } }), 'recognized');
+        assert.equal(clarity(old, { ...options(), window: { start: new Date(2025, 7, 25), end: new Date(2025, 8, 1, 2) } }), 'recognized');
         assert.equal(clarity(old, { ...options(), window: { start: new Date(2026, 9, 1), end: new Date(2026, 9, 8, 2) } }), 'forgotten', '问的不是那周');
         // 时间窗只对周记、阶段总结算
-        const diary = fact('5', { document_id: 'diary:2026-09-01' });
-        assert.equal(clarity(diary, { ...options(), window: { start: new Date(2026, 8, 1), end: new Date(2026, 8, 2, 2) } }), 'forgotten');
+        const diary = fact('5', { document_id: 'diary:2025-09-01' });
+        assert.equal(clarity(diary, { ...options(), window: { start: new Date(2025, 8, 1), end: new Date(2025, 8, 2, 2) } }), 'forgotten');
     });
 
     test('去掉【重要】记号', () => {
@@ -89,9 +91,9 @@ describe('召回整理时按记得多清楚筛（ADR 0018 决策 1）', () => {
     test('想不起来的不放，记个大概的标出来，标题加一句；记号去掉；条数限制在筛过之后', () => {
         const results = [
             fact('1', { text: '【重要】宝宝 9月1日面试字节', occurred_start: ago(80) }),
-            fact('2', { text: '宝宝去了海底捞', occurred_start: ago(45), entities: ['海底捞'] }),
-            fact('3', { text: '宝宝感冒了', occurred_start: ago(50) }),
-            fact('4', { text: '宝宝去爬山', occurred_start: ago(12) }),
+            fact('2', { text: '宝宝去了海底捞', occurred_start: ago(200), entities: ['海底捞'] }),
+            fact('3', { text: '宝宝感冒了', occurred_start: ago(245) }),
+            fact('4', { text: '宝宝去爬山', occurred_start: ago(45) }),
             fact('5', { text: '宝宝今天加班', occurred_start: ago(1) }),
         ];
         let stats;
@@ -100,8 +102,8 @@ describe('召回整理时按记得多清楚筛（ADR 0018 决策 1）', () => {
         assert.ok(header!.endsWith(`；${VAGUE_NOTE}]`));
         assert.deepEqual(lines, [
             '- 9月1日：宝宝 9月1日面试字节',
-            '- 10月6日（他一提才想起来，记不太清了）：宝宝去了海底捞',
-            '- 11月8日（记不太清了）：宝宝去爬山',
+            '- 5月4日（他一提才想起来，记不太清了）：宝宝去了海底捞',
+            '- 10月6日（记不太清了）：宝宝去爬山',
         ]);
         assert.deepEqual(stats, { vague: 1, recognized: 1, forgotten: 1, repeated: 0 });
     });
@@ -110,7 +112,7 @@ describe('召回整理时按记得多清楚筛（ADR 0018 决策 1）', () => {
         let stats;
         const header = formatRecalled([fact('1', { occurred_start: ago(1) })], { now, header: '[记忆]', fade: { heard: '', ignore: [] } })!.split('\n')[0];
         assert.equal(header, '[记忆]');
-        assert.equal(formatRecalled([fact('1', { occurred_start: ago(40) })], { now, fade: { heard: '', ignore: [], onFade: s => { stats = s; } } }), undefined);
+        assert.equal(formatRecalled([fact('1', { occurred_start: ago(200) })], { now, fade: { heard: '', ignore: [], onFade: s => { stats = s; } } }), undefined);
         assert.deepEqual(stats, { vague: 0, recognized: 0, forgotten: 1, repeated: 0 });
         assert.match(formatRecalled([fact('1', { occurred_start: ago(40) })], { now })!, /事1$/);
     });
@@ -125,24 +127,24 @@ describe('提示词里放的聊天原文（ADR 0018 实现时的调整 12）', (
     const msg = (time: string, content: string) => ({ role: 'user' as const, content, time });
     const shown = (chat: ReturnType<typeof msg>[]) => recentChat(chat, now).chat.map(m => m.content);
 
-    test('最近 7 天的都放，更早的不放', () => {
-        const chat = [msg(at(9), '九天前'), msg(at(3), '三天前'), msg(at(0, '20:59'), '刚才')];
+    test('最近 30 天的都放，更早的不放', () => {
+        const chat = [msg(at(45), '四十五天前'), msg(at(3), '三天前'), msg(at(0, '20:59'), '刚才')];
         assert.deepEqual(shown(chat), ['三天前', '刚才']);
         assert.equal(recentChat(chat, now).omitted, 1);
     });
 
     test('隔了很久再来：再放上一次那段聊天（整段），更早的不放', () => {
         const chat = [
-            msg(at(40), '四十天前'),
-            msg(at(20, '21:00'), '二十天前 1'), msg(at(20, '21:10'), '二十天前 2'),
+            msg(at(120), '一百二十天前'),
+            msg(at(60, '21:00'), '六十天前 1'), msg(at(60, '21:10'), '六十天前 2'),
             msg(at(0, '20:59'), '刚才'),
         ];
-        assert.deepEqual(shown(chat), ['二十天前 1', '二十天前 2', '刚才']);
+        assert.deepEqual(shown(chat), ['六十天前 1', '六十天前 2', '刚才']);
     });
 
-    test('这段聊天本身超过 7 天（主动找他时最后一段就是上次的）：只放这一段', () => {
-        const chat = [msg(at(40), '四十天前'), msg(at(20, '21:00'), '二十天前 1'), msg(at(20, '21:10'), '二十天前 2')];
-        assert.deepEqual(shown(chat), ['二十天前 1', '二十天前 2']);
+    test('这段聊天本身超过 30 天（主动找他时最后一段就是上次的）：只放这一段', () => {
+        const chat = [msg(at(200), '两百天前'), msg(at(60, '21:00'), '六十天前 1'), msg(at(60, '21:10'), '六十天前 2')];
+        assert.deepEqual(shown(chat), ['六十天前 1', '六十天前 2']);
     });
 
     test('没有时间的、空的', () => {
@@ -151,12 +153,12 @@ describe('提示词里放的聊天原文（ADR 0018 实现时的调整 12）', (
         assert.deepEqual(recentChat([], now), { chat: [], omitted: 0 });
     });
 
-    test('最近几天聊得再多也只放最后 80 条，旧模型回复不在提示词里无限自我强化', () => {
-        const chat = Array.from({ length: 100 }, (_, i) => msg(at(0, '20:00'), `第 ${i + 1} 条`));
+    test('最近几天聊得再多也只放最后 120 条，旧模型回复不在提示词里无限自我强化', () => {
+        const chat = Array.from({ length: 150 }, (_, i) => msg(at(0, '20:00'), `第 ${i + 1} 条`));
         const result = recentChat(chat, now);
-        assert.equal(result.chat.length, 80);
-        assert.equal(result.chat[0]!.content, '第 21 条');
-        assert.equal(result.chat.at(-1)!.content, '第 100 条');
-        assert.equal(result.omitted, 20);
+        assert.equal(result.chat.length, 120);
+        assert.equal(result.chat[0]!.content, '第 31 条');
+        assert.equal(result.chat.at(-1)!.content, '第 150 条');
+        assert.equal(result.omitted, 30);
     });
 });

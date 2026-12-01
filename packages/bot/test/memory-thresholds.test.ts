@@ -28,11 +28,11 @@ const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 const tmp = () => { const dir = mkdtempSync(join(tmpdir(), 'qqbot-thresholds-')); dirs.push(dir); return dir; };
 
-/** 改造前写死在各处的数（逐个抄下来的，默认值必须和它们一模一样） */
+/** 这一版的口径：2026-11-27 她自己把变淡期限放宽到 30 / 180 天、原文放到 120 条、召回放到 16 条，其余照旧是改造前写死的数 */
 const BEFORE: Record<MemoryThresholdKey, number> = {
-    clearDays: 7, vagueDays: 30, crossWindowMs: 6 * 3_600_000, crossLineChars: 200, crossTailBytes: 64 * 1024, desktopKeepMs: 14 * 86_400_000,
+    clearDays: 30, vagueDays: 180, crossWindowMs: 6 * 3_600_000, crossLineChars: 200, crossTailBytes: 64 * 1024, desktopKeepMs: 14 * 86_400_000,
     desktopTextChars: 600, inboxMaxAgeMs: 30 * 86_400_000, recallTimeoutMs: 3000, feelingCoarseAfterDays: 90,
-    rawMessages: 80, maxRecalled: 12, sharedRecalled: 6, personRecalled: 6, todayOthers: 3, sameThingRecalled: 2, recallTokens: 1000, dayRecallTokens: 2000,
+    rawMessages: 120, maxRecalled: 16, sharedRecalled: 6, personRecalled: 6, todayOthers: 3, sameThingRecalled: 2, recallTokens: 1000, dayRecallTokens: 2000,
     maxQueryChars: 300, recalledLineChars: 200, recallBreakerTimeouts: 2, recallBreakerMs: 60_000, memoryTimeoutMs: 30_000, desktopMaxTurns: 3,
     notebookMaxAttempts: 80, notebookMaxAgeMs: 30 * 86_400_000,
     desktopPick: 6, desktopMaxChars: 1400, desktopRecallTokens: 1200, bankListTimeoutMs: 2500, qqRecentLines: 10,
@@ -58,15 +58,15 @@ describe('默认值就是改造前写死的数', () => {
             [CLEAR_DAYS, VAGUE_DAYS, RAW_MESSAGES, CROSS_WINDOW_MS, CROSS_LINE_CHARS, DESKTOP_MAX_TURNS, DESKTOP_LOG_KEEP_MS, DESKTOP_LOG_TEXT_CHARS,
                 MAX_RECALLED, SHARED_RECALLED, PERSON_RECALLED, TODAY_OTHERS, SAME_THING_RECALLED, RECALL_TOKENS, DAY_RECALL_TOKENS, MAX_QUERY_CHARS, RECALLED_LINE_CHARS,
                 RECALL_BREAKER_TIMEOUTS, RECALL_BREAKER_MS, COARSE_AFTER_DAYS, DEFAULTS.memory.timeoutMs, DEFAULTS.memory.recallTimeoutMs],
-            [7, 30, 80, 6 * 3_600_000, 200, 3, 14 * 86_400_000, 600, 12, 6, 6, 3, 2, 1000, 2000, 300, 200, 2, 60_000, 90, 30_000, 3000]);
+            [30, 180, 120, 6 * 3_600_000, 200, 3, 14 * 86_400_000, 600, 16, 6, 6, 3, 2, 1000, 2000, 300, 200, 2, 60_000, 90, 30_000, 3000]);
     });
 
     test('DSH 插件（没设环境变量时）也是默认值', async () => {
         const plugin = await import(pathToFileURL(join(root, 'dsh-plugins/dsh-linmengyao-memory/index.js')).href) as {
             MEMORY_CLEAR_DAYS: number; MEMORY_VAGUE_DAYS: number; MEMORY_THRESHOLDS_RESULT: { values: unknown; issue?: string };
         };
-        assert.equal(plugin.MEMORY_CLEAR_DAYS, 7);
-        assert.equal(plugin.MEMORY_VAGUE_DAYS, 30);
+        assert.equal(plugin.MEMORY_CLEAR_DAYS, 30);
+        assert.equal(plugin.MEMORY_VAGUE_DAYS, 180);
         assert.equal(plugin.MEMORY_THRESHOLDS_RESULT.values, MEMORY_THRESHOLD_DEFAULTS);
     });
 
@@ -92,7 +92,7 @@ describe('覆盖文件：严格，有一样不对就整个不用', () => {
         assert.equal(result.issue, undefined);
         assert.equal(result.values.clearDays, 10);
         assert.equal(result.values.desktopPick, 4);
-        assert.equal(result.values.vagueDays, 30);
+        assert.equal(result.values.vagueDays, 180);
         assert.ok(Object.isFrozen(result.values));
         assert.equal(memoryThresholdsLogLine(result), '记忆阈值：调过 clearDays=10，desktopPick=4，其余默认');
         assert.equal(resolveMemoryThresholds({}).issue, undefined);
@@ -105,7 +105,7 @@ describe('覆盖文件：严格，有一样不对就整个不用', () => {
             [{ clearDays: '7' }, /clearDays 不是整数/],
             [{ vagueDays: 0 }, /vagueDays 超出范围/],
             [{ maxQueryChars: 400 }, /maxQueryChars 超出范围 50–300/],
-            [{ clearDays: 40 }, /clearDays 大于 vagueDays/],
+            [{ clearDays: 200 }, /clearDays 大于 vagueDays/],
             [[1, 2], /不是一个 JSON 对象/],
             [null, /不是一个 JSON 对象/],
             [{ __proto__: { clearDays: 9 }, toString: 1 }, /不认识的键/],
@@ -194,7 +194,7 @@ describe('QQ 和 DSH 读到同一个数（同一个环境变量、同一个文�
         for (const key of SHARED_MEMORY_THRESHOLD_KEYS) assert.equal(run.qq[key], run.dsh[key], key);
         assert.deepEqual(run.consts, { clear: 10, dshClear: 10, window: 3 * 3_600_000, keep: 7 * 86_400_000, chars: 300 });
         for (const row of run.clarity) assert.equal(row.qq, row.dsh, `${row.days} 天前`);
-        // 默认时 9 天前是「记个大概」；调成 10 天以后两边都是「清楚」，25 天前两边都想不起来
+        // 默认 30 天内都清楚；调成 10 天以后 12 天前两边都变成「记个大概」，25 天前想不起来
         assert.deepEqual(run.clarity.map(row => row.qq), ['clear', 'clear', 'vague', 'forgotten', 'forgotten']);
         assert.equal(run.wrote, true);
         assert.equal(run.written, 301, 'DSH 截到 300 字加一个省略号，和 QQ 认的上限同一个数');
@@ -206,7 +206,8 @@ describe('QQ 和 DSH 读到同一个数（同一个环境变量、同一个文�
         assert.equal(run.dshIssue, run.issue);
         assert.deepEqual(run.qq, { ...MEMORY_THRESHOLD_DEFAULTS });
         assert.deepEqual(run.dsh, { ...MEMORY_THRESHOLD_DEFAULTS });
-        assert.deepEqual(run.clarity.map(row => row.qq), ['clear', 'vague', 'vague', 'vague', 'forgotten']);
+        // 退回默认（30 / 180 天）：这五个昨天都还清楚，只有 40 天前的记个大概
+        assert.deepEqual(run.clarity.map(row => row.qq), ['clear', 'clear', 'clear', 'clear', 'vague']);
         for (const row of run.clarity) assert.equal(row.qq, row.dsh);
         assert.equal(run.written, 601);
     });

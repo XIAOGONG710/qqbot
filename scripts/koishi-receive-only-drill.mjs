@@ -28,6 +28,8 @@ assert.ok(!(quality && live), 'Quality drill requires a fake OneBot');
 const work = quality && process.env.QQBOT_DRILL_DSH_BIN;
 const desktop = quality && process.env.QQBOT_DRILL_DESKTOP_EXE;
 const privacy = process.argv.includes('--privacy-logs');
+const desktopWindow = process.argv.includes('--desktop-window');
+assert.ok(!desktopWindow || (quality && desktop && !work && !live));
 assert.ok(!privacy || (quality && desktop && !work), 'Privacy drill requires the installed isolated desktop and no work stage');
 let desktopLogBytes = 0;
 let persistedLogs = 0;
@@ -316,7 +318,7 @@ try {
                 }, 'Koishi did not persist the synthetic recall');
             };
             if (desktop) {
-                const desktopRun = await verifyDesktopMemory({ exe: resolve(desktop), root: qualityDir, ownerBankFile, manifest, recall, privacy });
+                const desktopRun = await verifyDesktopMemory({ exe: resolve(desktop), root: qualityDir, ownerBankFile, manifest, recall, privacy, window: desktopWindow });
                 desktopLogBytes = desktopRun.logBytes;
                 writeFileSync(ownerBankFile, JSON.stringify(manifest));
             } else await recall();

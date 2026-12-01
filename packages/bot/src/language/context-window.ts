@@ -1,4 +1,4 @@
-// 原始聊天的另一种放法（ADR 0043）：最近 N 轮原文，更早的整理成几条要点。默认关（配置 contextTurns = 0），线上还是 fading.ts 的最近 80 条（ADR 0036 决策 3）；
+// 原始聊天的另一种放法（ADR 0043）：最近 N 轮原文，更早的整理成几条要点。默认关（配置 contextTurns = 0），线上还是 fading.ts 的最近 120 条（ADR 0036 决策 3）；
 // 实验是看「最近若干轮 + 要点」能不能少一点自我模仿、又不忘事。
 // - 一轮 = 他的一条或连着几条，加上她接着的回复；
 // - 切口每 step 轮才往后挪一次：原文在 N 到 N + step - 1 轮之间，要点不用每轮重写；
@@ -11,6 +11,7 @@ import { readJsonOr, writeJsonAtomic } from '../memory/json-file.ts';
 import type { Log } from '../platform/log.ts';
 import type { ChatMessage, OpenAIMessage } from './prompt.ts';
 import { estimateTokens } from './tokens.ts';
+import { RAW_MESSAGES } from '../memory/fading.ts';
 
 export interface TurnWindow {
     /** 原文至少留几轮 */
@@ -91,7 +92,7 @@ const summaryKey = (request: readonly OpenAIMessage[]) => `source-v2:${createHas
 
 /**
  * 整理要点（ADR 0043）：同一段较早的聊天只整理一次（切口不动时每轮都是同一段）。
- * 不在回复路径上等模型：切口刚挪的那一轮返回 ready: false，调用方照旧放最近 80 条；后台整理好了，下一轮起用要点。
+ * 不在回复路径上等模型：切口刚挪的那一轮返回 ready: false，调用方照旧放最近 120 条；后台整理好了，下一轮起用要点。
  * file：整理好的那一段存盘，重启以后不用再整理一遍（ADR 0039：重启前后提示词一样）。
  */
 export function contextSummarizer(options: {
@@ -139,7 +140,7 @@ export function contextSummarizer(options: {
             if (stopped) return;
             // 整理失败：这一段过一会儿再试；在那之前照旧放原文
             failedAt.set(key, now());
-            options.log(`上下文要点整理失败（${SUMMARY_RETRY_MS / 60_000} 分钟后再试，这期间照旧放最近 80 条）：${error instanceof Error ? error.message : String(error)}`);
+            options.log(`上下文要点整理失败（${SUMMARY_RETRY_MS / 60_000} 分钟后再试，这期间照旧放最近 ${RAW_MESSAGES} 条）：${error instanceof Error ? error.message : String(error)}`);
         }).finally(() => {
             clearTimeout(timer);
             if (running?.key === key) running = undefined;
@@ -155,7 +156,7 @@ export function contextSummarizer(options: {
         const failed = failedAt.get(key);
         if (!running && (failed === undefined || now() - failed >= SUMMARY_RETRY_MS)) {
             start(key, request, older.length);
-            options.log('上下文要点：切口挪了，后台在整理，这一轮照旧放最近 80 条');
+            options.log(`上下文要点：切口挪了，后台在整理，这一轮照旧放最近 ${RAW_MESSAGES} 条`);
         }
         return { ready: false };
     }) as OwnedSummarizer;

@@ -23,13 +23,13 @@ test('Hindsight无效ISO日历时间不被Date.parse滚成另一日并盖过合�
     assert.equal(touched!.toISOString(), '2026-02-20T12:00:00.000Z');
 });
 
-test('整日跳过仍按civil日数淡化，8天/31天不是经过的7/30个24小时', () => {
+test('整日跳过仍按civil日数淡化，31天/365天不是经过的30/180个24小时', () => {
     const previous = process.env.TZ;
     try {
         process.env.TZ = 'Pacific/Apia';
         for (const [then, now, expected] of [
-            [localDate(2011, 11, 23, 12), localDate(2011, 11, 31, 12), 'vague'],
-            [localDate(2011, 11, 1, 12), localDate(2012, 0, 1, 12), 'forgotten'],
+            [localDate(2011, 10, 30, 12), localDate(2011, 11, 31, 12), 'vague'],
+            [localDate(2011, 0, 1, 12), localDate(2012, 0, 1, 12), 'forgotten'],
         ] as const) assert.equal(clarity(fact({ mentioned_at: then.toISOString() }), { now, heard: '', ignore: [] }), expected);
     } finally { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; }
 });

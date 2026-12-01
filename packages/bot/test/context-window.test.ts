@@ -33,11 +33,11 @@ describe('最近几轮 + 要点（ADR 0043 离线实验）', () => {
         assert.equal(turnCut(chat, { turns: 10, step: 4 }), 0);
     });
 
-    test('recentChat 的上限默认 80 条（线上不变），实验传 Infinity 不按条数切', () => {
+    test('recentChat 的上限默认 120 条（线上不变），实验传 Infinity 不按条数切', () => {
         const now = new Date('2026-10-09T21:00:00+08:00');
-        const chat = Array.from({ length: 100 }, (_, i) => u(`${i}`, new Date(now.getTime() - (100 - i) * 60_000).toISOString()));
-        assert.equal(recentChat(chat, now).chat.length, 80);
-        assert.equal(recentChat(chat, now, Infinity).chat.length, 100);
+        const chat = Array.from({ length: 150 }, (_, i) => u(`${i}`, new Date(now.getTime() - (150 - i) * 60_000).toISOString()));
+        assert.equal(recentChat(chat, now).chat.length, 120);
+        assert.equal(recentChat(chat, now, Infinity).chat.length, 150);
     });
 
     test('整理要点的请求带日期和星期、只要事实；后台整理、回复不等，同一段只整理一次；失败过一会儿再试、超时算失败、整理好的存盘', async () => {
@@ -58,7 +58,7 @@ describe('最近几轮 + 要点（ADR 0043 离线实验）', () => {
         });
         // 切口刚挪：不等模型，这一轮返回还没好，后台开始整理
         assert.deepEqual(summarize(older), { ready: false });
-        assert.match(logs[0]!, /后台在整理，这一轮照旧放最近 80 条/);
+        assert.match(logs[0]!, /后台在整理，这一轮照旧放最近 120 条/);
         assert.deepEqual(summarize(older), { ready: false }, '还在整理时不再开一次');
         await summarize.idle();
         const text = '[你们前面聊过的事（更早的聊天原文没放进来，这是要点，只作参考；和下面从记忆里想起来的对不上时，以这里为准）：\n- 宝宝 10月14日（周三）下午两点面试]';
@@ -76,7 +76,7 @@ describe('最近几轮 + 要点（ADR 0043 离线实验）', () => {
         });
         assert.deepEqual(failing(older), { ready: false });
         await failing.idle();
-        assert.match(logs.at(-1)!, /上下文要点整理失败（5 分钟后再试，这期间照旧放最近 80 条）：超时/);
+        assert.match(logs.at(-1)!, /上下文要点整理失败（5 分钟后再试，这期间照旧放最近 120 条）：超时/);
         assert.deepEqual(failing(older), { ready: false });
         assert.equal(failures, 1, '没到时间不再试');
         clock += SUMMARY_RETRY_MS;
@@ -106,7 +106,7 @@ describe('最近几轮 + 要点（ADR 0043 离线实验）', () => {
         }
     });
 
-    test('模拟器 contextTurns：原文只放最近几轮，更早的要点放进提示词，报告里看得到；不传照旧最近 80 条', async () => {
+    test('模拟器 contextTurns：原文只放最近几轮，更早的要点放进提示词，报告里看得到；不传照旧最近 120 条', async () => {
         const card = loadTierCard(syntheticCardPattern, 'boyfriend');
         const llm: BotConfig['llm'] = {
             baseUrl: 'http://127.0.0.1:1', model: 'x', apiKey: 'x', temperature: 0.7, maxTokens: 300, timeoutMs: 1000, promptPostProcessing: '', extraBody: {},

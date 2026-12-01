@@ -8,7 +8,7 @@
 // --own-voice：「别主动说」那几处换成「想说就说」（language/own-voice.ts），和不带的一批比；
 // --model <名>：这次模拟整场换聊天模型（同一个接口和 key），比模型用；--thinking off|high|max：思考关 / 开（开时 token 和超时放到同深思轮次，ADR 0151）；
 // --pin-examples：只对这次模拟改示例常驻（ADR 0019 决策 6），其余同配置。
-// --context-turns N：开了记忆时原始聊天只放最近 N 轮、更早的整理成要点，代替最近 80 条（ADR 0043 离线实验，线上没有这个开关）；--context-step K：切口每 K 轮挪一次，默认 4。
+// --context-turns N：开了记忆时原始聊天只放最近 N 轮、更早的整理成要点，代替最近 120 条（ADR 0043 离线实验，线上没有这个开关）；--context-step K：切口每 K 轮挪一次，默认 4。
 // --deliberation off|keywords|routed：深思，同线上的 deliberation（不写是 off，不照配置，免得每次模拟都多花钱）；--deliberate-model <名> 换深思的模型，单写它等于 keywords。
 // 开关合并（11-25）之后删掉的参数：--deliberate 改成 --deliberation keywords，--depth 改成 --deliberation routed；
 //   --fact-him 删了——事实检查开着（场景的 factCheck 或 --fact log|fix）就也查她替他说的，同线上。

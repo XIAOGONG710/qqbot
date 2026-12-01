@@ -635,7 +635,7 @@ describe('同一个她：他在 DSH 桌面上和在 QQ 上用同一个 bank，�
             }, { now, heard: query, ignore: ['林梦瑶', '宝宝', '鸽鸽'] });
             assert.equal(desktop, qq, item.text);
         }
-        assert.equal(plugin.desktopMemoryClarity({ text: '【长期】日记里的当日状态', documentId: 'diary:2026-08-01' }, '', now), 'forgotten', '日记里的长期标记不应永久化');
+        assert.equal(plugin.desktopMemoryClarity({ text: '【长期】日记里的当日状态', documentId: 'diary:2025-08-01' }, '', now), 'forgotten', '日记里的长期标记不应永久化');
     });
 
     test('只有双方都是纯寒暄时跳过长期写入，短但有事实的对话仍保留', () => {
@@ -1899,10 +1899,10 @@ test('桌面两种自选写回的说明分别跟开关走，QQ 派活不带', as
 
 describe('一个生活·第 5 层：记忆有体感', () => {
     test('召回换成她自己的口气，带「你想起来的」标题和远近', async () => {
-        const threeWeeks = new Date(Date.now() - 21 * 86_400_000).toISOString();
+        const fiveWeeks = new Date(Date.now() - 35 * 86_400_000).toISOString();
         const fake = fakeHindsight({
             banks: ALL_BANKS,
-            recall: { [OWNER]: [{ id: 'm1', text: '林梦瑶说水卡找不到了，去了两趟宿管', document_id: 'ep-1', fact_type: 'world', date: threeWeeks }] },
+            recall: { [OWNER]: [{ id: 'm1', text: '林梦瑶说水卡找不到了，去了两趟宿管', document_id: 'ep-1', fact_type: 'world', date: fiveWeeks }] },
         });
         const h = boot({ baseUrl: `http://hs-${++urlCounter}`, memoryVoice: true, herName: '林梦瑶', ownerBankFile: ownerFile({ ownerBank: OWNER, commonBank: 'linmengyao-common', legacyBank: 'linmengyao' }) });
         try {
