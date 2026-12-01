@@ -29,6 +29,7 @@ import { EPISODE_GAP_MS, episodeTranscript, splitEpisodes, type Episode } from '
 import { dueLoops, isFeeling, loopForgotten, type DueLoops, type LoopKind, type OpenLoop } from './open-loops.ts';
 import { DESKTOP_PREFIX, desktopPromiseChoices } from '../memory/owner-day-view.ts';
 import type { OpenAIMessage } from '../language/prompt.ts';
+import { jsonObjectEnd } from '../language/json-object.ts';
 import { formatDate, herDay, type Schedule } from './schedule.ts';
 import type { MacroNames } from '.././st/macros.ts';
 import type { WorldActionDraft, WorldActionKind } from '.././world/world.ts';
@@ -148,21 +149,9 @@ export interface ExtractedPromises {
 export function parsePromises(text: string, evidence?: readonly StoredMessage[]): ExtractedPromises {
     const start = text.indexOf('{');
     if (start < 0) throw new Error('模型输出里没有 JSON');
-    // 按配对括号找结尾：lastIndexOf('}') 会把模型补的说明文字里的 } 当收尾，
-    // 整轮承诺 / 回答抽取失败，本该记下的事就丢了。字符串里的括号不算。
-    let depth = 0, end = -1, inStr = false, esc = false;
-    for (let i = start; i < text.length; i++) {
-        const ch = text[i];
-        if (inStr) {
-            if (esc) esc = false;
-            else if (ch === '\\') esc = true;
-            else if (ch === '"') inStr = false;
-            continue;
-        }
-        if (ch === '"') { inStr = true; continue; }
-        if (ch === '{') depth++;
-        else if (ch === '}') { if (--depth === 0) { end = i; break; } }
-    }
+    // 结尾按配对括号找（理由见 language/json-object.ts）：lastIndexOf('}') 会把模型补的
+    // 说明文字里的 } 当收尾，整轮承诺 / 回答抽取失败，本该记下的事就丢了。
+    const end = jsonObjectEnd(text, start);
     if (end < 0) throw new Error('模型输出里没有 JSON');
     const array = text.indexOf('[');
     if (array >= 0 && array < start) throw new Error('抽取结果必须是 JSON 对象');

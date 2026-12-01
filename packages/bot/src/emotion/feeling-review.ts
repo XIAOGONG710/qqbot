@@ -22,6 +22,7 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJsonOr, writeJsonAtomic } from '../memory/json-file.ts';
+import { jsonObjectEnd } from '../language/json-object.ts';
 import { UNSAFE_TEXT } from '../memory/dsh-inbox.ts';
 import type { DesktopLogTurn } from '../memory/desktop-log.ts';
 import type { StoredMessage } from '../memory/history.ts';
@@ -262,8 +263,11 @@ export interface ReviewDecision {
 /** 从模型的回复里取出那个 JSON；取不出返回 undefined。空对象 = 今天没什么感受 */
 export function parseReviewDecision(text: string): ReviewDecision | undefined {
     const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end <= start) return undefined;
+    if (start < 0) return undefined;
+    // 结尾按配对括号找（理由见 language/json-object.ts）：lastIndexOf('}') 会抓到
+    // 模型补在 JSON 后面的说明文字里的 }，今晚的感受整理整份作废。
+    const end = jsonObjectEnd(text, start);
+    if (end < 0) return undefined;
     let value: unknown;
     try { value = JSON.parse(text.slice(start, end + 1)); } catch { return undefined; }
     if (!isObject(value)) return undefined;

@@ -14,7 +14,10 @@ import { ensureSegmentCount, fixLocations, fixShortSegments, insertClasses, make
 import { mergeAdjacent, normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { addDays, clock, dateLabel, parseClock, zonedNow } from './time.js'
+import { jsonObjectEnd } from './json-object.js'
 import { loadWardrobe } from './wardrobe.js'
+
+export { jsonObjectEnd }
 
 function service(ctx, name) {
   try {
@@ -176,10 +179,13 @@ export function salvageTruncated(text) {
 export function parseSchedule(textOut, date = '') {
   let s = String(textOut ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
   const a = s.indexOf('{')
-  const b = s.lastIndexOf('}')
   if (a < 0) throw new Error(`模型没有返回 JSON：${s.slice(0, 120)}`)
+  const b = jsonObjectEnd(s, a)
   let j
-  try { j = JSON.parse(s.slice(a, b + 1)) } catch {
+  try {
+    if (b < 0) throw new Error('没有配对的花括号')
+    j = JSON.parse(s.slice(a, b + 1))
+  } catch {
     j = salvageTruncated(s)
     if (!j) throw new Error(`日程 JSON 解析失败：${s.slice(a, a + 120)}`)
   }
@@ -353,7 +359,10 @@ export async function dressDay(o) {
     try {
       const { text, route } = await askModel(o.ctx, cfg, dressPrompt(cfg, { ...day, items }), o.signal)
       const s = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')
-      const j = JSON.parse(s.slice(s.indexOf('{'), s.lastIndexOf('}') + 1))
+      const from = s.indexOf('{')
+      const to = from < 0 ? -1 : jsonObjectEnd(s, from)
+      if (to < 0) throw new Error('穿搭 JSON 没有配对的花括号')
+      const j = JSON.parse(s.slice(from, to + 1))
       for (const x of Array.isArray(j.items) ? j.items : []) {
         const i = Number(x && x.i)
         if (!Number.isInteger(i) || !items[i]) continue

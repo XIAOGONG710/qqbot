@@ -27,6 +27,7 @@
 import { appendFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readJsonOr, writeJsonAtomic } from '../memory/json-file.ts';
+import { jsonObjectEnd } from '../language/json-object.ts';
 import type { StoredMessage } from '../memory/history.ts';
 import type { OpenAIMessage } from '../language/prompt.ts';
 import {
@@ -198,8 +199,11 @@ function looseJson(text: string): unknown {
 /** 从模型的回复里取出那个 JSON（可能带代码围栏、前后有话）；取不出返回 undefined */
 export function parsePortraitDecision(reply: string): PortraitDecision | undefined {
     const start = reply.indexOf('{');
-    const end = reply.lastIndexOf('}');
-    if (start < 0 || end <= start) return undefined;
+    if (start < 0) return undefined;
+    // 结尾按配对括号找（理由见 language/json-object.ts）：lastIndexOf('}') 会抓到
+    // 模型补在 JSON 后面的说明文字里的 }，那晚「我现在的样子」整份不更新。
+    const end = jsonObjectEnd(reply, start);
+    if (end < 0) return undefined;
     const value = looseJson(reply.slice(start, end + 1));
     if (!isObject(value)) return undefined;
     const text = typeof value.text === 'string' ? value.text.trim() : '';

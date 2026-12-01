@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { readJsonOr, writeJsonAtomic } from '../memory/json-file.ts';
 import type { StoredMessage } from '../memory/history.ts';
 import type { Exemplar } from './exemplars.ts';
+import { jsonObjectEnd } from './json-object.ts';
 import { KNOWN_FACE } from './qq-faces.ts';
 import { tropeLine, tropeShares, type TropeShares } from './tropes.ts';
 import type { OpenAIMessage } from './prompt.ts';
@@ -260,21 +261,9 @@ export interface NotesDecision {
 export function parseNotesDecision(text: string): NotesDecision | undefined {
     const start = text.indexOf('{');
     if (start < 0) return undefined;
-    // 按配对括号取 JSON 结尾：模型在结果后补一句带 } 的说明时，lastIndexOf('}')
-    // 会抓错收尾，一整批口头习惯的整理被当没做。字符串里的括号不算。
-    let depth = 0, end = -1, inStr = false, esc = false;
-    for (let i = start; i < text.length; i++) {
-        const ch = text[i];
-        if (inStr) {
-            if (esc) esc = false;
-            else if (ch === '\\') esc = true;
-            else if (ch === '"') inStr = false;
-            continue;
-        }
-        if (ch === '"') { inStr = true; continue; }
-        if (ch === '{') depth++;
-        else if (ch === '}') { if (--depth === 0) { end = i; break; } }
-    }
+    // 结尾按配对括号找（理由见 json-object.ts）：模型在结果后补一句带 } 的说明时，
+    // lastIndexOf('}') 会抓错收尾，一整批口头习惯的整理被当没做。
+    const end = jsonObjectEnd(text, start);
     if (end < 0) return undefined;
     let value: unknown;
     try { value = JSON.parse(text.slice(start, end + 1)); } catch { return undefined; }

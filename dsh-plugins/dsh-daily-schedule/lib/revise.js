@@ -13,6 +13,7 @@
 import { askModel } from './generate.js'
 import { getConfig, readDay, timeZoneOf, writeDay } from './store.js'
 import { parseClock, zonedNow } from './time.js'
+import { jsonObjectEnd } from './json-object.js'
 
 const RELATED = /他|宝宝|发消息|给他|等他|连麦/
 
@@ -21,10 +22,10 @@ function extractJson(text) {
   const a = s.indexOf('{')
   if (a < 0) throw new Error(`修订没有返回 JSON：${s.slice(0, 120)}`)
   const body = s.slice(a)
-  // 从最靠前的 } 起逐个试：完整 JSON 会在它自己的收尾 } 处解析成功，
-  // 不会误抓模型在 JSON 后面补的说明文字里的 }。
-  for (let b = body.indexOf('}'); b >= 0; b = body.indexOf('}', b + 1)) {
-    try { return JSON.parse(body.slice(0, b + 1)) } catch { /* 继续找 */ }
+  // 结尾按配对括号找（见 json-object.js）：模型补在 JSON 后面说明里的 } 不算收尾。
+  const end = jsonObjectEnd(s, a)
+  if (end >= 0) {
+    try { return JSON.parse(s.slice(a, end + 1)) } catch { /* 落下去捞半截 */ }
   }
   // 模型把 JSON 截在半截（没有收尾 ] }）：捞回已经写完整的 item 对象，
   // 跟 generate.js 的 salvageTruncated 一个思路——别因为少个括号丢掉整轮修订。

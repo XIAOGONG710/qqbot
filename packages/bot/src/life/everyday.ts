@@ -266,7 +266,6 @@ const unitOf = (text: string): number => {
     h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
     return (h >>> 0) / 2 ** 32;
 };
-const startOf = (day: Date) => localDate(day.getFullYear(), day.getMonth(), day.getDate());
 /** 学期第几周按 UTC 日历天算：本地零点跨夏令时那一周只有 23 小时，课表和小测会整周错位。 */
 const weekOf = (schedule: Schedule, day: Date) => {
     const [sy, sm, sd] = schedule.semester.start.split('-').map(Number);

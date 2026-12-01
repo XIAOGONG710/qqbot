@@ -12,6 +12,7 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJsonOr, writeJsonAtomic } from '.././memory/json-file.ts';
+import { jsonObjectEnd } from '../language/json-object.ts';
 import type { OpenAIMessage } from '.././language/prompt.ts';
 import type { Pursuit, PursuitStatus } from './pursuits.ts';
 
@@ -156,8 +157,11 @@ const KINDS = ['drop', 'pause', 'resume', 'done'] as const;
 /** 从模型的回复里取出那个 JSON（可能带代码围栏、前后有话）；取不出返回 undefined。空对象 = 今天没什么想法 */
 export function parseDecision(text: string): Decision | undefined {
     const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start < 0 || end <= start) return undefined;
+    if (start < 0) return undefined;
+    // 结尾按配对括号找（理由见 language/json-object.ts）：lastIndexOf('}') 会抓到
+    // 模型补在 JSON 后面的说明文字里的 }，今晚自己想做的那件事整份作废。
+    const end = jsonObjectEnd(text, start);
+    if (end < 0) return undefined;
     let value: unknown;
     try { value = JSON.parse(text.slice(start, end + 1)); } catch { return undefined; }
     if (!isObject(value)) return undefined;

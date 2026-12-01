@@ -8,7 +8,7 @@ const schedule: Schedule = {
     sleep: '02:00', wake: { early: '07:40', lazy: '09:30', earlySlot: '1' },
     periods: { '1': { start: '08:20', end: '09:50' } }, semester: { start: '2026-03-02', weeks: 20 },
     holidays: [], makeups: [], kinds: { hard: {}, machine: {}, water: {}, pe: {} },
-    courses: [{ day: 1, slot: '1', weeks: '1-20', kind: 'hard', name: '高等数学', quiz: { kind: 'math' } }],
+    courses: [{ day: 1, slot: '1', weeks: '1-20', kind: 'hard', name: '高等数学', quiz: 'math' }],
     free: { morning: ['合成上午'], afternoon: ['合成下午'], evening: ['合成晚上'], afternoonFrom: '12:00', eveningFrom: '18:00' }, where: '合成地点',
 };
 

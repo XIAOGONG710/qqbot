@@ -9,6 +9,7 @@
 // 这个模块只放纯函数和一个小的带超时的调用封装；怎么接进一轮回复在 platform/contact.ts。
 
 import type { ChatMessage, OpenAIMessage } from './prompt.ts';
+import { jsonObjectEnd } from './json-object.ts';
 
 export const TURN_KINDS = ['light', 'opinion', 'heavy', 'about-her', 'challenge', 'us'] as const;
 export type TurnKind = (typeof TURN_KINDS)[number];
@@ -78,21 +79,9 @@ export function weighMessages(history: readonly ChatMessage[], said: string): Op
 export function parseWeight(raw: string): TurnWeight | undefined {
     const start = raw.indexOf('{');
     if (start < 0) return undefined;
-    // 按配对括号找结尾：模型在分类 JSON 后补一句带 } 的说明时，lastIndexOf('}')
-    // 会抓错收尾，整轮语义路由静默失效。字符串里的括号不算。
-    let depth = 0, end = -1, inStr = false, esc = false;
-    for (let i = start; i < raw.length; i++) {
-        const ch = raw[i];
-        if (inStr) {
-            if (esc) esc = false;
-            else if (ch === '\\') esc = true;
-            else if (ch === '"') inStr = false;
-            continue;
-        }
-        if (ch === '"') { inStr = true; continue; }
-        if (ch === '{') depth++;
-        else if (ch === '}') { if (--depth === 0) { end = i; break; } }
-    }
+    // 结尾按配对括号找（理由见 json-object.ts）：模型在分类 JSON 后补一句带 } 的说明时，
+    // lastIndexOf('}') 会抓错收尾，整轮语义路由静默失效。
+    const end = jsonObjectEnd(raw, start);
     if (end < 0) return undefined;
     try {
         const value = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;

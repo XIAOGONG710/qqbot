@@ -47,6 +47,7 @@
 - `language/chat-review.ts`
 - `language/speaking.ts`
 - `language/speech-notes.ts`
+- `language/json-object.ts`
 - `language/speech-feedback.ts`
 - `language/tropes.ts`
 - `language/watching.ts`
