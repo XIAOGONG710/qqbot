@@ -58,7 +58,24 @@ for (const paused of [settle(saved, at('02:10')), settle(saved, at('07:30'), fal
   report('时间重新确认可信后补算', recovered);
 }
 
-console.log('五类场景断言全部通过。');
+const lateWake = { ...wake, at: at('06:50') };
+const timely = settle(receive(saved, lateWake).checkpoint, at('07:30'));
+const corrected = receiveLateWake(morning.checkpoint, lateWake, [saved, morning.checkpoint]);
+assert.deepEqual(corrected, timely);
+assert.deepEqual(corrected.checkpoint.facts, [sleep, lateWake]);
+assert.ok(corrected.checkpoint.debt > morning.checkpoint.debt);
+assert.deepEqual(receiveLateWake(corrected.checkpoint, lateWake, []), corrected);
+report('迟到醒来（从 03:10 回放）', corrected);
+
+const deferred = receiveLateWake(morning.checkpoint, lateWake, [morning.checkpoint]);
+assert.deepEqual(deferred.checkpoint, morning.checkpoint);
+assert.deepEqual(deferred.pendingCorrection, lateWake);
+assert.ok(!deferred.unknown.includes('实际醒来时间'));
+assert.deepEqual(receiveLateWake(deferred.checkpoint, lateWake, []), deferred);
+assert.deepEqual(receiveLateWake(deferred.checkpoint, deferred.pendingCorrection, [saved]), timely);
+report('迟到醒来（缺少可用检查点）', deferred);
+
+console.log('原五类场景及迟到醒来断言全部通过。');
 
 // 可信度由场景注入。回拨后的恢复观测代表外部已确认整段时间差可信。
 function settle(checkpoint, target, trusted = true) {
@@ -92,9 +109,7 @@ function settle(checkpoint, target, trusted = true) {
 function receive(checkpoint, event) {
   if (event.kind !== '醒来') return settle(checkpoint, event.at);
   assert.ok(event.source, '醒来确认必须带来源');
-  if (checkpoint.facts.some((fact) =>
-    fact.kind === event.kind && fact.at === event.at && fact.source === event.source
-  )) return settle(checkpoint, checkpoint.settledAt);
+  if (hasFact(checkpoint, event)) return settle(checkpoint, checkpoint.settledAt);
 
   const current = settle(checkpoint, event.at);
   if (current.pending) return current;
@@ -104,12 +119,41 @@ function receive(checkpoint, event) {
   }, event.at);
 }
 
+function hasFact(checkpoint, event) {
+  return checkpoint.facts.some((fact) =>
+    fact.kind === event.kind && fact.at === event.at && fact.source === event.source);
+}
+
+// 本场景只回放一条迟到事件。现有事实须全部包含在用于回放的检查点中。
+function receiveLateWake(checkpoint, event, history) {
+  assert.ok(event.kind === '醒来' && event.source && event.at < checkpoint.settledAt);
+  const current = settle(checkpoint, checkpoint.settledAt);
+  if (hasFact(checkpoint, event)) return current;
+
+  const previous = history
+    .filter((entry) => entry.settledAt <= event.at
+      && entry.facts.length === checkpoint.facts.length
+      && checkpoint.facts.every((fact) => hasFact(entry, fact)))
+    .sort((left, right) => right.settledAt - left.settledAt)[0];
+  if (!previous) {
+    return {
+      ...current,
+      unknown: current.unknown.filter((field) => field !== '实际醒来时间'),
+      pendingCorrection: event,
+    };
+  }
+
+  const replayed = receive(previous, event);
+  return settle(replayed.checkpoint, checkpoint.settledAt);
+}
+
 function report(name, result) {
   const time = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   });
-  const { checkpoint, pending, unknown } = result;
+  const { checkpoint, pending, pendingCorrection, unknown } = result;
   const facts = checkpoint.facts.map((fact) => `${time.format(fact.at)} ${fact.kind}`);
   console.log(`${name} | 结算至 ${time.format(checkpoint.settledAt)} | S=${checkpoint.debt.toFixed(6)}`
-    + ` | 事实 ${facts.join('、')} | 未知 ${unknown.join('、')}${pending ? ' | 待补算' : ''}`);
+    + ` | 已入账事实 ${facts.join('、')} | 未知 ${unknown.join('、')}${pending ? ' | 待补算' : ''}`
+    + (pendingCorrection ? ` | 待校正：${time.format(pendingCorrection.at)} 已确认醒来，尚未入账` : ''));
 }
