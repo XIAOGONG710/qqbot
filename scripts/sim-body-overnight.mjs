@@ -77,10 +77,81 @@ report('迟到醒来（缺少可用检查点）', deferred);
 
 console.log('原五类场景及迟到醒来断言全部通过。');
 
+// 乱序投递（新增场景，先加失败断言）。
+const w620 = { kind: '醒来', at: at('06:20'), source: '合成生活模块确认' };
+const s630 = { kind: '入睡', at: at('06:30'), source: '合成生活模块确认' };
+const w650 = { kind: '醒来', at: at('06:50'), source: '合成生活模块确认' };
+const replayHistory = [initial, saved, morning.checkpoint];
+
+// 准时顺序投递：06:20 醒 → 06:30 睡 → 06:50 醒 → 结算到 07:30。
+let expectedCp = initial;
+for (const fact of [w620, s630, w650]) {
+  const advanced = settle(expectedCp, fact.at);
+  expectedCp = { ...advanced.checkpoint, facts: [...advanced.checkpoint.facts, fact] };
+}
+const expected = settle(expectedCp, at('07:30'));
+
+// 乱序：先 06:50 醒，再 06:20 醒，最后 06:30 睡。
+const step1 = receiveOutOfOrder(morning.checkpoint, w650, replayHistory);
+const step2 = receiveOutOfOrder(step1.checkpoint, w620, replayHistory);
+const step3 = receiveOutOfOrder(step2.checkpoint, s630, replayHistory);
+
+near(step3.checkpoint.debt, expected.checkpoint.debt);
+assert.equal(step3.checkpoint.settledAt, expected.checkpoint.settledAt);
+assert.deepEqual(step3.checkpoint.facts, expected.checkpoint.facts);
+assert.deepEqual(step3.checkpoint.facts, [sleep, w620, s630, w650]);
+assert.ok(hasFact(step2.checkpoint, w650), '此前已入账事件不丢');
+for (const fact of [w620, s630, w650]) {
+  assert.deepEqual(receiveOutOfOrder(step3.checkpoint, fact, replayHistory).checkpoint, step3.checkpoint);
+}
+const atFirstWake = settle(saved, w620.at).checkpoint;
+assert.deepEqual(receiveOutOfOrder(step1.checkpoint, w620, [atFirstWake]), step2);
+const stale = settle(saved, at('06:25')).checkpoint;
+assert.deepEqual(
+  receiveOutOfOrder(step2.checkpoint, s630, [stale, saved]),
+  step3,
+);
+report('乱序投递（06:50醒→06:20醒→06:30睡）', step3);
+console.log('乱序投递断言全部通过。');
+
+function receiveOutOfOrder(checkpoint, event, history) {
+  assert.ok(event.source && event.at < checkpoint.settledAt, '迟到事实必须带来源与发生时间');
+  const current = settle(checkpoint, checkpoint.settledAt);
+  if (hasFact(checkpoint, event)) return current;
+
+  const facts = [...checkpoint.facts, event].sort((left, right) => left.at - right.at);
+  // 检查点必须包含它之前的完整事实前缀。同一时刻尚未入账的事件仍可回放。
+  const previous = history
+    .filter((entry) => entry.settledAt <= event.at
+      && entry.facts.every((fact, index) => fact.at <= entry.settledAt
+        && facts[index] && sameFact(fact, facts[index]))
+      && facts.slice(entry.facts.length).every((fact) => fact.at >= entry.settledAt))
+    .sort((left, right) => right.settledAt - left.settledAt)[0];
+  if (!previous) {
+    return {
+      ...current,
+      unknown: event.kind === '醒来'
+        ? current.unknown.filter((field) => field !== '实际醒来时间')
+        : current.unknown,
+      pendingCorrection: event,
+    };
+  }
+
+  let replayed = previous;
+  for (const fact of facts.slice(previous.facts.length)) {
+    const advanced = settle(replayed, fact.at);
+    replayed = { ...advanced.checkpoint, facts: [...replayed.facts, fact] };
+  }
+  return settle(replayed, checkpoint.settledAt);
+}
+
 // 可信度由场景注入。回拨后的恢复观测代表外部已确认整段时间差可信。
 function settle(checkpoint, target, trusted = true) {
   const asleep = checkpoint.facts.at(-1).kind === '入睡';
-  const unknown = ['夜间是否醒过', '连续睡眠时长', '睡眠质量'];
+  const nightWaking = checkpoint.facts.filter((fact) => fact.kind === '醒来').length > 1
+    ? '是否还有未记录的夜间醒来'
+    : '夜间是否醒过';
+  const unknown = [nightWaking, '连续睡眠时长', '睡眠质量'];
   if (asleep) unknown.unshift('实际醒来时间');
 
   if (!trusted || target < checkpoint.settledAt) {
@@ -120,31 +191,17 @@ function receive(checkpoint, event) {
 }
 
 function hasFact(checkpoint, event) {
-  return checkpoint.facts.some((fact) =>
-    fact.kind === event.kind && fact.at === event.at && fact.source === event.source);
+  return checkpoint.facts.some((fact) => sameFact(fact, event));
+}
+
+function sameFact(left, right) {
+  return left.kind === right.kind && left.at === right.at && left.source === right.source;
 }
 
 // 本场景只回放一条迟到事件。现有事实须全部包含在用于回放的检查点中。
 function receiveLateWake(checkpoint, event, history) {
-  assert.ok(event.kind === '醒来' && event.source && event.at < checkpoint.settledAt);
-  const current = settle(checkpoint, checkpoint.settledAt);
-  if (hasFact(checkpoint, event)) return current;
-
-  const previous = history
-    .filter((entry) => entry.settledAt <= event.at
-      && entry.facts.length === checkpoint.facts.length
-      && checkpoint.facts.every((fact) => hasFact(entry, fact)))
-    .sort((left, right) => right.settledAt - left.settledAt)[0];
-  if (!previous) {
-    return {
-      ...current,
-      unknown: current.unknown.filter((field) => field !== '实际醒来时间'),
-      pendingCorrection: event,
-    };
-  }
-
-  const replayed = receive(previous, event);
-  return settle(replayed.checkpoint, checkpoint.settledAt);
+  assert.equal(event.kind, '醒来');
+  return receiveOutOfOrder(checkpoint, event, history);
 }
 
 function report(name, result) {
