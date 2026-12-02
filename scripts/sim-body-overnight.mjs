@@ -114,19 +114,47 @@ assert.deepEqual(
 report('乱序投递（06:50醒→06:20醒→06:30睡）', step3);
 console.log('乱序投递断言全部通过。');
 
+// 批量待校正队列（新增场景，先加失败断言）。
+let batched = { checkpoint: morning.checkpoint, pendingQueue: [] };
+for (const fact of [w650, w620, s630]) {
+  batched = queueOutOfOrder(batched, fact);
+  batched = applyPending(batched, []);
+}
+assert.deepEqual(batched.pendingQueue, [w650, w620, s630]);
+assert.deepEqual(batched.checkpoint, morning.checkpoint);
+// 三个都重复投递也只存三条，07:30 原睡眠债和日志保持。
+for (const fact of [w650, w620, s630, w650, s630]) {
+  batched = queueOutOfOrder(batched, fact);
+}
+assert.deepEqual(batched.pendingQueue, [w650, w620, s630]);
+assert.deepEqual(batched.checkpoint, morning.checkpoint);
+// 检查点只覆盖部分：保留整个队列，不部分应用。
+const partial = [settle(saved, at('06:25')).checkpoint];
+assert.deepEqual(applyPending(batched, partial), batched);
+console.log(`无可用检查点 | 07:30 保留 S=${batched.checkpoint.debt.toFixed(6)}`
+  + ` | 待校正 ${batched.pendingQueue.length} 条 | 已入账事实仅 00:40 入睡`);
+// 检查点补回后一次按时间重算到 07:30。
+const batchApplied = applyPending(batched, replayHistory);
+assert.equal(batchApplied.checkpoint.debt.toFixed(6), '0.601636');
+near(batchApplied.checkpoint.debt, expected.checkpoint.debt);
+assert.equal(batchApplied.checkpoint.settledAt, at('07:30'));
+assert.deepEqual(batchApplied.checkpoint.facts, [sleep, w620, s630, w650]);
+assert.deepEqual(batchApplied.pendingQueue, []);
+// 重试不重复。
+assert.deepEqual(applyPending(batchApplied, replayHistory), batchApplied);
+for (const fact of [w650, w620, s630]) {
+  assert.deepEqual(queueOutOfOrder(batchApplied, fact), batchApplied);
+}
+report('批量待校正（补回检查点后一次重算）', settle(batchApplied.checkpoint, batchApplied.checkpoint.settledAt));
+console.log('批量待校正断言全部通过。');
+
 function receiveOutOfOrder(checkpoint, event, history) {
   assert.ok(event.source && event.at < checkpoint.settledAt, '迟到事实必须带来源与发生时间');
   const current = settle(checkpoint, checkpoint.settledAt);
   if (hasFact(checkpoint, event)) return current;
 
   const facts = [...checkpoint.facts, event].sort((left, right) => left.at - right.at);
-  // 检查点必须包含它之前的完整事实前缀。同一时刻尚未入账的事件仍可回放。
-  const previous = history
-    .filter((entry) => entry.settledAt <= event.at
-      && entry.facts.every((fact, index) => fact.at <= entry.settledAt
-        && facts[index] && sameFact(fact, facts[index]))
-      && facts.slice(entry.facts.length).every((fact) => fact.at >= entry.settledAt))
-    .sort((left, right) => right.settledAt - left.settledAt)[0];
+  const previous = findReplayBase(facts, history, event.at);
   if (!previous) {
     return {
       ...current,
@@ -137,12 +165,49 @@ function receiveOutOfOrder(checkpoint, event, history) {
     };
   }
 
-  let replayed = previous;
-  for (const fact of facts.slice(previous.facts.length)) {
+  return settle(replayFacts(previous, facts), checkpoint.settledAt);
+}
+
+// 检查点必须包含它之前的完整事实前缀，且早于全部待回放事实。同一时刻尚未入账的事件仍可回放。
+function findReplayBase(facts, history, eventAt) {
+  return history
+    .filter((entry) => entry.settledAt <= eventAt
+      && entry.facts.every((fact, index) => fact.at <= entry.settledAt
+        && facts[index] && sameFact(fact, facts[index]))
+      && facts.slice(entry.facts.length).every((fact) => fact.at >= entry.settledAt))
+    .sort((left, right) => right.settledAt - left.settledAt)[0];
+}
+
+// 从基检查点按时间重放迟到事实，返回携带完整事实链的新检查点。
+function replayFacts(base, facts) {
+  let replayed = base;
+  for (const fact of facts.slice(base.facts.length)) {
     const advanced = settle(replayed, fact.at);
     replayed = { ...advanced.checkpoint, facts: [...replayed.facts, fact] };
   }
-  return settle(replayed, checkpoint.settledAt);
+  return replayed;
+}
+
+// 检查点不可用时迟到事实逐条入队（按同一事实去重），07:30 的结算状态保持不变。
+function queueOutOfOrder(state, event) {
+  const { checkpoint, pendingQueue } = state;
+  assert.ok(event.source && event.at < checkpoint.settledAt, '迟到事实必须带来源与发生时间');
+  if (hasFact(checkpoint, event) || pendingQueue.some((fact) => sameFact(fact, event))) {
+    return state;
+  }
+  return { checkpoint, pendingQueue: [...pendingQueue, event] };
+}
+
+// 检查点覆盖全部待校正事实后一次性按时间重算并清空队列；只覆盖部分则整队保留。
+function applyPending(state, history) {
+  const { checkpoint, pendingQueue } = state;
+  if (pendingQueue.length === 0) return state;
+  const facts = [...checkpoint.facts, ...pendingQueue].sort((left, right) => left.at - right.at);
+  const firstPendingAt = Math.min(...pendingQueue.map((fact) => fact.at));
+  const base = findReplayBase(facts, history, firstPendingAt);
+  if (!base) return state;
+  const replayed = replayFacts(base, facts);
+  return { checkpoint: settle(replayed, checkpoint.settledAt).checkpoint, pendingQueue: [] };
 }
 
 // 可信度由场景注入。回拨后的恢复观测代表外部已确认整段时间差可信。
