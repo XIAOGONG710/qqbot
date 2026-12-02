@@ -3,10 +3,10 @@
 // 不是实现，是纸面验算的自动化版本；参数全部取自 docs/ai拟人化/身体框架/ 下的文档。
 // 跑法：node scripts/sim-body-drink.mjs
 //
-// v3 现状（2026-12-02）：账平（净水位回 0、未排 69 ml 在体内），
-// 渗透压 290 → 287.9 → 290，尿率 2.0 → 6.5 → 2.0。
-// 仍与真人差两处：利尿峰值偏弱（真人 8–10）且偏早（真人 30–60 min）。
-// 原因见 96 号文档：模型里 ADH 只吃渗透压一路输入。
+// v4（2026-12-02）：ADH 改为三路输入——渗透压主通路 × 容量抑制 × 胃肠抑制，
+// 公式与 docs/ai拟人化/身体框架/内分泌系统/02-运作规格.md 第七节一致。
+// 权重 w_volume / w_gut 为拟合初值（实测值待查），调参过程记在第七节。
+// v3 基线：尿率峰 6.5 ml/min @16 min；真人 8–10 ml/min @30–60 min。
 const DT = 1;
 const T_HALF_WATER = 12;
 const PLASMA_ML = 3000;
@@ -16,18 +16,26 @@ const K_PLASMA_SHARE = 0.18;
 const T_REBALANCE = 30;
 const ADH_TAU = 15;
 
+// ADH 三路输入：渗透压主通路（斜率 0.8 是脚本原值，本次不动）
+//   × 容量抑制 × 胃肠抑制；两个权重是拟合初值，实测值待查（见 02 第七节）。
+//   W_VOLUME = 4.0：按"扩张 25% 完全抑制、10% 抑制四成"从端点反推，不是实测。
+const W_VOLUME = 4.0;
+const W_GUT = 0.9;
+const GUT_FULL_ML = 90;
+
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
 const reabsAt = (adh) =>
   Math.min(0.995, Math.max(0.80, 0.90 + 0.095 / (1 + Math.exp(-(adh - 0.25) / 0.12))));
-const adhAt = (osm) => 1 / (1 + Math.exp(-(osm - 290) / 0.8));
+const adhOsmAt = (osm) => 1 / (1 + Math.exp(-(osm - 290) / 0.8));
 
-const URINE_BASE = GFR * (1 - reabsAt(adhAt(OSM_BASE)));
+const URINE_BASE = GFR * (1 - reabsAt(adhOsmAt(OSM_BASE)));
 
 let stomach = 0;
 let netWater = 0;
 let bladder = 100;
 let voided = 0;
 let urineTotal = 0;
-let adhNorm = adhAt(OSM_BASE);
+let adhNorm = adhOsmAt(OSM_BASE);
 
 const rows = [];
 
@@ -42,7 +50,13 @@ for (let t = 0; t <= 180; t += DT) {
   netWater *= Math.pow(2, -DT / T_REBALANCE);
 
   const osm = (OSM_BASE * PLASMA_ML) / (PLASMA_ML + netWater);
-  const adhTarget = adhAt(osm);
+  // 容量：血浆净增水 / 基线血浆容量（低压容量感受器的纸面代理，0–1）
+  const volumeExpansion = clamp01(netWater / PLASMA_ML);
+  // 胃肠：胃与十二指肠撑开程度，用胃内容 / 90 mL 代（0–1）
+  const gutDistension = clamp01(stomach / GUT_FULL_ML);
+  const adhTarget = adhOsmAt(osm)
+    * clamp01(1 - W_VOLUME * volumeExpansion)
+    * (1 - W_GUT * gutDistension);
   adhNorm += (adhTarget - adhNorm) * (DT / ADH_TAU);
 
   const reabs = reabsAt(adhNorm);
