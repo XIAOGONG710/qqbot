@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 import { linkItems, linkOn, wardrobePrompt } from './dress.js'
-import { dayFacts, personaText as cardPersona, repoRoot, worldState } from './herfacts.js'
+import { dayFacts, personaText as cardPersona, repoRoot, timetable, worldState } from './herfacts.js'
 import { ensureSegmentCount, fixLocations, fixShortSegments, insertClasses, makeMood, makeTitle, moodIssue, nameClasses, rewriteDetails, sanitizeItems, sanitizeText, titleIssue, weatherUnknownNow } from './repair.js'
 import { mergeAdjacent, normalizeItems, pickDayType, templateItems } from './schedule.js'
 import { dshHome, getConfig, readDay, timeZoneOf, writeDay } from './store.js'
@@ -307,7 +307,14 @@ export async function askModel(ctx, cfg, prompt, signal) {
  */
 export async function generateDay(o) {
   const cfg = getConfig()
-  const type = pickDayType(cfg.dayTypes, o.date, o.dayTypeId)
+  let type = pickDayType(cfg.dayTypes, o.date, o.dayTypeId)
+  // 有课的那天不能标成「没课日 / 赖床日」：课表是硬事实，类型只是给这一天定个口气。
+  if (!o.dayTypeId && cfg.useHerWorld !== false && ['freeday', 'lazy', 'restday'].includes(type.id)) {
+    if (timetable(repoRoot(), o.date).length) {
+      const school = cfg.dayTypes.find((t) => t.id === 'schoolday')
+      if (school) type = school
+    }
+  }
   const hint = String(o.hint || '').trim().slice(0, 500)
   const base = { date: o.date, dayType: { id: type.id, name: type.name }, hint, generatedAt: new Date().toISOString(), changes: [] }
   let day
