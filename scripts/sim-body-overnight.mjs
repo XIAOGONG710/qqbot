@@ -1,5 +1,10 @@
 // 独立设计验算。只模拟睡眠债与事实日志。运行 node scripts/sim-body-overnight.mjs。
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const minuteMs = 60_000;
 const at = (time) => Date.parse(`2026-12-02T${time}:00+08:00`);
@@ -10,6 +15,27 @@ const restore = (checkpoint) => JSON.parse(JSON.stringify(checkpoint));
 const near = (actual, expected) => assert.ok(
   Math.abs(actual - expected) < 1e-12, `预期 ${expected}，实际 ${actual}`,
 );
+
+// 独立进程模式：只从系统临时目录读回状态并执行重启后的恢复，不跑主流程（避免递归）。
+// 下述函数均为声明式（会提升），这里复用的正是主流程用的 queueOutOfOrder / applyPending。
+const [restartFlag, childStatePath, childHistoryPath, childResultPath] = process.argv.slice(2);
+if (restartFlag === '--overnight-restart') {
+  const persisted = JSON.parse(readFileSync(childStatePath, 'utf8'));
+  // 进程重启后从文件恢复；把同一批事实再投递一遍也不会增加队列。
+  let restored = persisted;
+  for (const fact of persisted.pendingQueue) {
+    restored = queueOutOfOrder(restored, fact);
+  }
+  assert.deepEqual(restored, persisted);
+  assert.deepEqual(applyPending(restored, []), restored);
+  // 补回 03:10 检查点，一次按时间重算到 07:30。
+  const history = JSON.parse(readFileSync(childHistoryPath, 'utf8'));
+  const applied = applyPending(restored, history);
+  writeFileSync(childResultPath, JSON.stringify({ restored, applied }));
+  console.log(`独立子进程 PID=${process.pid} | 恢复待校正 ${restored.pendingQueue.length} 条`
+    + ` | 结算 S=${restored.checkpoint.debt.toFixed(6)} | 已入账事实 ${restored.checkpoint.facts.length} 条`);
+  process.exit(0);
+}
 
 const morning = settle(initial, at('07:30'));
 near(morning.checkpoint.debt, 0.547291790500507);
@@ -148,6 +174,39 @@ for (const fact of [w650, w620, s630]) {
 report('批量待校正（补回检查点后一次重算）', settle(batchApplied.checkpoint, batchApplied.checkpoint.settledAt));
 console.log('批量待校正断言全部通过。');
 
+// 三条待校正后的真实独立进程重启（新增场景，先加失败断言）。
+const restartFacts = [w650, w620, s630];
+let restartState = { checkpoint: morning.checkpoint, pendingQueue: [] };
+for (const fact of restartFacts) {
+  restartState = queueOutOfOrder(restartState, fact);
+}
+assert.deepEqual(restartState, batched, '重启前状态与批量场景一致');
+const restartDir = mkdtempSync(join(tmpdir(), 'overnight-pending-'));
+const statePath = join(restartDir, 'state.json');
+const historyPath = join(restartDir, 'history.json');
+const resultPath = join(restartDir, 'result.json');
+try {
+  writeFileSync(statePath, JSON.stringify(restartState));
+  writeFileSync(historyPath, JSON.stringify([saved]));
+  const child = restartFromStateFile(statePath, historyPath, resultPath);
+  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+  const { restored, applied } = JSON.parse(readFileSync(resultPath, 'utf8'));
+  assert.deepEqual(restored.pendingQueue, restartFacts, '三条待校正经重启未丢');
+  assert.deepEqual(restored.checkpoint.facts, [sleep], '重启后仅旧事实');
+  assert.equal(restored.checkpoint.settledAt, at('07:30'));
+  near(restored.checkpoint.debt, morning.checkpoint.debt);
+  assert.equal(applied.checkpoint.debt.toFixed(6), '0.601636');
+  near(applied.checkpoint.debt, expected.checkpoint.debt);
+  assert.deepEqual(applied, batchApplied, '补回 03:10 回放与现有对照一致');
+  assert.deepEqual(applied.checkpoint.facts, [sleep, w620, s630, w650], '事实四条');
+  assert.deepEqual(applied.pendingQueue, [], '队列清空');
+  report('独立进程重启（三条待校正）', settle(applied.checkpoint, applied.checkpoint.settledAt));
+  console.log('独立进程重启断言全部通过。');
+} finally {
+  for (const file of [statePath, historyPath, resultPath]) rmSync(file, { force: true });
+  rmdirSync(restartDir);
+}
+
 function receiveOutOfOrder(checkpoint, event, history) {
   assert.ok(event.source && event.at < checkpoint.settledAt, '迟到事实必须带来源与发生时间');
   const current = settle(checkpoint, checkpoint.settledAt);
@@ -261,6 +320,13 @@ function hasFact(checkpoint, event) {
 
 function sameFact(left, right) {
   return left.kind === right.kind && left.at === right.at && left.source === right.source;
+}
+
+// 真正另起一个 Node 进程：子进程带 --overnight-restart 进入上面的分支，不会重跑主流程。
+function restartFromStateFile(statePath, historyPath, resultPath) {
+  return spawnSync(process.execPath, [
+    fileURLToPath(import.meta.url), '--overnight-restart', statePath, historyPath, resultPath,
+  ], { encoding: 'utf8', stdio: ['ignore', 'inherit', 'pipe'], timeout: 10_000 });
 }
 
 // 本场景只回放一条迟到事件。现有事实须全部包含在用于回放的检查点中。
