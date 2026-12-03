@@ -4,6 +4,8 @@
 // 渗透压/ADH/尿率曲线只作形状对照，不是临床校准，不当验收阈值。
 // 跑法：node scripts/sim-body-drink.mjs
 //
+// v6（2026-12-03）：拆掉净血浆代理，改用真实可用体液余额的守恒分区（中心池 + 其余池）
+// 驱动渗透压；吸收按原比例入池、产尿由其余池按比例回补、两池只做等量转移，消除第 45 分钟假反冲。
 // v5（2026-12-03）：水量总账与血浆净代理拆成两本。胃排空 95% 吸收、5% 留肠池；
 // 产尿是体液→膀胱的内部转移，只有显式排尿事实（第 100 分钟，行为确认）才记实际排出；
 // 确认前不按容量自动清空。t=0 是快照，1..180 正好 180 步。
@@ -43,11 +45,14 @@ const adhOsmAt = (osm) => 1 / (1 + Math.exp(-(osm - 290) / 0.8));
 
 const URINE_BASE = GFR * (1 - reabsAt(adhOsmAt(OSM_BASE)));
 
-function simulate(voidMinute) {
+function simulate(voidMinute, drinkMl = 500) {
   let stomach = 0;
   let gut = 0;
-  let available = 0; // 可用体液：本次摄入来源的净变化，初值 0
-  let netWater = 0; // 净血浆代理，独立于水量总账
+  let available = 0; // 可用体液：真实水量余额，只由吸收(+)/产尿(-)驱动
+  // 把 available 守恒分区：中心池偏差 + 其余池偏差 = available。
+  // 渗透压只认中心池的水与固定参考溶质，不再用「只收 18% 吸收水却被扣 100% 尿」的净代理。
+  let central = 0; // 中心池相对基线的水
+  let peripheral = 0; // 其余池相对基线的水
   let bladder = BLADDER0;
   let voidedMl = 0; // 实际排出：只由行为确认的排尿写入
   let urineTotal = 0; // 累计产尿：从可用体液转入膀胱的量
@@ -56,6 +61,7 @@ function simulate(voidMinute) {
   let adhNorm = adhOsmAt(OSM_BASE);
   let maxErrWhole = 0;
   let maxErrBladder = 0;
+  let maxErrPool = 0;
 
   // t=0 是快照，不推进任何一步
   const rows = [
@@ -66,13 +72,13 @@ function simulate(voidMinute) {
       adhNorm,
       urineRate: URINE_BASE,
       bladder,
-      netWater,
+      central,
     },
   ];
 
   for (let t = 1; t <= STEPS; t += DT) {
     if (t <= 3) {
-      const sip = (500 / 3) * DT;
+      const sip = (drinkMl / 3) * DT;
       stomach += sip;
       intakeTotal += sip;
     }
@@ -82,13 +88,19 @@ function simulate(voidMinute) {
     const absorbed = empty * ABSORB_SHARE;
     gut += empty * (1 - ABSORB_SHARE); // 5% 未吸收水留肠池，不再凭空消失
     available += absorbed;
+    // 饮水吸收按原比例进两个池（18% 中心 / 82% 其余），总水量守恒。
+    central += absorbed * K_PLASMA_SHARE;
+    peripheral += absorbed * (1 - K_PLASMA_SHARE);
 
-    netWater += absorbed * K_PLASMA_SHARE;
-    netWater *= Math.pow(2, -DT / T_REBALANCE);
+    // 再分布：中心池多余的水按原 30 分钟半衰期等量移到其余池，只转移不增减。
+    const redistributed = central * (1 - Math.pow(2, -DT / T_REBALANCE));
+    central -= redistributed;
+    peripheral += redistributed;
 
-    const osm = (OSM_BASE * PLASMA_ML) / (PLASMA_ML + netWater);
-    // 容量：血浆净增水 / 基线血浆容量（低压容量感受器的纸面代理，0–1）
-    const volumeExpansion = clamp01(netWater / PLASMA_ML);
+    // 中心浓度 = 固定参考溶质 / 本池水（纯水场景约化；溶质不随水增减）。
+    const osm = (OSM_BASE * PLASMA_ML) / (PLASMA_ML + central);
+    // 容量：中心池净增水 / 基线血浆容量（低压容量感受器的纸面代理，0–1）
+    const volumeExpansion = clamp01(central / PLASMA_ML);
     // 胃肠：胃与十二指肠撑开程度，用胃内容 / 90 mL 代（0–1）
     const gutDistension = clamp01(stomach / GUT_FULL_ML);
     const adhTarget = adhOsmAt(osm)
@@ -99,9 +111,13 @@ function simulate(voidMinute) {
     const reabs = reabsAt(adhNorm);
     const urineRate = GFR * (1 - reabs);
 
-    netWater -= (urineRate - URINE_BASE) * DT; // 只影响代理曲线，不进水量总账
-
     const produced = urineRate * DT;
+    // 实际尿从中心池移到膀胱；其余池按同一比例回补中心池（回流配对）。
+    // 中心池只承担与它入水份额（K_PLASMA_SHARE）相称的尿量，不再「只收 18% 却扣 100%」。
+    const backflow = produced * (1 - K_PLASMA_SHARE);
+    central -= produced;
+    peripheral -= backflow; // 回补：其余池 → 中心池的等量转移
+    central += backflow;
     available -= produced; // 体液 → 膀胱，体内转移
     bladder += produced;
     urineTotal += produced;
@@ -126,6 +142,13 @@ function simulate(voidMinute) {
       Math.abs(errBladder) < TOL,
       `t=${t} 膀胱子账不成立：初始 ${BLADDER0} + 累计产尿 ${urineTotal.toFixed(3)} − (膀胱 ${bladder.toFixed(3)} + 实际排出 ${voidedMl.toFixed(3)}) = ${errBladder.toFixed(6)} mL`
     );
+    // 跨池守恒：中心 + 其余 = 真实可用体液余额；两池之间只有等量转移。
+    const errPool = central + peripheral - available;
+    maxErrPool = Math.max(maxErrPool, Math.abs(errPool));
+    assert.ok(
+      Math.abs(errPool) < TOL,
+      `t=${t} 跨池守恒不成立：中心 ${central.toFixed(3)} + 其余 ${peripheral.toFixed(3)} − 可用体液 ${available.toFixed(3)} = ${errPool.toFixed(6)} mL`
+    );
 
     rows.push({
       t,
@@ -134,7 +157,7 @@ function simulate(voidMinute) {
       adhNorm,
       urineRate,
       bladder,
-      netWater,
+      central,
     });
   }
 
@@ -146,26 +169,41 @@ function simulate(voidMinute) {
     urineTotal,
     voidedMl,
     bladder,
-    netWater,
+    central,
+    peripheral,
     overCapacitySteps,
     maxErrWhole,
     maxErrBladder,
+    maxErrPool,
   };
 }
 
 const main = simulate(VOID_MINUTE);
 const control = simulate(null);
+// 无饮水基线：同样时长、同样排尿设定，只是不喝那杯水；用来给渗透压扰动定参照。
+const baseline = simulate(VOID_MINUTE, 0);
+
+// 回归（针对旧代理反冲）：喝水后不得出现 v5 记录里第 45 分钟 301.3 那种水负荷反冲。
+// 判据用相对无饮水基线的变化，容差 0.5%（≈1.45 mmol/L）；轻微反冲允许，整体水负荷反冲不允许。
+const REBOUND_TOL = 0.005;
+const maxRebound = Math.max(...main.rows.map((r, i) => r.osm - baseline.rows[i].osm));
+assert.ok(
+  maxRebound / OSM_BASE < REBOUND_TOL,
+  `水负荷反冲超限：相对无饮水基线最大上冲 ${maxRebound.toFixed(2)} mmol/L ` +
+    `(${(100 * maxRebound / OSM_BASE).toFixed(2)}%)，超过容差 ${100 * REBOUND_TOL}% ` +
+    `（v5 记录第 45 分钟 301.3 即此处反冲）`
+);
 
 // 无排尿对照：清空不该改写尿率，且实际排出为零
 assert.equal(control.voidedMl, 0, '无排尿对照的实际排出必须为 0');
 const sameRate = control.rows.every(
   (r, i) => Math.abs(r.urineRate - main.rows[i].urineRate) < 1e-12
 );
-assert.ok(sameRate, '尿率被膀胱清空改写：尿率只能由净血浆代理经 ADH 决定');
+assert.ok(sameRate, '尿率被膀胱清空改写：本场景的产尿不读取排尿事实');
 
 const rows = main.rows;
 const marks = [0, 3, 10, 20, 30, 45, 60, 75, 90, 120, 150, 180];
-console.log('t    胃ml   渗透压  ADH   尿率  膀胱  净水位');
+console.log('t    胃ml   渗透压  ADH   尿率  膀胱  中心池偏差');
 for (const r of rows) {
   if (!marks.includes(r.t)) continue;
   console.log(
@@ -175,7 +213,7 @@ for (const r of rows) {
       String(r.adhNorm.toFixed(2)).padStart(6) +
       String(r.urineRate.toFixed(1)).padStart(6) +
       String(r.bladder.toFixed(0)).padStart(6) +
-      String(r.netWater.toFixed(0)).padStart(7)
+      String(r.central.toFixed(0)).padStart(9)
   );
 }
 
@@ -195,9 +233,10 @@ console.log('180 min: 渗透压', last.osm.toFixed(2), '尿率', last.urineRate.
 
 console.log('\n--- 水量总账（180 步，mL） ---');
 console.log('摄入', main.intakeTotal.toFixed(0), '= 胃', last.stomach.toFixed(1), '+ 肠池', main.gut.toFixed(1), '+ 可用体液变化', main.available.toFixed(1), '+ 膀胱变化', (main.bladder - BLADDER0).toFixed(1), '+ 实际排出', main.voidedMl.toFixed(1));
-console.log('净血浆代理(仅渗透压对照，不是水量账):', last.netWater.toFixed(2));
+console.log('中心池偏差(守恒分区，不是水量账):', main.central.toFixed(2), '| 其余池偏差', main.peripheral.toFixed(2), '| 两池之和 = 可用体液变化', main.available.toFixed(2));
 console.log('累计产尿', main.urineTotal.toFixed(1), '| 实际排出', main.voidedMl.toFixed(1), '| 膀胱余额', main.bladder.toFixed(1));
 console.log('膀胱子账: 初始', BLADDER0, '+ 累计产尿', main.urineTotal.toFixed(1), '= 膀胱余额', main.bladder.toFixed(1), '+ 实际排出', main.voidedMl.toFixed(1));
-console.log('守恒误差: 全身', main.maxErrWhole.toExponential(2), '| 膀胱', main.maxErrBladder.toExponential(2), 'mL (容差', TOL, 'mL)');
+console.log('守恒误差: 全身', main.maxErrWhole.toExponential(2), '| 膀胱', main.maxErrBladder.toExponential(2), '| 跨池', main.maxErrPool.toExponential(2), 'mL (容差', TOL, 'mL)');
 console.log('超 500 mL 未排尿的分钟数:', main.overCapacitySteps);
 console.log('无排尿对照: 实际排出', control.voidedMl, '| 尿率逐点与主跑一致', sameRate ? '是' : '否', '| 180 min 膀胱', control.bladder.toFixed(1));
+console.log('无饮水基线: 180 min 渗透压', baseline.rows[baseline.rows.length - 1].osm.toFixed(2), '| 相对基线最大上冲', maxRebound.toFixed(2), 'mmol/L (' + (100 * maxRebound / OSM_BASE).toFixed(2) + '%，容差 ' + (100 * REBOUND_TOL).toFixed(1) + '%)', '| 跨池误差', baseline.maxErrPool.toExponential(2));
