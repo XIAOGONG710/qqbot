@@ -1,0 +1,402 @@
+// 混合流水账本：水 / 盐 / 尿素氮 / 净排酸 的独立事件驱动验算。
+// 一份最小固定事件流；事件语义与时间由脚本写死，不做生理校准、不接运行时、不读真实资料、不实现通用持久化。
+// 用途：证明「产尿只是体液→膀胱的内部转移、确认排尿才出全身、净排酸补碱只记一次」四本账不串。
+// 跑法：node scripts/sim-body-renal-ledger.mjs
+//
+// 对照锚点：可用体液 10000 mL / 1000 点盐起步，经汗 −400/−20、饮 +500、餐 +100/+50、
+// 胃肠分两批吸收 +600/+50、肾净产尿 −150/−20，收尾 10050 mL / 1010 点盐。
+// 数字全是【设计推演】，不是实测；不宣称已验证肾调参、体液分区或动态渗透压。
+import assert from 'node:assert/strict';
+
+const TOL = 1e-9;
+const START = { water: 10000, salt: 1000, nitrogen: 1, ureaNitrogen: 0.5, acid: 0.5, buffer: 20 };
+const KEYS = ['water', 'salt', 'nitrogen', 'acid'];
+const ABSORBABLE = ['water', 'salt', 'nitrogen'];
+
+const vec = (o = {}) => ({
+  water: o.water ?? 0,
+  salt: o.salt ?? 0,
+  nitrogen: o.nitrogen ?? 0,
+  acid: o.acid ?? 0,
+});
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const stable = (x) => {
+  if (x === null || typeof x !== 'object') return JSON.stringify(x);
+  if (Array.isArray(x)) return `[${x.map(stable).join(',')}]`;
+  return `{${Object.keys(x)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${stable(x[k])}`)
+    .join(',')}}`;
+};
+const near = (a, b, msg) =>
+  assert.ok(
+    Math.abs(a - b) < TOL,
+    `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
+  );
+
+// ---- 状态与校验 ----
+
+function initial() {
+  return {
+    seen: {}, // id -> 事件规范化串，用于去重与冲突检测
+    gi: { water: 0, salt: 0, nitrogen: 0 },
+    available: {
+      water: START.water,
+      salt: START.salt,
+      nitrogen: START.nitrogen,
+      ureaNitrogen: START.ureaNitrogen,
+      acid: START.acid,
+      buffer: START.buffer,
+    },
+    bladder: vec(),
+    external: {
+      drink: vec(),
+      meal: vec(),
+      sweat: vec(),
+      void: vec(),
+    },
+    sources: { buffer: 0 }, // 净排酸对应的新增缓冲
+    toBladder: vec(), // 累计进膀胱（肾产尿 + 净排酸新增酸）
+    applied: [],
+  };
+}
+
+function validate(s) {
+  for (const p of ['gi', 'available', 'bladder']) {
+    for (const k of KEYS) {
+      assert.ok((s[p][k] ?? 0) >= -TOL, `${p}.${k} 不得为负`);
+    }
+  }
+  for (const k of KEYS) {
+    assert.ok(s.external.void[k] >= -TOL, `外部排尿累计 ${k} 不得为负`);
+    assert.ok(s.toBladder[k] >= -TOL, `累计进膀胱 ${k} 不得为负`);
+  }
+  assert.ok(s.available.buffer >= -TOL, '可用缓冲不得为负');
+  assert.ok(s.available.ureaNitrogen >= -TOL && s.available.ureaNitrogen <= s.available.nitrogen + TOL,
+    '尿素氮必须是可用氮的子集');
+
+  // 四本主守恒 + 碱守恒
+  near(
+    START.water + s.external.drink.water + s.external.meal.water,
+    s.gi.water + s.available.water + s.bladder.water + s.external.sweat.water + s.external.void.water,
+    '水守恒'
+  );
+  near(
+    START.salt + s.external.meal.salt,
+    s.gi.salt + s.available.salt + s.bladder.salt + s.external.sweat.salt + s.external.void.salt,
+    '盐守恒'
+  );
+  near(
+    START.nitrogen + s.external.meal.nitrogen,
+    s.gi.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen,
+    '氮守恒'
+  );
+  near(START.acid, s.available.acid + s.bladder.acid + s.external.void.acid, '酸守恒');
+  near(START.buffer + s.sources.buffer, s.available.buffer, '缓冲守恒');
+
+  // 局部等式：膀胱子账（各物质同式）
+  for (const k of KEYS) {
+    near(s.toBladder[k], s.bladder[k] + s.external.void[k], `膀胱子账 ${k}`);
+  }
+}
+
+// ---- 不可变事务：先改副本并校验，全过才提交；失败不留半笔 ----
+
+function applyEvent(state, event) {
+  assert.ok(event && typeof event.id === 'string' && event.id.length > 0, '事件必须有稳定 id');
+  const canon = stable(event);
+  if (Object.prototype.hasOwnProperty.call(state.seen, event.id)) {
+    if (state.seen[event.id] !== canon) {
+      throw new Error(`内容冲突：事件 ${event.id} 用同一 id 投递了不同内容`);
+    }
+    return state; // 幂等：同一笔事件重投，无操作
+  }
+
+  const next = clone(state);
+  switch (event.kind) {
+    case 'drink': {
+      assert.ok(event.water > 0, '饮水量须为正');
+      next.gi.water += event.water;
+      next.external.drink.water += event.water;
+      break;
+    }
+    case 'meal': {
+      for (const k of ABSORBABLE) assert.ok((event[k] ?? 0) >= 0, `餐 ${k} 不得为负`);
+      for (const k of ABSORBABLE) {
+        next.gi[k] += event[k] ?? 0;
+        next.external.meal[k] += event[k] ?? 0;
+      }
+      break;
+    }
+    case 'sweat': {
+      assert.ok(event.water >= 0 && event.salt >= 0, '汗水汗盐不得为负');
+      assert.ok(event.water <= next.available.water, '汗水不得超过可用水');
+      assert.ok(event.salt <= next.available.salt, '汗盐不得超过可用盐');
+      next.available.water -= event.water;
+      next.available.salt -= event.salt;
+      next.external.sweat.water += event.water;
+      next.external.sweat.salt += event.salt;
+      break;
+    }
+    case 'absorb': {
+      for (const k of ABSORBABLE) {
+        assert.ok((event[k] ?? 0) >= 0, `吸收 ${k} 不得为负`);
+        assert.ok((event[k] ?? 0) <= next.gi[k], `吸收 ${k} 不得超过胃肠现存 ${k}`);
+      }
+      for (const k of ABSORBABLE) {
+        next.gi[k] -= event[k] ?? 0;
+        next.available[k] += event[k] ?? 0;
+      }
+      break;
+    }
+    case 'liver': {
+      assert.ok(event.nitrogen >= 0, '肝尿素氮不得为负');
+      assert.ok(event.nitrogen <= next.available.nitrogen - next.available.ureaNitrogen,
+        '尿素生成不得超过现有前体氮');
+      next.available.ureaNitrogen += event.nitrogen;
+      break;
+    }
+    case 'kidney': {
+      const f = event.filter;
+      const r = event.reabsorb;
+      for (const k of ABSORBABLE) {
+        assert.ok(f[k] >= 0 && r[k] >= 0, `肾 ${k} 滤过/回吸不得为负`);
+        assert.ok(r[k] <= f[k], `肾 ${k} 回吸不得超过滤过`);
+        assert.ok(f[k] <= next.available[k], `肾 ${k} 滤过不得超过可用 ${k}`);
+      }
+      const af = event.alkali?.filtered ?? 0;
+      const ar = event.alkali?.reabsorbed ?? 0;
+      assert.ok(af >= 0 && ar >= 0 && ar <= af, '旧碱回吸不得超过滤过');
+      assert.ok(af <= next.available.buffer, '旧碱滤过不得超过现有缓冲');
+      assert.equal(af, ar, '本场景假设旧碱全回收');
+      assert.ok(f.nitrogen <= next.available.ureaNitrogen, '滤过尿素氮不得超过现存');
+      for (const k of ABSORBABLE) {
+        const net = f[k] - r[k];
+        next.available[k] -= net;
+        next.bladder[k] += net;
+        next.toBladder[k] += net;
+      }
+      next.available.ureaNitrogen -= f.nitrogen - r.nitrogen;
+      // 旧碱滤过又回吸：净零；buffer 保有，不新增。
+      break;
+    }
+    case 'netAcid': {
+      assert.ok(event.acid >= 0 && event.newBuffer >= 0, '净排酸与新增缓冲不得为负');
+      assert.equal(event.acid, event.newBuffer, '酸碱当量须一致');
+      assert.ok(event.acid <= next.available.acid, '净排酸不得超过模型内待处理酸当量');
+      next.available.acid -= event.acid;
+      next.sources.buffer += event.newBuffer;
+      next.bladder.acid += event.acid;
+      next.available.buffer += event.newBuffer;
+      next.toBladder.acid += event.acid;
+      break;
+    }
+    case 'void': {
+      assert.ok(event.fraction > 0 && event.fraction <= 1, '排尿比例须在 (0,1]');
+      for (const k of KEYS) {
+        const amt = next.bladder[k] * event.fraction;
+        next.bladder[k] -= amt;
+        next.external.void[k] += amt;
+      }
+      // 不动 available.buffer：补碱不随实际排尿重算。
+      break;
+    }
+    default:
+      throw new Error(`未知事件类型：${event.kind}`);
+  }
+
+  validate(next); // 全过才提交
+  next.seen[event.id] = canon;
+  next.applied.push(event.id);
+  return next;
+}
+
+const run = (events) => events.reduce(applyEvent, initial());
+
+// ---- 最小固定事件流 ----
+
+const EV = {
+  drink1: { id: 'drink-1', kind: 'drink', at: 't=0', water: 500 },
+  meal1: { id: 'meal-1', kind: 'meal', at: 't=0', water: 100, salt: 50, nitrogen: 2 },
+  sweat1: { id: 'sweat-1', kind: 'sweat', at: 't=1', water: 400, salt: 20 },
+  absorb1: { id: 'absorb-1', kind: 'absorb', at: 't=2', water: 400, salt: 30, nitrogen: 1.5 },
+  absorb2: { id: 'absorb-2', kind: 'absorb', at: 't=3', water: 200, salt: 20, nitrogen: 0.5 },
+  liver1: { id: 'liver-1', kind: 'liver', at: 't=3', nitrogen: 1 },
+  kidney1: {
+    id: 'kidney-1',
+    kind: 'kidney',
+    at: 't=4',
+    filter: { water: 300, salt: 30, nitrogen: 1.5 },
+    reabsorb: { water: 150, salt: 10, nitrogen: 0.5 },
+    alkali: { filtered: 5, reabsorbed: 5 }, // 旧碱保有，不新增
+  },
+  netacid1: { id: 'netacid-1', kind: 'netAcid', at: 't=4', acid: 0.5, newBuffer: 0.5 },
+  void1: { id: 'void-1', kind: 'void', at: 't=5', fraction: 1 },
+};
+
+const MAIN = [
+  EV.drink1,
+  EV.meal1,
+  EV.sweat1,
+  EV.absorb1,
+  EV.absorb2,
+  EV.liver1,
+  EV.kidney1,
+  EV.netacid1,
+  EV.void1,
+];
+
+// ---- 测试 1：四本守恒 + 局部等式（主跑）----
+
+const main = run(MAIN);
+near(main.available.water, 10050, '收尾可用水锚点');
+near(main.available.salt, 1010, '收尾可用盐锚点');
+near(main.available.nitrogen, 2, '收尾可用氮');
+near(main.available.ureaNitrogen, 0.5, '尿素氮单独结余');
+near(main.available.acid, 0, '期初酸已从体液移出');
+near(main.available.buffer, 20.5, '收尾可用缓冲');
+near(main.external.void.water, 150, '确认排尿排出水');
+near(main.external.void.salt, 20, '确认排尿排出盐');
+near(main.bladder.water, 0, '全排后膀胱水为零');
+validate(main);
+console.log('[测试1] 四本守恒 + 局部等式：通过');
+
+// ---- 测试 2：无排尿对照 ----
+
+const noVoid = run(MAIN.filter((e) => e.id !== 'void-1'));
+near(noVoid.external.void.water, 0, '无排尿对照的外部排水');
+near(noVoid.bladder.water, 150, '无排尿对照的膀胱水');
+near(noVoid.available.water, 10050, '无排尿对照的可用水（产尿不改变全身水）');
+near(noVoid.available.buffer, main.available.buffer, '无排尿对照的补碱与主跑一致');
+validate(noVoid);
+console.log('[测试2] 无排尿对照：通过（膀胱照涨、排尿流出为零、账仍平）');
+
+// ---- 测试 3：重复排尿（同 id 幂等 + 不同 id 排余量，按组成比例）----
+
+const partial = applyEvent(
+  run(MAIN.filter((e) => e.id !== 'void-1')),
+  { id: 'void-partial', kind: 'void', at: 't=5', fraction: 0.4 }
+);
+near(partial.bladder.water, 90, '部分排尿后膀胱水');
+near(partial.external.void.water, 60, '部分排尿排出水');
+near(partial.external.void.salt, 8, '部分排尿排出盐（按组成比例）');
+near(partial.external.void.acid, 0.2, '部分排尿排出酸（按组成比例）');
+validate(partial);
+
+const replaySame = applyEvent(partial, {
+  id: 'void-partial',
+  kind: 'void',
+  at: 't=5',
+  fraction: 0.4,
+});
+assert.equal(replaySame, partial, '同 id 重投应幂等返回同一状态');
+
+const voidRest = applyEvent(partial, { id: 'void-rest', kind: 'void', at: 't=6', fraction: 1 });
+near(voidRest.bladder.water, 0, '第二次不同 id 排空余量');
+near(voidRest.external.void.water, 150, '两次排尿合计仍为产尿总量');
+validate(voidRest);
+console.log('[测试3] 重复排尿：通过（幂等去重 + 按组成比例分次排空）');
+
+// ---- 测试 4：两次饮水 + 咸饭（分批吸收、不得超存）----
+
+const twoDrinks = [
+  EV.drink1,
+  { id: 'drink-2', kind: 'drink', at: 't=0', water: 300 },
+  EV.drink1, // 同 id 重投：幂等
+  EV.meal1,
+  EV.sweat1,
+];
+const gd = run(twoDrinks);
+near(gd.gi.water, 900, '两次饮水+餐后胃肠水（500+300+餐100，重复那次不生效）');
+near(gd.gi.salt, 50, '两次饮水场景的胃肠盐');
+const overAbsorb = () =>
+  applyEvent(gd, { id: 'absorb-bad', kind: 'absorb', at: 't=2', water: 901, salt: 0, nitrogen: 0 });
+assert.throws(overAbsorb, /不得超过胃肠现存/);
+assert.deepEqual(gd.gi, { water: 900, salt: 50, nitrogen: 2 }, '超存失败后胃肠状态未被改动');
+const gdAbsorbed = applyEvent(gd, {
+  id: 'absorb-good',
+  kind: 'absorb',
+  at: 't=2',
+  water: 900,
+  salt: 50,
+  nitrogen: 2,
+});
+near(gdAbsorbed.gi.water, 0, '吸收后胃肠水归零');
+validate(gdAbsorbed);
+console.log('[测试4] 两次饮水+咸饭：通过（去重、分批吸收、超存拒绝且不留半笔）');
+
+// ---- 测试 5：净排酸补碱不随实际排尿重算 ----
+
+const beforeVoid = run(MAIN.filter((e) => e.id !== 'void-1'));
+const bufferBefore = beforeVoid.available.buffer;
+near(bufferBefore, 20.5, '排尿前缓冲');
+near(beforeVoid.sources.buffer, 0.5, '排尿前新增缓冲来源');
+const afterPartial = applyEvent(beforeVoid, { id: 'v40', kind: 'void', at: 't=5', fraction: 0.4 });
+near(afterPartial.available.buffer, bufferBefore, '部分排尿不改缓冲');
+near(afterPartial.sources.buffer, 0.5, '部分排尿不重算新增缓冲来源');
+const afterFull = applyEvent(afterPartial, { id: 'v100', kind: 'void', at: 't=6', fraction: 1 });
+near(afterFull.available.buffer, bufferBefore, '全排后缓冲仍等于净排酸时记的那一次');
+const replayAcid = applyEvent(afterFull, { ...EV.netacid1 });
+near(replayAcid.available.buffer, bufferBefore, '净排酸事件重投（同 id）不重复补碱');
+validate(afterFull);
+console.log('[测试5] 净排酸补碱不随排尿重算：通过（缓冲只由 netAcid 记一次）');
+
+// ---- 测试 6：内容冲突拒绝 + 失败不留半笔 ----
+
+assert.throws(
+  () => applyEvent(main, { ...EV.drink1, water: 999 }),
+  /内容冲突/,
+  '同 id 不同内容必须报错'
+);
+const conflictState = run(MAIN.slice(0, 3));
+const before = clone(conflictState);
+const badSweat = { id: 'sweat-bad', kind: 'sweat', at: 't=1', water: 99999, salt: 0 };
+assert.throws(() => applyEvent(conflictState, badSweat), /不得超过可用水/);
+assert.deepEqual(conflictState, before, '失败事务后状态逐字未变');
+console.log('[测试6] 去重冲突 + 原子性：通过（冲突拒绝、失败不留半笔）');
+assert.throws(() => applyEvent(main, { ...EV.netacid1, id: 'netacid-extra' }), /不得超过模型内待处理酸/);
+assert.throws(() => applyEvent(main, { ...EV.kidney1, id: 'kidney-extra' }), /滤过尿素氮不得超过现存/);
+
+// ---- 输出：事件流、盆余额、四本账 ----
+
+console.log('\n--- 事件流（最小固定，逐笔提交） ---');
+for (const e of MAIN) {
+  console.log(`  ${e.id.padEnd(10)} ${e.kind.padEnd(8)} ${e.at}`);
+}
+
+console.log('\n--- 收尾各盆 ---');
+console.log(`  胃肠       水 ${main.gi.water.toFixed(0)}  盐 ${main.gi.salt.toFixed(0)}  氮 ${main.gi.nitrogen.toFixed(1)}`);
+console.log(
+  `  可用体液   水 ${main.available.water.toFixed(0)}  盐 ${main.available.salt.toFixed(0)}  氮 ${main.available.nitrogen.toFixed(1)}  缓冲 ${main.available.buffer.toFixed(1)}`
+);
+console.log(
+  `  膀胱       水 ${main.bladder.water.toFixed(0)}  盐 ${main.bladder.salt.toFixed(0)}  氮 ${main.bladder.nitrogen.toFixed(1)}  酸 ${main.bladder.acid.toFixed(1)}`
+);
+console.log(
+  `  实际排尿   水 ${main.external.void.water.toFixed(0)}  盐 ${main.external.void.salt.toFixed(0)}  氮 ${main.external.void.nitrogen.toFixed(1)}  酸 ${main.external.void.acid.toFixed(1)}`
+);
+console.log(`  实际出汗   水 ${main.external.sweat.water.toFixed(0)}  盐 ${main.external.sweat.salt.toFixed(0)}`);
+
+console.log('\n--- 四本守恒（左 = 右，残差 < 1e-9） ---');
+const lhs = {
+  水: START.water + main.external.drink.water + main.external.meal.water,
+  盐: START.salt + main.external.meal.salt,
+  氮: START.nitrogen + main.external.meal.nitrogen,
+  酸: START.acid,
+  碱: START.buffer + main.sources.buffer,
+};
+const rhs = {
+  水: main.gi.water + main.available.water + main.bladder.water + main.external.sweat.water + main.external.void.water,
+  盐: main.gi.salt + main.available.salt + main.bladder.salt + main.external.sweat.salt + main.external.void.salt,
+  氮: main.gi.nitrogen + main.available.nitrogen + main.bladder.nitrogen + main.external.void.nitrogen,
+  酸: main.available.acid + main.bladder.acid + main.external.void.acid,
+  碱: main.available.buffer,
+};
+for (const k of Object.keys(lhs)) {
+  console.log(`  ${k}：${lhs[k].toFixed(3)} = ${rhs[k].toFixed(3)}  残差 ${(lhs[k] - rhs[k]).toExponential(2)}`);
+}
+
+console.log('\n--- 说明 ---');
+console.log('  尿液进膀胱不是体外排出：kidney/netAcid 只把物质从可用体液移到膀胱，全身总量未变；');
+console.log('  只有 void 确认后才计入排尿流出。无排尿对照里膀胱照涨，四本账仍平。');
+console.log('  本验算只核账本守恒，不宣称已验证肾调参、体液分区或动态渗透压。');
