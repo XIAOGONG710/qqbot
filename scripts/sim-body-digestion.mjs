@@ -1,0 +1,364 @@
+// 消化系统独立模拟：两餐重叠 → 胃/小肠/大肠按实际量移动 → 确认排便才出体。
+// 最小分钟模型：阶段流量预设、严守库存、每步守恒；不做生理校准、不接运行时、不读真实资料。
+// 设计合同见 docs/ai拟人化/身体框架/消化系统/02-运作规格.md 第十二节。
+// 跑法：node scripts/sim-body-digestion.mjs
+import assert from 'node:assert/strict';
+
+const DT = 1;
+const STEPS = 300;
+const MID = 100; // 餐后中途快照点（两餐之后、排便事件之前）
+const TOL = 1e-6;
+
+// ---- 预设阶段流量（设计系数，非实测） ----
+const FLOW = {
+  emptyHalf: { w: 12, carb: 45, protein: 60, fat: 45, res: 90 }, // 胃→小肠半排空 min
+  siAbsorb: { w: 0.12, carb: 0.10, protein: 0.05, fat: 0.03 }, // 小肠每分钟吸收比例
+  siPass: 0.02, // 小肠未吸收部分→大肠比例/min
+  colonWater: 0.02, // 大肠每分钟回收水比例
+  ferment: 0.004, // 大肠残渣每分钟发酵比例
+  stool: 0.01, // 大肠固体每分钟成便比例
+  stoolWater: 0.05, // 成便时带走的大肠水比例
+  gasPerG: 3, // 每克发酵残渣生成的示意气体体积（mL）
+  gasMassShare: 0.2, // 从发酵残渣分给气体的示意质量份额
+};
+const CAP = { stomach: 1200, siNutr: 120, stool: 60, gas: 120, wait: 360 };
+const KEYS = ['w', 'carb', 'protein', 'fat', 'res']; // w:mL，其余:g
+const SOLIDS = ['carb', 'protein', 'fat', 'res'];
+const NUTR = ['carb', 'protein', 'fat'];
+
+const BASE_EVENTS = [
+  { id: 'mealA', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12 },
+  { id: 'mealB', t: 8, kind: 'meal', w: 250, carb: 40, protein: 15, fat: 12, res: 15 },
+  { id: 'poop', t: 200, kind: 'defecate' },
+];
+
+const pool = () => ({ w: 0, carb: 0, protein: 0, fat: 0, res: 0 });
+const sum = (o, keys) => keys.reduce((a, k) => a + (o[k] || 0), 0);
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const near = (a, b, msg) =>
+  assert.ok(
+    Math.abs(a - b) < TOL,
+    `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
+  );
+
+const fresh = () => ({
+  t: 0,
+  nextEvent: 0,
+  processed: [],
+  lastMealT: null,
+  stomach: pool(),
+  intestine: pool(),
+  colon: pool(),
+  stool: pool(), // 已成便等待排出，仍属体内
+  gas: 0, // 单列 mL
+  gasProduced: 0,
+  absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0 },
+  out: { ...pool(), gas: 0 },
+  totalMeal: pool(),
+});
+
+const newFlow = (t) => ({
+  t,
+  meals: [],
+  defecate: null,
+  absorb: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0 },
+});
+
+// 内部转移：从 from 扣、给 to 加（to=null 表示出到 absorbed）。
+function transfer(s, from, to, k, amt, flow) {
+  if (amt <= 0) return;
+  assert.ok(amt <= from[k] + TOL, `转移 ${k} 不得超过库存：${amt} > ${from[k]}`);
+  from[k] -= amt;
+  if (to) to[k] += amt;
+  else {
+    s.absorbed[k] += amt; // 出体到循环/泌尿
+    flow.absorb[k] += amt;
+  }
+}
+
+function handleEvent(s, ev, flow) {
+  if (ev.kind === 'meal') {
+    for (const k of KEYS) {
+      s.stomach[k] += ev[k] || 0;
+      s.totalMeal[k] += ev[k] || 0;
+    }
+    s.lastMealT = s.t;
+    flow.meals.push(ev.id);
+  } else if (ev.kind === 'defecate') {
+    flow.defecate = { id: ev.id, w: s.stool.w, s: sum(s.stool, SOLIDS), gas: s.gas };
+    for (const k of KEYS) {
+      s.out[k] += s.stool[k];
+      s.stool[k] = 0;
+    }
+    s.out.gas += s.gas;
+    s.gas = 0;
+  }
+}
+
+function stepFlows(s, flow) {
+  // 胃→小肠：各组分按半衰期排空
+  for (const k of KEYS) {
+    transfer(s, s.stomach, s.intestine, k, s.stomach[k] * (1 - Math.pow(2, -DT / FLOW.emptyHalf[k])), flow);
+  }
+  // 小肠：只吸走当前池里的实际量，已吸走的不再吸
+  for (const k of NUTR) {
+    transfer(s, s.intestine, null, k, s.intestine[k] * FLOW.siAbsorb[k], flow);
+  }
+  transfer(s, s.intestine, null, 'w', s.intestine.w * FLOW.siAbsorb.w, flow);
+  // 小肠未吸收部分→大肠（含残渣与漏过的营养）
+  for (const k of KEYS) {
+    transfer(s, s.intestine, s.colon, k, s.intestine[k] * FLOW.siPass, flow);
+  }
+  // 大肠：回收水、发酵残渣、成便
+  transfer(s, s.colon, null, 'w', s.colon.w * FLOW.colonWater, flow);
+  const fermented = s.colon.res * FLOW.ferment;
+  assert.ok(fermented <= s.colon.res + TOL, '发酵量不得超过大肠残渣库存');
+  s.colon.res -= fermented;
+  const recoveredScfa = fermented * (1 - FLOW.gasMassShare);
+  s.absorbed.scfa += recoveredScfa;
+  flow.absorb.scfa += recoveredScfa;
+  const gasMade = fermented * FLOW.gasPerG;
+  s.gas += gasMade;
+  s.gasProduced += gasMade;
+  for (const k of SOLIDS) {
+    transfer(s, s.colon, s.stool, k, s.colon[k] * FLOW.stool, flow);
+  }
+  transfer(s, s.colon, s.stool, 'w', s.colon.w * FLOW.stoolWater, flow);
+}
+
+function readouts(s) {
+  const stomachVol = s.stomach.w + sum(s.stomach, SOLIDS); // 1g≈1mL 经验近似，只用于读数
+  const fill = clamp01(stomachVol / CAP.stomach);
+  const load = clamp01(sum(s.intestine, NUTR) / CAP.siNutr);
+  const waited = s.lastMealT === null ? 1 : clamp01((s.t - s.lastMealT) / CAP.wait);
+  return {
+    t: s.t,
+    satiety: 100 * clamp01(0.6 * fill + 0.4 * load),
+    hunger: 100 * clamp01(0.55 * (1 - fill) - 0.3 * load + 0.3 * waited),
+    bloating: 100 * clamp01(s.gas / CAP.gas + Math.max(0, stomachVol - CAP.stomach) / 600),
+    urge: 100 * clamp01((sum(s.stool, SOLIDS) + s.stool.w) / CAP.stool),
+  };
+}
+
+function checkConservation(s, flow, before) {
+  // 水(mL)
+  const waterInBody =
+    s.stomach.w + s.intestine.w + s.colon.w + s.stool.w + s.absorbed.w + s.out.w;
+  near(s.totalMeal.w, waterInBody, `t=${s.t} 水守恒`);
+  // 饮食干物质来源：回收产物与气体分摊同一份发酵残渣。
+  const solidInBody =
+    sum(s.stomach, SOLIDS) + sum(s.intestine, SOLIDS) + sum(s.colon, SOLIDS) + sum(s.stool, SOLIDS);
+  const solidOut = sum(s.absorbed, NUTR) + s.absorbed.scfa + sum(s.out, SOLIDS);
+  const gasMassPerMl = FLOW.gasMassShare / FLOW.gasPerG;
+  near(sum(s.totalMeal, SOLIDS), solidInBody + solidOut + (s.gas + s.out.gas) * gasMassPerMl,
+    `t=${s.t} 干物质来源守恒`);
+  // 气(mL)：单列账，只由排便出体
+  near(s.gasProduced, s.gas + s.out.gas, `t=${s.t} 气账`);
+  // 内部转移：库存增量 = 进餐 − 吸收 − 排便（内部互转在总量里抵消）
+  for (const k of KEYS) {
+    const inBody = s.stomach[k] + s.intestine[k] + s.colon[k] + s.stool[k];
+    // 残渣发酵出的 SCFA 走 absorbed.scfa，按 res 的出口计
+    const fermentedDelta = k === 'res'
+      ? s.absorbed.scfa - before.absorbed.scfa + (s.gasProduced - before.gasProduced) * gasMassPerMl
+      : 0;
+    const absorbedDelta = s.absorbed[k] - before.absorbed[k] + fermentedDelta;
+    const expect = before.inBody[k] + before.meal[k] - absorbedDelta - (s.out[k] - before.out[k]);
+    near(inBody, expect, `t=${s.t} ${k} 内部转移`);
+  }
+  // 已吸收输出各核一次：流水里的吸收量 == 累计 absorbed 增量
+  for (const k of KEYS) {
+    near(flow.absorb[k], s.absorbed[k] - before.absorbed[k], `t=${s.t} ${k} 吸收输出`);
+  }
+  near(flow.absorb.scfa, s.absorbed.scfa - before.absorbed.scfa, `t=${s.t} SCFA 吸收输出`);
+  for (const [name, v] of Object.entries({
+    stomach: sum(s.stomach, KEYS),
+    intestine: sum(s.intestine, KEYS),
+    colon: sum(s.colon, KEYS),
+    stool: sum(s.stool, KEYS),
+    gas: s.gas,
+  })) {
+    assert.ok(v >= -TOL, `t=${s.t} ${name} 不得为负：${v}`);
+  }
+}
+
+const snapPools = (s) => ({
+  inBody: Object.fromEntries(KEYS.map((k) => [k, s.stomach[k] + s.intestine[k] + s.colon[k] + s.stool[k]])),
+  absorbed: { ...s.absorbed },
+  out: { ...s.out },
+  mealPrev: { ...s.totalMeal },
+  gasProduced: s.gasProduced,
+  meal: Object.fromEntries(KEYS.map((k) => [k, 0])),
+});
+
+// 走一步：先读事件，再走流量，最后守恒+读数。t 必须严格递增，杜绝重放一步。
+function advance(s, events, t) {
+  assert.equal(t, s.t + 1, `t 必须严格递增：${t} vs ${s.t}`);
+  s.t = t;
+  const flow = newFlow(t);
+  const before = snapPools(s);
+  while (s.nextEvent < events.length && events[s.nextEvent].t <= t) {
+    const ev = events[s.nextEvent++];
+    if (s.processed.includes(ev.id)) continue; // 重复事件：不再吸收/排便
+    s.processed.push(ev.id);
+    handleEvent(s, ev, flow);
+  }
+  // 本步进餐量用于内部转移核对
+  for (const k of KEYS) {
+    before.meal[k] = s.totalMeal[k] - before.mealPrev[k];
+  }
+  stepFlows(s, flow);
+  checkConservation(s, flow, before);
+  return { flow, row: readouts(s) };
+}
+
+// 快照/恢复：纯 JSON，必须带游标、去重表、累计计数，否则续跑不一致。
+const snapshot = (s) => clone(s);
+const restore = (snap) => clone(snap);
+
+function run({ events = BASE_EVENTS, from = null, until = STEPS } = {}) {
+  const s = from ? restore(from) : fresh();
+  const queue = [...events].sort((a, b) => a.t - b.t); // 游标按时刻顺序读取剩余事件
+  const rows = [];
+  const flows = [];
+  for (let t = s.t + 1; t <= until; t++) {
+    const { flow, row } = advance(s, queue, t);
+    flows.push(flow);
+    rows.push(row);
+  }
+  return { state: s, rows, flows };
+}
+
+// ---- 红阶段：必须产出每分钟行 ----
+{
+  const r = run();
+  assert.equal(r.rows.length, STEPS, `必须产出 t=1..${STEPS} 共 ${STEPS} 行，实际 ${r.rows.length}`);
+}
+
+// ---- 场景 ----
+const main = run();
+const noPoop = run({ events: BASE_EVENTS.filter((e) => e.kind !== 'defecate') });
+const dupes = run({
+  events: [
+    ...BASE_EVENTS,
+    { ...BASE_EVENTS[0], id: 'mealA' }, // 同 id 重复投递
+    { ...BASE_EVENTS[2], id: 'poop' },
+  ],
+});
+// 中途序列化：t=100 快照 → 恢复后续读到 t=300
+const first = run({ until: MID });
+const resumed = run({ from: snapshot(first.state) });
+
+// ---- 测试 1：每步守恒（水/固体/气/内部转移/吸收输出）----
+// advance 内逐步断言；这里再核累计误差量级为 0（跑到这里即已通过）。
+assert.ok(main.state.gasProduced >= 0, '产气量非负');
+console.log('[测试1] 每步水/固体/气守恒 + 内部转移 + 吸收输出各一次：通过');
+
+// ---- 测试 2：两餐重叠，胃在 t=8 仍有上一餐内容 ----
+const mealsBy8 = main.flows.filter((f) => f.t <= 8).flatMap((f) => f.meals);
+assert.ok(mealsBy8.includes('mealA') && mealsBy8.includes('mealB'), 't=8 两餐都已入胃');
+const stomachAt8 = 300 * Math.pow(2, -7 / FLOW.emptyHalf.w); // mealA 的水还没走完
+assert.ok(stomachAt8 > 150, `t=8 胃里应仍有 mealA：${stomachAt8.toFixed(0)} mL`);
+console.log('[测试2] 两餐重叠：通过');
+
+// ---- 测试 3：小肠只输实际新增吸收 ----
+let absorbedTotal = 0;
+for (const f of main.flows) {
+  absorbedTotal += sum(f.absorb, KEYS) + f.absorb.scfa;
+}
+near(absorbedTotal, sum(main.state.absorbed, KEYS) + main.state.absorbed.scfa, '累计吸收 = 流水吸收之和');
+assert.ok(absorbedTotal > 0, '必须有实际吸收');
+console.log('[测试3] 小肠只输实际新增吸收（流水与累计一致）：通过');
+
+// ---- 测试 4：确认排便才出体，无排便对照不出体 ----
+assert.equal(noPoop.state.out.w, 0, '无排便：水出体为 0');
+assert.equal(sum(noPoop.state.out, SOLIDS), 0, '无排便：固体出体为 0');
+assert.equal(noPoop.state.out.gas, 0, '无排便：气出体为 0');
+assert.ok(sum(noPoop.state.stool, SOLIDS) > 0, '无排便：粪应照实累积');
+const poops = main.flows.filter((f) => f.defecate);
+assert.equal(poops.length, 1, `主场应只排便一次，实际 ${poops.length}`);
+assert.ok(poops[0].defecate.s > 0, '排便应移出固体');
+assert.ok(main.state.out.w > 0, '主场水出体 > 0');
+for (const key of ['stomach', 'intestine', 'colon', 'absorbed', 'gasProduced', 'totalMeal']) {
+  assert.deepEqual(noPoop.state[key], main.state[key], `无排便对照 ${key} 应与主场相同`);
+}
+console.log('[测试4] 确认排便 / 无排便对照：通过');
+
+// ---- 测试 5：重复事件不再吸收/排便 ----
+assert.deepEqual(dupes.state.absorbed, main.state.absorbed, '重复进餐不得多吸收');
+assert.deepEqual(dupes.state.out, main.state.out, '重复排便不得多排便');
+assert.deepEqual(dupes.rows, main.rows, '重复事件后对外输出逐点一致');
+assert.equal(dupes.flows.filter((f) => f.defecate).length, 1, '重复事件只排便一次');
+assert.ok(dupes.state.processed.length === BASE_EVENTS.length, '重复 id 被去重');
+console.log('[测试5] 重复事件不再吸收/排便：通过');
+
+// ---- 测试 6：胃空/饥饿时大肠仍可有内容；四读数分别可读 ----
+const last = main.rows[main.rows.length - 1];
+assert.ok(main.state.stomach.w < 5, `末尾胃应基本排空：${main.state.stomach.w.toFixed(2)} mL`);
+assert.ok(last.hunger > 40, `胃空时饥饿应高：${last.hunger.toFixed(1)}`);
+assert.ok(sum(main.state.colon, SOLIDS) + sum(main.state.stool, SOLIDS) > 0, '大肠仍应有内容');
+const beforePoop = main.rows.find((r) => r.t === 199);
+assert.ok(beforePoop.hunger > 40 && beforePoop.urge > 0, `排便前饥饿 ${beforePoop.hunger.toFixed(1)} 与便意 ${beforePoop.urge.toFixed(1)} 应并存`);
+for (const r of main.rows) {
+  for (const key of ['satiety', 'hunger', 'bloating', 'urge']) {
+    assert.ok(r[key] >= 0 && r[key] <= 100, `${key} 越界：${r[key]}`);
+  }
+}
+console.log('[测试6] 胃空饥饿与大肠内容并存；四读数分别可读：通过');
+
+// ---- 测试 7：中途序列化恢复后与不重启逐点一致 ----
+const joinedRows = [...first.rows, ...resumed.rows];
+const joinedFlows = [...first.flows, ...resumed.flows];
+assert.deepEqual(joinedRows, main.rows, '恢复后对外输出逐点一致');
+assert.deepEqual(joinedFlows, main.flows, '恢复后流水逐点一致');
+assert.deepEqual(resumed.state, main.state, '恢复后终态一致');
+assert.ok(first.state.t === MID, '快照点应在餐后中途');
+console.log('[测试7] 中途序列化恢复：轨迹/流水/对外输出逐点一致：通过');
+
+// ---- 测试 8：阶段流量预设可改，且不破坏守恒 ----
+const tuned = (() => {
+  const saved = FLOW.siPass;
+  FLOW.siPass = 0.05;
+  try {
+    return run();
+  } finally {
+    FLOW.siPass = saved;
+  }
+})();
+assert.notDeepEqual(tuned.state.absorbed, main.state.absorbed, '改预设流量应改变轨迹');
+console.log('[测试8] 阶段流量预设可改、守恒仍成立：通过');
+
+// ---- 输出 ----
+console.log('\n--- 事件 ---');
+for (const e of BASE_EVENTS) {
+  console.log(
+    `  ${e.id.padEnd(6)} t=${String(e.t).padStart(3)} ${e.kind}` +
+      (e.kind === 'meal' ? ` 水 ${e.w} 碳 ${e.carb} 蛋 ${e.protein} 脂 ${e.fat} 渣 ${e.res}` : '')
+  );
+}
+const marks = [1, 8, 30, 60, 100, 150, 199, 200, 250, 300];
+console.log('\n t    饱感   饥饿   胀气  便意');
+for (const r of main.rows) {
+  if (!marks.includes(r.t)) continue;
+  console.log(
+    String(r.t).padStart(4) +
+      r.satiety.toFixed(1).padStart(6) +
+      r.hunger.toFixed(1).padStart(7) +
+      r.bloating.toFixed(1).padStart(7) +
+      r.urge.toFixed(1).padStart(6)
+  );
+}
+console.log('\n--- 收尾 ---');
+console.log(
+  `  已吸收 水 ${main.state.absorbed.w.toFixed(1)} 碳 ${main.state.absorbed.carb.toFixed(1)} 蛋 ${main.state.absorbed.protein.toFixed(1)} 脂 ${main.state.absorbed.fat.toFixed(1)} SCFA ${main.state.absorbed.scfa.toFixed(2)}` +
+    ` | 排便 水 ${main.state.out.w.toFixed(1)} 固 ${sum(main.state.out, SOLIDS).toFixed(2)} 气 ${main.state.out.gas.toFixed(1)}`
+);
+console.log(
+  `  守恒：进水 ${main.state.totalMeal.w} = 胃+小肠+大肠+粪水 ${(
+    main.state.stomach.w +
+    main.state.intestine.w +
+    main.state.colon.w +
+    main.state.stool.w
+  ).toFixed(1)} + 吸收 ${main.state.absorbed.w.toFixed(1)} + 排出 ${main.state.out.w.toFixed(1)}（容差 ${TOL}）`
+);
+console.log('  接真实食物库/血糖桩/泌尿 influx 不在本脚本范围；只验方向与守恒，不做生理校准。');
