@@ -1,0 +1,463 @@
+// 水盐反馈：汗 → 饮水延迟吸收 → 咸餐 → 饭后补水 → 确认排尿，最小分钟模型。
+// 复用 sim-body-drink.mjs v6 的守恒分区思想，但不复制整脚本；不做生理校准、不接运行时、不读真实资料。
+// 设计合同见 docs/ai拟人化/身体框架/泌尿系统/02-运作规格.md 第十一节。
+// 跑法：node scripts/sim-body-watersalt.mjs
+//
+// 尿素氮与净排酸不在本脚本合并，沿用 scripts/sim-body-renal-ledger.mjs 回归。
+import assert from 'node:assert/strict';
+
+const DT = 1;
+const STEPS = 120;
+const TOL = 1e-6;
+
+const W0 = 10000;
+const S0 = 1000;
+const PLASMA_ML = 3000;
+const K_SHARE = 0.18; // 中心池入水份额（v6 设计系数）
+const PLASMA_SALT0 = S0 * K_SHARE; // 180 点
+const SALT_CONC_BASE = S0 / W0; // 0.1 点/mL
+const T_HALF_GI = 12;
+const T_REBALANCE = 30;
+const GFR = 125;
+const OSM_BASE = 290;
+const ADH_TAU = 15;
+const W_VOLUME = 4.0;
+const W_GUT = 0.9;
+const GUT_FULL_ML = 90; // v6 设计系数，非实测
+const K_SALT_EXC = 0.005; // 排盐拟合初值，实测待查
+const FIXED_WATER_RATE = 150 / STEPS; // 固定对照：积分到 150 mL
+const FIXED_SALT_RATE = 20 / STEPS; // 固定对照：积分到 20 点
+
+const EVENTS = {
+  sweat: { t: 1, water: 400, salt: 20 }, // 失水 4% > 失盐 2%
+  drink1: { t: 2, water: 500 },
+  meal: { t: 20, water: 100, salt: 50 },
+  drink2: { t: 40, water: 500 },
+};
+const VOIDS = [70, 110];
+
+const clamp01 = (x) => Math.min(1, Math.max(0, x));
+const reabsAt = (adh) =>
+  Math.min(0.995, Math.max(0.80, 0.90 + 0.095 / (1 + Math.exp(-(adh - 0.25) / 0.12))));
+const adhOsmAt = (osm) => 1 / (1 + Math.exp(-(osm - OSM_BASE) / 0.8));
+const near = (a, b, msg) =>
+  assert.ok(
+    Math.abs(a - b) < TOL,
+    `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
+  );
+
+// ---------------------------------------------------------------------------
+// 最小分钟模型：各流量按发生时刻处理，水盐逐笔守恒。
+// ---------------------------------------------------------------------------
+function simulate({
+  mealSalt = EVENTS.meal.salt,
+  voids = VOIDS,
+  voidFraction = 1,
+  fixedKidney = false,
+} = {}) {
+  assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
+
+  let giWater = 0;
+  let giSalt = 0;
+  let availableWater = W0;
+  let availableSalt = S0;
+  let centralWater = PLASMA_ML;
+  let centralSalt = PLASMA_SALT0;
+  let peripheralWater = W0 - PLASMA_ML;
+  let peripheralSalt = S0 - PLASMA_SALT0;
+  let bladderWater = 0;
+  let bladderSalt = 0;
+  let drinkWater = 0;
+  let mealWater = 0;
+  let mealSaltTotal = 0;
+  let sweatWater = 0;
+  let sweatSalt = 0;
+  let voidWater = 0;
+  let voidSalt = 0;
+  let producedWaterTotal = 0;
+  let producedSaltTotal = 0;
+  let adhNorm = adhOsmAt(OSM_BASE);
+  let maxErrWhole = 0;
+  let maxErrPool = 0;
+  let maxErrBladder = 0;
+
+  const rows = [];
+  const producedPerMinute = [];
+  const voidsLog = [];
+  const putRow = (t, osm, urineRate, saltRate) =>
+    rows.push({
+      t,
+      osm,
+      urineRate,
+      saltRate,
+      availableWater,
+      availableSalt,
+      giWater,
+      giSalt,
+      bladderWater,
+      bladderSalt,
+      centralWater,
+      centralSalt,
+    });
+
+  // t=0 是快照，不推进任何一步
+  putRow(
+    0,
+    OSM_BASE,
+    fixedKidney ? FIXED_WATER_RATE : GFR * (1 - reabsAt(adhNorm)),
+    fixedKidney ? FIXED_SALT_RATE : K_SALT_EXC * Math.max(0, availableSalt - SALT_CONC_BASE * availableWater)
+  );
+
+  for (let t = 1; t <= STEPS; t += DT) {
+    // 1) 各流量随发生时刻处理：汗 → 饮 → 餐 → 饭后饮
+    if (t === EVENTS.sweat.t) {
+      const sw = Math.min(EVENTS.sweat.water, availableWater);
+      const ss = Math.min(EVENTS.sweat.salt, availableSalt);
+      centralWater -= sw * K_SHARE;
+      peripheralWater -= sw * (1 - K_SHARE);
+      centralSalt -= ss * K_SHARE;
+      peripheralSalt -= ss * (1 - K_SHARE);
+      availableWater -= sw;
+      availableSalt -= ss;
+      sweatWater += sw;
+      sweatSalt += ss;
+    }
+    if (t === EVENTS.drink1.t) {
+      giWater += EVENTS.drink1.water;
+      drinkWater += EVENTS.drink1.water;
+    }
+    if (t === EVENTS.meal.t) {
+      giWater += EVENTS.meal.water;
+      giSalt += mealSalt;
+      mealWater += EVENTS.meal.water;
+      mealSaltTotal += mealSalt;
+    }
+    if (t === EVENTS.drink2.t) {
+      giWater += EVENTS.drink2.water;
+      drinkWater += EVENTS.drink2.water;
+    }
+
+    // 2) 胃肠排空并吸收：吸收量不得超过胃肠现存量，按中心份额入池
+    const emptyW = giWater * (1 - Math.pow(2, -DT / T_HALF_GI));
+    const emptyS = giSalt * (1 - Math.pow(2, -DT / T_HALF_GI));
+    assert.ok(emptyW <= giWater + TOL && emptyS <= giSalt + TOL, '吸收不得超过胃肠现存量');
+    giWater -= emptyW;
+    giSalt -= emptyS;
+    availableWater += emptyW;
+    availableSalt += emptyS;
+    centralWater += emptyW * K_SHARE;
+    peripheralWater += emptyW * (1 - K_SHARE);
+    centralSalt += emptyS * K_SHARE;
+    peripheralSalt += emptyS * (1 - K_SHARE);
+
+    // 3) 再分布：中心池相对基线的偏差按半衰期等量移向其余池，只转移不增减
+    const redW = (centralWater - PLASMA_ML) * (1 - Math.pow(2, -DT / T_REBALANCE));
+    centralWater -= redW;
+    peripheralWater += redW;
+    const redS = (centralSalt - PLASMA_SALT0) * (1 - Math.pow(2, -DT / T_REBALANCE));
+    centralSalt -= redS;
+    peripheralSalt += redS;
+
+    // 4) 浓度反馈：渗透压主通路 × 容量抑制 × 胃肠抑制
+    assert.ok(centralWater > 0 && centralSalt > 0, '中心池库存须为正');
+    const osm = OSM_BASE * (centralSalt / PLASMA_SALT0) / (centralWater / PLASMA_ML);
+    const volumeExpansion = clamp01((centralWater - PLASMA_ML) / PLASMA_ML);
+    const gutDistension = clamp01(giWater / GUT_FULL_ML);
+    const adhTarget =
+      adhOsmAt(osm) * clamp01(1 - W_VOLUME * volumeExpansion) * (1 - W_GUT * gutDistension);
+    adhNorm += (adhTarget - adhNorm) * (DT / ADH_TAU);
+    const urineRate = fixedKidney ? FIXED_WATER_RATE : GFR * (1 - reabsAt(adhNorm));
+    // 排盐独立：钠库存相对「当前可用容量在基线浓度下应有的钠」的超出量
+    const saltRate =
+      fixedKidney
+        ? FIXED_SALT_RATE
+        : K_SALT_EXC * Math.max(0, availableSalt - SALT_CONC_BASE * availableWater);
+
+    // 5) 产尿是内部转移：可用体液 → 膀胱；非负库存限幅，两池按份额配对回流
+    const producedWater = Math.min(urineRate * DT, availableWater);
+    const producedSalt = Math.min(saltRate * DT, availableSalt);
+    const wBack = producedWater * (1 - K_SHARE);
+    centralWater -= producedWater;
+    peripheralWater -= wBack;
+    centralWater += wBack;
+    const sBack = producedSalt * (1 - K_SHARE);
+    centralSalt -= producedSalt;
+    peripheralSalt -= sBack;
+    centralSalt += sBack;
+    availableWater -= producedWater;
+    availableSalt -= producedSalt;
+    bladderWater += producedWater;
+    bladderSalt += producedSalt;
+    producedWaterTotal += producedWater;
+    producedSaltTotal += producedSalt;
+    producedPerMinute.push({ t, water: producedWater, salt: producedSalt });
+
+    // 6) 确认排尿：只移出当时膀胱里已有的内容，不改可用体液
+    if (voids.includes(t)) {
+      const beforeWater = bladderWater;
+      const beforeSalt = bladderSalt;
+      const dw = beforeWater * voidFraction;
+      const ds = beforeSalt * voidFraction;
+      bladderWater -= dw;
+      bladderSalt -= ds;
+      voidWater += dw;
+      voidSalt += ds;
+      voidsLog.push({
+        t,
+        water: dw,
+        salt: ds,
+        beforeWater,
+        beforeSalt,
+        afterWater: bladderWater,
+        afterSalt: bladderSalt,
+      });
+    }
+
+    // 7) 每步守恒
+    const errWholeW =
+      W0 + drinkWater + mealWater - (giWater + availableWater + bladderWater + sweatWater + voidWater);
+    const errWholeS =
+      S0 + mealSaltTotal - (giSalt + availableSalt + bladderSalt + sweatSalt + voidSalt);
+    const errPoolW = centralWater + peripheralWater - availableWater;
+    const errPoolS = centralSalt + peripheralSalt - availableSalt;
+    const errBladderW = producedWaterTotal - (bladderWater + voidWater);
+    const errBladderS = producedSaltTotal - (bladderSalt + voidSalt);
+    maxErrWhole = Math.max(maxErrWhole, Math.abs(errWholeW), Math.abs(errWholeS));
+    maxErrPool = Math.max(maxErrPool, Math.abs(errPoolW), Math.abs(errPoolS));
+    maxErrBladder = Math.max(maxErrBladder, Math.abs(errBladderW), Math.abs(errBladderS));
+    assert.ok(Math.abs(errWholeW) < TOL, `t=${t} 水守恒不成立：差 ${errWholeW.toExponential(3)} mL`);
+    assert.ok(Math.abs(errWholeS) < TOL, `t=${t} 盐守恒不成立：差 ${errWholeS.toExponential(3)} 点`);
+    assert.ok(Math.abs(errPoolW) < TOL, `t=${t} 水跨池守恒不成立：差 ${errPoolW.toExponential(3)}`);
+    assert.ok(Math.abs(errPoolS) < TOL, `t=${t} 盐跨池守恒不成立：差 ${errPoolS.toExponential(3)}`);
+    assert.ok(
+      Math.abs(errBladderW) < TOL && Math.abs(errBladderS) < TOL,
+      `t=${t} 膀胱子账不成立：水差 ${errBladderW.toExponential(3)} 盐差 ${errBladderS.toExponential(3)}`
+    );
+    for (const [name, v] of Object.entries({
+      giWater,
+      giSalt,
+      availableWater,
+      availableSalt,
+      bladderWater,
+      bladderSalt,
+    })) {
+      assert.ok(v >= -TOL, `t=${t} ${name} 不得为负：${v}`);
+    }
+
+    putRow(t, osm, urineRate, saltRate);
+  }
+
+  return {
+    rows,
+    mealWater,
+    drinkWater,
+    mealSalt: mealSaltTotal,
+    producedWaterTotal,
+    producedSaltTotal,
+    producedPerMinute,
+    voidWater,
+    voidSalt,
+    voidsLog,
+    availableWater,
+    availableSalt,
+    bladderWater,
+    bladderSalt,
+    maxErrWhole,
+    maxErrPool,
+    maxErrBladder,
+  };
+}
+
+// ---- 场景 ----
+const main = simulate();
+const noSalt = simulate({ mealSalt: 0 });
+const noVoid = simulate({ voids: [] });
+const fixed = simulate({ fixedKidney: true });
+const partial = simulate({ voids: [VOIDS[0]], voidFraction: 0.4 });
+
+// 红阶段先卡一条：必须产出每分钟行
+assert.ok(
+  main.rows.length === STEPS + 1,
+  `simulate 必须产出 t=0..${STEPS} 共 ${STEPS + 1} 行，实际 ${main.rows.length} 行`
+);
+
+// ---- 测试 1：每步守恒（水/盐/跨池/膀胱子账）----
+for (const [name, s] of [
+  ['主场', main],
+  ['无盐同水量', noSalt],
+  ['无排尿', noVoid],
+  ['固定对照', fixed],
+  ['部分排尿', partial],
+]) {
+  assert.ok(s.maxErrWhole < TOL, `${name} 全身守恒误差 ${s.maxErrWhole}`);
+  assert.ok(s.maxErrPool < TOL, `${name} 跨池守恒误差 ${s.maxErrPool}`);
+  assert.ok(s.maxErrBladder < TOL, `${name} 膀胱子账误差 ${s.maxErrBladder}`);
+}
+console.log('[测试1] 每步水盐守恒 + 跨池 + 膀胱子账：通过');
+
+// ---- 测试 2：汗后浓度向上、喝水向下 ----
+assert.ok(
+  EVENTS.sweat.water / W0 > EVENTS.sweat.salt / S0,
+  '前提：失水比例必须大于失盐比例'
+);
+const sweatRow = main.rows.find((r) => r.t === EVENTS.sweat.t);
+assert.ok(
+  sweatRow.osm > OSM_BASE + 0.3,
+  `汗后浓度应升：基线 ${OSM_BASE}，实际 ${sweatRow.osm.toFixed(2)}`
+);
+const preMealRows = main.rows.filter((r) => r.t > EVENTS.sweat.t && r.t < EVENTS.meal.t);
+const minPreMealOsm = Math.min(...preMealRows.map((r) => r.osm));
+assert.ok(
+  minPreMealOsm < sweatRow.osm - 0.3,
+  `饮水后浓度应降：汗后 ${sweatRow.osm.toFixed(2)} → 饮水后最低 ${minPreMealOsm.toFixed(2)}`
+);
+console.log('[测试2] 汗后浓度升、饮水后降：通过');
+
+// ---- 测试 3：咸餐同水量不同盐，高于仅水对照 ----
+assert.equal(main.mealWater, noSalt.mealWater, '咸餐与仅水对照的餐水必须相同');
+assert.equal(main.drinkWater, noSalt.drinkWater, '咸餐与仅水对照的饮水必须相同');
+const tMealDone = EVENTS.meal.t + 8;
+const mainMeal = main.rows.find((r) => r.t === tMealDone);
+const nsMeal = noSalt.rows.find((r) => r.t === tMealDone);
+assert.ok(
+  mainMeal.availableSalt > nsMeal.availableSalt + 15,
+  `咸餐盐库存应高于仅水对照：${mainMeal.availableSalt.toFixed(1)} vs ${nsMeal.availableSalt.toFixed(1)}`
+);
+assert.ok(
+  mainMeal.osm > nsMeal.osm + 0.3,
+  `咸餐浓度应高于仅水对照：${mainMeal.osm.toFixed(2)} vs ${nsMeal.osm.toFixed(2)}`
+);
+console.log('[测试3] 咸餐同水量不同盐，盐库存与浓度更高：通过');
+
+// ---- 测试 4：饭后补水先降浓度，但盐库存仍抬高 ----
+const afterMealPeak = Math.max(
+  ...main.rows.filter((r) => r.t >= EVENTS.meal.t && r.t <= EVENTS.drink2.t).map((r) => r.osm)
+);
+const afterDrinkMin = Math.min(
+  ...main.rows
+    .filter((r) => r.t > EVENTS.drink2.t && r.t <= EVENTS.drink2.t + 25)
+    .map((r) => r.osm)
+);
+assert.ok(
+  afterDrinkMin < afterMealPeak - 0.3,
+  `饭后补水应先降浓度：峰值 ${afterMealPeak.toFixed(2)} → 补水后最低 ${afterDrinkMin.toFixed(2)}`
+);
+const tRehyd = EVENTS.drink2.t + 25;
+const mainRehyd = main.rows.find((r) => r.t === tRehyd);
+const nsRehyd = noSalt.rows.find((r) => r.t === tRehyd);
+assert.ok(
+  mainRehyd.availableSalt > S0,
+  `补水后盐库存仍应高于基线 ${S0}，实际 ${mainRehyd.availableSalt.toFixed(1)}`
+);
+assert.ok(
+  mainRehyd.availableSalt > nsRehyd.availableSalt + 15,
+  `补水后咸餐盐库存仍应高于仅水对照：${mainRehyd.availableSalt.toFixed(1)} vs ${nsRehyd.availableSalt.toFixed(1)}`
+);
+console.log('[测试4] 补水降浓度但盐库存仍抬高：通过');
+
+// ---- 测试 5：无排尿只保留膀胱，不改产尿与可用水盐 ----
+assert.equal(noVoid.voidWater, 0, '无排尿对照的实际排水必须为 0');
+assert.equal(noVoid.voidSalt, 0, '无排尿对照的实际排盐必须为 0');
+assert.deepEqual(
+  main.producedPerMinute,
+  noVoid.producedPerMinute,
+  '无排尿对照的逐分钟产水/产盐必须与主场一致'
+);
+assert.ok(
+  noVoid.bladderWater > main.bladderWater + 10,
+  `无排尿膀胱应保留更多：${noVoid.bladderWater.toFixed(1)} vs ${main.bladderWater.toFixed(1)}`
+);
+near(main.availableWater, noVoid.availableWater, '排尿不改可用水');
+near(main.availableSalt, noVoid.availableSalt, '排尿不改可用盐');
+console.log('[测试5] 无排尿：产尿不改、仅膀胱保留：通过');
+
+// ---- 测试 6：确认排尿只移出现有膀胱内容 ----
+for (const v of main.voidsLog) {
+  near(v.water, v.beforeWater, `t=${v.t} 排尿只移出当时膀胱水`);
+  near(v.salt, v.beforeSalt, `t=${v.t} 排尿只移出当时膀胱盐`);
+  near(v.afterWater, 0, `t=${v.t} 全排后膀胱水归零`);
+  near(v.afterSalt, 0, `t=${v.t} 全排后膀胱盐归零`);
+}
+assert.equal(partial.voidsLog.length, 1, '部分排尿场景应只记一次排尿');
+const pv = partial.voidsLog[0];
+near(pv.water, pv.beforeWater * 0.4, '部分排尿按膀胱水比例移出');
+near(pv.salt, pv.beforeSalt * 0.4, '部分排尿按膀胱盐比例移出');
+near(pv.afterWater, pv.beforeWater * 0.6, '部分排尿后膀胱水留余量');
+console.log('[测试6] 确认排尿只移出现有膀胱内容（含部分排尿）：通过');
+
+// ---- 测试 7：动态尿量/尿盐区别于固定对照 ----
+near(fixed.producedWaterTotal, 150, '固定对照累计产尿锚点');
+near(fixed.producedSaltTotal, 20, '固定对照累计产盐锚点');
+assert.ok(
+  Math.abs(main.producedWaterTotal - fixed.producedWaterTotal) > 20,
+  `动态累计产尿须区别于固定 150：实际 ${main.producedWaterTotal.toFixed(1)}`
+);
+assert.ok(
+  Math.abs(main.producedSaltTotal - fixed.producedSaltTotal) > 2,
+  `动态累计排盐须区别于固定 20：实际 ${main.producedSaltTotal.toFixed(1)}`
+);
+const dynRates = main.rows.map((r) => r.urineRate);
+assert.ok(
+  Math.max(...dynRates) - Math.min(...dynRates) > 0.5,
+  '动态尿率应有起伏'
+);
+const fixRates = fixed.rows.map((r) => r.urineRate);
+assert.ok(
+  Math.max(...fixRates) - Math.min(...fixRates) < 1e-9,
+  '固定对照尿率应恒定'
+);
+console.log('[测试7] 动态尿量/尿盐区别于固定对照：通过');
+
+// ---- 输出：事件、轨迹、对照数字 ----
+console.log('\n--- 事件 ---');
+for (const [k, e] of Object.entries(EVENTS)) {
+  console.log(`  ${k.padEnd(7)} t=${String(e.t).padStart(3)}  水 ${e.water}  盐 ${e.salt ?? 0}`);
+}
+console.log(`  void              t=${VOIDS.join(',')}`);
+
+const marks = [0, 1, 2, 10, 20, 28, 40, 50, 65, 70, 90, 110, 120];
+console.log('\n t    浓度   尿率   排盐率  可用水   可用盐  胃肠水  膀胱水');
+for (const r of main.rows) {
+  if (!marks.includes(r.t)) continue;
+  console.log(
+    String(r.t).padStart(4) +
+      r.osm.toFixed(2).padStart(8) +
+      r.urineRate.toFixed(2).padStart(7) +
+      r.saltRate.toFixed(3).padStart(8) +
+      r.availableWater.toFixed(0).padStart(8) +
+      r.availableSalt.toFixed(1).padStart(9) +
+      r.giWater.toFixed(0).padStart(8) +
+      r.bladderWater.toFixed(0).padStart(8)
+  );
+}
+
+const last = main.rows[main.rows.length - 1];
+console.log('\n--- 主场收尾 ---');
+console.log(
+  `  可用体液 水 ${main.availableWater.toFixed(1)} 盐 ${main.availableSalt.toFixed(1)}` +
+    ` | 累计产尿水 ${main.producedWaterTotal.toFixed(1)} 盐 ${main.producedSaltTotal.toFixed(1)}` +
+    ` | 实际排尿 水 ${main.voidWater.toFixed(1)} 盐 ${main.voidSalt.toFixed(1)}` +
+    ` | 膀胱余 水 ${main.bladderWater.toFixed(1)} 盐 ${main.bladderSalt.toFixed(1)}`
+);
+console.log(
+  `  浓度：基线 ${OSM_BASE} → 汗后 ${sweatRow.osm.toFixed(2)} → 饮水后最低 ${minPreMealOsm.toFixed(2)}` +
+    ` → 餐后高 ${afterMealPeak.toFixed(2)} → 补水后低 ${afterDrinkMin.toFixed(2)} → 收尾 ${last.osm.toFixed(2)}`
+);
+console.log(`  守恒最大误差：全身 ${main.maxErrWhole.toExponential(2)} | 跨池 ${main.maxErrPool.toExponential(2)} | 膀胱 ${main.maxErrBladder.toExponential(2)}（容差 ${TOL}）`);
+
+console.log('\n--- 对照 ---');
+console.log(
+  `  无盐同水量：餐水 ${noSalt.mealWater} 饮水 ${noSalt.drinkWater} 餐盐 0；t=${tMealDone} 盐 ${nsMeal.availableSalt.toFixed(1)} vs 咸餐 ${mainMeal.availableSalt.toFixed(1)}；t=${tRehyd} 盐 ${nsRehyd.availableSalt.toFixed(1)} vs ${mainRehyd.availableSalt.toFixed(1)}`
+);
+console.log(
+  `  无排尿：实际排水 ${noVoid.voidWater} 排盐 ${noVoid.voidSalt}；膀胱 ${noVoid.bladderWater.toFixed(1)} vs ${main.bladderWater.toFixed(1)}；可用水盐逐点相同`
+);
+console.log(
+  `  确认排尿：${main.voidsLog.map((v) => `t=${v.t} 水 ${v.water.toFixed(1)} 盐 ${v.salt.toFixed(1)}`).join('；')}；部分排尿 40% 水 ${pv.water.toFixed(1)} 余 ${pv.afterWater.toFixed(1)}`
+);
+console.log(
+  `  动态 vs 固定：产尿 ${main.producedWaterTotal.toFixed(1)} vs ${fixed.producedWaterTotal.toFixed(1)} mL；排盐 ${main.producedSaltTotal.toFixed(1)} vs ${fixed.producedSaltTotal.toFixed(1)} 点；动态尿率起伏 ${(Math.max(...dynRates) - Math.min(...dynRates)).toFixed(2)} mL/min`
+);
+console.log('\n--- 简化 ---');
+console.log('  分钟模型、单胃肠池、中心/其余按固定份额、排盐系数与 ADH 权重均为设计初值；');
+console.log('  只验方向与守恒，不宣称生理校准、肾调参或动态渗透压绝对值。');
