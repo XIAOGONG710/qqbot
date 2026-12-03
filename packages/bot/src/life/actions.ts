@@ -6,6 +6,7 @@ import { localDate } from '../local-date.ts';
 import { calendarDate, stateTimestamp } from '../memory/state-schema.ts';
 import { bookProgressAt, type ReadingBook } from './her-days.ts';
 import type { LifeEvent, LifeEventDraft, LifeEventSource } from '.././world/life-events.ts';
+import { flexibleMinutes, LIFE_PARAMS, type FlexibleKind } from './life-params.ts';
 import { dishNote } from './menu.ts';
 import { atHome, classesOn, formatDate, herDay, stateAt, type Schedule } from './schedule.ts';
 import { OCCUPATION_MINUTES, type WorldNow } from '.././world/world.ts';
@@ -67,14 +68,15 @@ export type ActionVerdict = {
 
 interface FlexibleDefinition { defaultMinutes: number; minMinutes: number; maxMinutes: number }
 
-const FLEXIBLE: Record<'study' | 'rest' | 'read_book' | 'leisure' | 'work_on_project' | 'interact_npc', FlexibleDefinition> = {
-    study: { defaultMinutes: 60, minMinutes: 25, maxMinutes: 120 },
-    rest: { defaultMinutes: 30, minMinutes: 15, maxMinutes: 120 },
-    read_book: { defaultMinutes: 30, minMinutes: 15, maxMinutes: 90 },
+/** 空闲行动一次排多久：默认 / 最短 / 最长从生活参数表拿（life-params.ts，QQBOT_LIFE_PARAMS；默认就是原来写死的 60/25/120、30/15/120……） */
+const FLEXIBLE: Record<FlexibleKind, FlexibleDefinition> = {
+    study: flexibleMinutes('study'),
+    rest: flexibleMinutes('rest'),
+    read_book: flexibleMinutes('read_book'),
     // 休闲（ADR 0040）：追剧、打游戏、刷手机、修片子……做什么写在 subject 里，就是状态行那几个字
-    leisure: { defaultMinutes: 60, minMinutes: 10, maxMinutes: 240 },
-    work_on_project: { defaultMinutes: 60, minMinutes: 15, maxMinutes: 240 },
-    interact_npc: { defaultMinutes: 15, minMinutes: 5, maxMinutes: 60 },
+    leisure: flexibleMinutes('leisure'),
+    work_on_project: flexibleMinutes('work_on_project'),
+    interact_npc: flexibleMinutes('interact_npc'),
 };
 
 /** 同一输入得到同一裁决。事件只应在 endedAt 已经过后再交给 WorldState.recordEvents。 */
@@ -225,8 +227,8 @@ function failed(intent: ActionIntent, reason: ActionFailure): ActionVerdict {
     };
 }
 
-/** 作息上的入睡时刻之前多久以内可以去睡：她 02:00 睡，22:30 以后早点睡、熬到一两点都行（DSH 行动复核 1.5：原来只能正好 02:00 睡） */
-export const EARLY_BED_MINUTES = 210;
+/** 作息上的入睡时刻之前多久以内可以去睡：她 02:00 睡，22:30 以后早点睡、熬到一两点都行（DSH 行动复核 1.5：原来只能正好 02:00 睡）。生活参数表 earlyBedMinutes，默认 210 */
+export const EARLY_BED_MINUTES = LIFE_PARAMS.earlyBedMinutes;
 
 function sleepSpan(start: Date, schedule: Schedule): { start: Date; end: Date } | undefined {
     const state = stateAt(schedule, start);

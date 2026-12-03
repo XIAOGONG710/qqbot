@@ -8,6 +8,7 @@
 
 - `life/schedule.ts`
 - `life/actions.ts`
+- `life/life-params.ts`
 - `life/projects.ts`
 - `life/pursuits.ts`
 - `life/self-pursuits.ts`

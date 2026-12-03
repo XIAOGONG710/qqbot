@@ -12,6 +12,7 @@ import { asleepSince } from '../life/bedtime.ts';
 import { DESKTOP_SUBJECT } from '../life/desktop-conflict.ts';
 import type { BodyNow } from '../life/body.ts';
 import { dayPlan, type Plans } from '../life/day-plan.ts';
+import { FLEXIBLE_KEYS, flexibleMinutes, LIFE_PARAMS, lifeParamsLine, type FlexibleKind } from '../life/life-params.ts';
 import type { ReadingBook } from '../life/her-days.ts';
 import { bookProgressAt, readingActivities } from '../life/her-days.ts';
 import type { LifeEvent } from './life-events.ts';
@@ -70,8 +71,8 @@ function ateAlready(sources: Pick<LifeSources, 'events'>, meal: { kind: 'lunch' 
 
 /** 约好的事里说了吃的 */
 const FOOD = /吃|饭|餐|火锅|烧烤|麻辣烫|烤肉|夜宵|撸串/;
-/** 没说吃的、但盖住了一顿饭的大半（重叠这么多分钟以上）也算一起吃了；只擦到饭点边的不算（审查 P1-2：「下午一点图书馆集合」） */
-const MEAL_OVERLAP_MINUTES = 30;
+/** 没说吃的、但盖住了一顿饭的大半（重叠这么多分钟以上）也算一起吃了；只擦到饭点边的不算（审查 P1-2：「下午一点图书馆集合」）。生活参数表，默认 30 */
+const MEAL_OVERLAP_MINUTES = LIFE_PARAMS.mealOverlapMinutes;
 
 /** 这次见面算不算在外面一起吃了一顿 */
 function mealDate(sources: Pick<LifeSources, 'worldAt'>, appointment: Appointment): boolean {
@@ -223,10 +224,10 @@ function windowEnd(schedule: Schedule, at: Date): Date {
 }
 
 const minutesBetween = (a: Date, b: Date) => Math.floor((b.getTime() - a.getTime()) / 60_000);
-/** 灵活的事最短排多久（短于这个的空当不记，算在路上、发呆） */
-const MIN_FREE_MINUTES = 10;
-/** 出门前赶着吃一顿最少要这么多分钟，不够就不吃了 */
-const MIN_MEAL_MINUTES = 15;
+/** 灵活的事最短排多久（短于这个的空当不记，算在路上、发呆）。生活参数表，默认 10 */
+const MIN_FREE_MINUTES = LIFE_PARAMS.minFreeMinutes;
+/** 出门前赶着吃一顿最少要这么多分钟，不够就不吃了。生活参数表，默认 15 */
+const MIN_MEAL_MINUTES = LIFE_PARAMS.minMealMinutes;
 
 /** 这一刻她该做什么（ADR 0040）：先看作息（睡觉、上课、赶去上课），再看饭点和世界里的事，最后看一天的打算 */
 export function chooseAt(at: Date, sources: LifeSources): Choice {
@@ -293,7 +294,7 @@ export function chooseAt(at: Date, sources: LifeSources): Choice {
     if (social?.person) {
         const subject = `在微信上跟${social.person.name}聊了会儿`;
         return {
-            intent: { id: lifeActionId(at, 'interact_npc'), kind: 'interact_npc', startedAt: at, subject, target: social.person.id, durationMinutes: 15 },
+            intent: { id: lifeActionId(at, 'interact_npc'), kind: 'interact_npc', startedAt: at, subject, target: social.person.id, durationMinutes: LIFE_PARAMS.npcChatMinutes },
             why: subject,
         };
     }
@@ -345,20 +346,22 @@ export function motivate(
     humanValues?: Pick<HumanValues, 'motivation' | 'boredom'>,
 ): { action: { kind: TypedActionKind; subject: string; target?: string }; why?: string } {
     if (!needs) return { action };
-    if (needs.energy <= 25 && action.kind !== 'rest') {
+    // 几个门槛从生活参数表拿（life-params.ts，默认就是原来的 25 / 75 / 22 / 78 / 40 / 70）
+    const p = LIFE_PARAMS;
+    if (needs.energy <= p.restEnergyAt && action.kind !== 'rest') {
         return { action: { kind: 'rest', subject: restSubject }, why: `精力低（${needs.energy}）` };
     }
-    if (needs.stress >= 75 && action.kind === 'work_on_project') {
+    if (needs.stress >= p.projectStressAt && action.kind === 'work_on_project') {
         return { action: { kind: 'rest', subject: restSubject }, why: `压力高（${needs.stress}），项目先缓一缓` };
     }
     // 只改可推迟的空闲行动：动机很低时先恢复，不把课程 / 饭点 / 明确约定挪走。
-    if (humanValues?.motivation !== undefined && humanValues.motivation <= 22
+    if (humanValues?.motivation !== undefined && humanValues.motivation <= p.restMotivationAt
         && (action.kind === 'study' || action.kind === 'work_on_project' || action.kind === 'read_book')) {
         return { action: { kind: 'rest', subject: restSubject }, why: `动机低（${humanValues.motivation}），先缓一缓` };
     }
     // 一直躺着会把无聊继续推高；身体尚可时把“休息”换成低负荷休闲，形成自我修复闭环。
-    if (humanValues?.boredom !== undefined && humanValues.boredom >= 78
-        && action.kind === 'rest' && needs.energy > 40 && needs.stress < 70) {
+    if (humanValues?.boredom !== undefined && humanValues.boredom >= p.boredomAt
+        && action.kind === 'rest' && needs.energy > p.boredomEnergyAbove && needs.stress < p.boredomStressBelow) {
         return { action: { kind: 'leisure', subject: '找点轻松的事做' }, why: `有点闷（${humanValues.boredom}），换点轻松的事` };
     }
     return { action };
@@ -417,9 +420,12 @@ export function freeAction(text: string, at: Date, sources: Pick<LifeSources, 's
     return free;
 }
 
-const LIMITS: Partial<Record<TypedActionKind, [number, number]>> = {
-    study: [25, 120], rest: [15, 120], read_book: [15, 90], leisure: [10, 240], work_on_project: [15, 240], interact_npc: [5, 60],
-};
+/** 每一类的最短 / 最长：和裁判（actions.ts FLEXIBLE）读生活参数表里同一组数，原来两边各抄一份 */
+const LIMITS: Partial<Record<TypedActionKind, [number, number]>> = Object.fromEntries((Object.keys(FLEXIBLE_KEYS) as FlexibleKind[])
+    .map(kind => {
+        const { minMinutes, maxMinutes } = flexibleMinutes(kind);
+        return [kind, [minMinutes, maxMinutes]];
+    }));
 /** 请求的时长卡在这一类的上下限里（短于下限的交给裁判判 no_time 之前就跳过了） */
 function clampMinutes(kind: TypedActionKind, minutes: number): number {
     const [min, max] = LIMITS[kind] ?? [1, minutes];
@@ -437,6 +443,9 @@ export interface LifeExecutor {
  */
 export function lifeExecutor(sources: LifeSources, queue: ActionQueue, options: { since: Date; log?: (message: string) => void }): LifeExecutor {
     const log = options.log ?? (() => undefined);
+    // 生活参数表调过或文件没用上时记一行（全部默认时不记；不写路径和文件内容）
+    const paramsLine = lifeParamsLine();
+    if (paramsLine) log(paramsLine);
     const ends = () => [
         ...sources.events().filter(e => e.id.startsWith('life:')).map(e => Date.parse(e.endedAt)),
         ...queue.pending().filter(item => item.id.startsWith('life:')).map(item => Date.parse(item.event.at)),
