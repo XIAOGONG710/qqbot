@@ -184,6 +184,7 @@ function stepBody(snap, t) {
     walkingOf: () => intensity > 0,
   });
   b.respiration = resp.state;
+  b.lastResp = resp.rows[resp.rows.length - 1];
 
   // 体温：日尺度分支（1 步 = 1 分钟，稳态趋近），按当前分钟取场景段
   const ph = THERM_PHASES.find((p) => t >= p.from && t <= p.to);
@@ -334,6 +335,10 @@ function settleTo(snap, target, opts = {}) {
         snap.fluid = renalApply(snap.fluid, { id: `renal-${f.id}`, kind: 'drink', water: f.water });
       } else if (f.kind === K.VOID) {
         snap.fluid = renalApply(snap.fluid, { id: `renal-${f.id}`, kind: 'void', fraction: f.fraction });
+      } else if (f.kind === K.POOP) {
+        const pw = Math.min(snap.fluid.gi.water * 0.5, 200);
+        const ps = Math.min(snap.fluid.gi.salt * 0.3, snap.fluid.gi.salt);
+        snap.fluid = renalApply(snap.fluid, { id: `renal-${f.id}`, kind: 'defecate', water: pw, salt: ps });
       }
     }
     // 肠道→体液是内部转移（gi → available），不是新的外部进项。
@@ -377,12 +382,6 @@ function settleTo(snap, target, opts = {}) {
     if (intensity > 0) {
       snap.activity.byAction[snap.activity.action] = (snap.activity.byAction[snap.activity.action] || 0) + 1;
     }
-    if (intensity > 0 && snap.fluid.available.water > 2 && snap.fluid.available.salt > 0.02) {
-      const sw = Math.min(intensity * 1.5, snap.fluid.available.water);
-      const ss = Math.min(intensity * 0.1, snap.fluid.available.salt);
-      snap.fluid = renalApply(snap.fluid, { id: `sweat-${t}`, kind: 'sweat', water: sw, salt: ss });
-      snap.totals.sweat += sw;
-    }
 
     // 4) 糖/能量：复用 glucose.advance，活动实际量进 utilization。
     glucoseAdvance(snap.energy, flow, t, () => intensity, true, true, snap.energy.totals);
@@ -421,6 +420,23 @@ function settleTo(snap, target, opts = {}) {
     }
     // 7) 身体读数：循环/呼吸/体温/睡眠相位/免疫/适应/外观（分钟级投影）
     stepBody(snap, t);
+
+    // 7b) 出汗：dayMode 下体温账只报温度、不结算水，汗水量由活动实际量给出（单一来源）。
+    if (intensity > 0 && snap.fluid.available.water > 2 && snap.fluid.available.salt > 0.02) {
+      const sw = Math.min(intensity * 1.5, snap.fluid.available.water);
+      const ss = Math.min(intensity * 0.1, snap.fluid.available.salt);
+      snap.fluid = renalApply(snap.fluid, { id: `sweat-${t}`, kind: 'sweat', water: sw, salt: ss });
+      snap.totals.sweat += sw;
+    }
+
+    // 7c) 呼吸不显性失水：从可用体液出体，与体温账蒸发分开记。
+    const lastRespRow = snap.body.lastResp;
+    if (lastRespRow && (lastRespRow.insensibleWater ?? 0) > 0) {
+      snap.fluid = renalApply(snap.fluid, {
+        id: `insensible-${t}`, kind: 'insensible', water: lastRespRow.insensibleWater,
+      });
+    }
+
     snap.t = t;
     if (opts.onMinute) opts.onMinute(snap, t);
   }
@@ -534,7 +550,8 @@ assert.equal(baseSnap.energy.totals.mealIn, baseSnap.digestion.absorbed.carb,
 renalValidate(baseSnap.fluid);
 const waterLhs = RENAL_START.water + baseSnap.fluid.external.drink.water + baseSnap.fluid.external.meal.water;
 const waterRhs = baseSnap.fluid.gi.water + baseSnap.fluid.available.water + baseSnap.fluid.bladder.water
-  + baseSnap.fluid.external.sweat.water + baseSnap.fluid.external.void.water;
+  + baseSnap.fluid.external.sweat.water + baseSnap.fluid.external.void.water
+  + baseSnap.fluid.external.defecate.water + baseSnap.fluid.external.insensible.water;
 assert.ok(Math.abs(waterLhs - waterRhs) < 1e-6, `水量守恒：${waterLhs} vs ${waterRhs}`);
 assert.equal(baseSnap.fluid.external.meal.water, 300, '早餐水只计一次');
 assert.equal(baseSnap.fluid.external.drink.water, 500, '午后饮水只计一次');

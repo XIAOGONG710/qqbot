@@ -131,6 +131,7 @@ export function simulate({
 
     rows.push({
       t, ambient, profile, tidal, freq, VA, VA_L,
+      insensibleWater: 0.35 + 0.15 * Math.min(2, VA_L / 4.2), // 不显性失水 mL/min，随通气上升
       o2Before, o2After, co2Before, co2After, pao2, paco2,
       o2Uptake, co2Removal, o2Delivered, muscleDelivery, tissueO2Use, tissueCO2Prod,
       bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt,

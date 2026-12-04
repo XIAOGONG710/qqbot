@@ -55,6 +55,8 @@ export function initial() {
       meal: vec(),
       sweat: vec(),
       void: vec(),
+      defecate: vec(),
+      insensible: vec(),
     },
     sources: { buffer: 0 }, // 净排酸对应的新增缓冲
     compensationPh: 7.4, // 动脉血 pH 读数（循环→泌尿），慢变量，只供下游读
@@ -71,6 +73,8 @@ export function validate(s) {
   }
   for (const k of KEYS) {
     assert.ok(s.external.void[k] >= -TOL, `外部排尿累计 ${k} 不得为负`);
+    assert.ok(s.external.defecate[k] >= -TOL, `外部排便累计 ${k} 不得为负`);
+    assert.ok(s.external.insensible[k] >= -TOL, `外部不显性失水累计 ${k} 不得为负`);
     assert.ok(s.toBladder[k] >= -TOL, `累计进膀胱 ${k} 不得为负`);
   }
   assert.ok(s.available.buffer >= -TOL, '可用缓冲不得为负');
@@ -80,12 +84,14 @@ export function validate(s) {
   // 四本主守恒 + 碱守恒
   near(
     START.water + s.external.drink.water + s.external.meal.water,
-    s.gi.water + s.available.water + s.bladder.water + s.external.sweat.water + s.external.void.water,
+    s.gi.water + s.available.water + s.bladder.water + s.external.sweat.water + s.external.void.water
+    + s.external.defecate.water + s.external.insensible.water,
     '水守恒'
   );
   near(
     START.salt + s.external.meal.salt,
-    s.gi.salt + s.available.salt + s.bladder.salt + s.external.sweat.salt + s.external.void.salt,
+    s.gi.salt + s.available.salt + s.bladder.salt + s.external.sweat.salt + s.external.void.salt
+    + s.external.defecate.salt,
     '盐守恒'
   );
   near(
@@ -130,6 +136,23 @@ export function applyEvent(state, event) {
       }
       break;
     }
+    case 'defecate': {
+      const w = Math.min(event.water ?? 0, next.gi.water);
+      const sa = Math.min(event.salt ?? 0, next.gi.salt);
+      next.gi.water -= w;
+      next.gi.salt -= sa;
+      next.external.defecate.water += w;
+      next.external.defecate.salt += sa;
+      break;
+    }
+
+    case 'insensible': {
+      const w = Math.min(event.water ?? 0, next.available.water);
+      next.available.water -= w;
+      next.external.insensible.water += w;
+      break;
+    }
+
     case 'sweat': {
       assert.ok(event.water >= 0 && event.salt >= 0, '汗水汗盐不得为负');
       assert.ok(event.water <= next.available.water, '汗水不得超过可用水');
@@ -204,7 +227,7 @@ export function applyEvent(state, event) {
     }
     case 'bloodPh': {
       assert.ok(Number.isFinite(event.ph), '血 pH 必须是数');
-      next.compensationPh = Math.max(7.0, Math.min(7.8, event.ph));
+      next.compensationPh = Math.max(7.0, Math.min(7.8, next.compensationPh + 0.2 * (event.ph - next.compensationPh)));
       break;
     }
     case 'void': {

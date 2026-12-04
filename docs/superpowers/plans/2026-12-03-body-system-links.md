@@ -1,4 +1,5 @@
-# 身体系统断链修复计划
+
+- [x] 第 23 项，补三类跨系统出口：肾账新增 defecate、insensible 事件，day 在排便事实与每分钟呼吸行上发事件；水量守恒改为 gi+available+bladder+sweat+void+defecate+insensible，盐守恒加 defecate.salt；compensationPh 每小时向血 pH 趋近 20%，不再一步跳到读数。验证：18 脚本 fail=0、day 14 项断言全过。# 身体系统断链修复计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -35,6 +36,7 @@
 | 21. 消化胃结肠反射与大肠细节 | 进食后 20 分钟内结肠成便加快（胃结肠反射读数），短链脂肪酸回收已有；补上规格第 206 行标注未做的大肠细节。 | 进食当分反射置高、20 分钟后衰减到一半以下；成便量不为负；既有大肠守恒不变。 |
 | 22. 外观联验 | day 的外观投影不再用固定皮肤汗与眼周，改读真实皮肤水余额与睡眠债；外观读数从此跟着当天流水变。 | 皮肤汗取 thermal 的 waterSkin、眼周取 30+70×睡眠债；四条路径逐字一致与全部断言不变。 |
 
+| 23. 守恒断点 | 肾账新增排便、不显性失水两个外部出口：便水与便盐从胃肠出体，呼吸失水从可用体液出体；compensationPh 改为按小时步慢速趋近血 pH。 | 水量守恒把排便水与呼吸失水算入、盐守恒把便盐算入；18 个脚本与 day 全部断言不变。 |
 ## 验收记录
 
 - [x] 第 1 项，独立喝水模拟区分累计产尿与真实外排，逐分钟核对体液、膀胱和全身水量。
