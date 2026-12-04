@@ -273,7 +273,7 @@ function simulate({ flows, activity = activityAt, connectLiver = true, connectVo
   return { state: st, rows, totals, events, renal };
 }
 
-export function advance(st, flow, t, activity, connectLiver, totals) {
+export function advance(st, flow, t, activity, connectLiver, totals, { exportGlucose = false } = {}) {
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const before = pools(st);
   const cIn = flow.absorb.protein * P.AA_C_PER_PROTEIN_G;
@@ -323,8 +323,10 @@ export function advance(st, flow, t, activity, connectLiver, totals) {
     bloodC = glucoseC * P.BLOOD_SHARE;
     storeC = glucoseC * P.STORE_SHARE;
     oxidizedGlc = glucoseC * P.OX_SHARE;
-    st.glucoseBloodC += bloodC;
-    st.glucoseStoreC += storeC;
+    if (!exportGlucose) {
+      st.glucoseBloodC += bloodC;
+      st.glucoseStoreC += storeC;
+    }
     st.oxidizedCarbon += lacToOx + oxidizedGlc;
 
     // 产糖那份乳酸绝不再次计能量；只有互斥的 lacToOx 出能量，转化费按产糖克数支出。
@@ -336,7 +338,8 @@ export function advance(st, flow, t, activity, connectLiver, totals) {
   // 碳守恒：外部碳只有膳食 cIn；肌糖原结余在账，乳酸是内部转移而非外部摄入。
   const after = pools(st);
   const dCarbon = Object.keys(after).reduce((a, k) => a + (after[k] - before[k]), 0);
-  near(dCarbon, cIn, `t=${t} 逐分钟碳守恒（含肌糖原结余）`);
+  const exportedC = exportGlucose ? bloodC + storeC : 0;
+  near(dCarbon + exportedC, cIn, `t=${t} 逐分钟碳守恒（含肌糖原结余）`);
 
   totals.cIn += cIn;
   totals.nIn += nIn;
@@ -359,7 +362,7 @@ export function advance(st, flow, t, activity, connectLiver, totals) {
   return {
     t, cIn, nIn, tissueN, precursorN, surplusN,
     lactateMade, aaToGlc, lacToGlc, lacToOx, glucoseC, glucoseG,
-    bloodC, storeC, oxidizedGlc, dEnergy,
+    bloodC, storeC, oxidizedGlc, dEnergy, exportedC,
     muscleBefore: before.muscle, muscleGlycogenC: st.muscleGlycogenC,
     lactatePoolBefore: before.lactate,
     aaCircN: st.aaCirculating.n, pools: after, dCarbon,

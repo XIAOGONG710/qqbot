@@ -184,7 +184,7 @@ export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, co
   return { state: st, rows, totals };
 }
 
-export function advance(st, flow, t, activity, connectMeal, connectLiver, totals) {
+export function advance(st, flow, t, activity, connectMeal, connectLiver, totals, hepatic = null) {
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const poolBefore = st.circulation.glucosePool;
   const glyBefore = st.reserve.liverGlycogen;
@@ -218,17 +218,25 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   assert.ok(liverOut <= glyBefore + 1e-9, `t=${t} 肝输出超出肝糖原`);
   assert.ok(!(storage > 0 && liverOut > 0), `t=${t} 储存与肝输出双扣`);
 
+  // 新生糖直接储存只占肝糖原剩余容量，满仓部分同一步流入血糖池。
+  const { lactateIn = 0, aminoIn = 0, toStorage = 0 } = hepatic ?? {};
+  assert.ok([lactateIn, aminoIn, toStorage].every((value) => Number.isFinite(value) && value >= 0),
+    `t=${t} 肝产糖各入口须为有限非负数`);
+  const directStorage = Math.min(toStorage, Math.max(0, P.G_MAX - (glyBefore + storage - liverOut)));
+  const storageOverflow = toStorage - directStorage;
+  const hepaticIn = lactateIn + aminoIn + storageOverflow;
+
   // 活动只进组织实际利用；断肝/断餐都不动这一路
-  const available = poolBefore + mealIn + liverOut - storage;
+  const available = poolBefore + mealIn + hepaticIn + liverOut - storage;
   assert.ok(available >= -1e-9, `t=${t} 可用血糖为负`);
   const useRate = P.REST_USE * (1 + P.ACT_EXTRA * activity(t)) * DT;
   const utilization = Math.min(Math.max(available, 0), useRate);
 
   const newPool = available - utilization;
-  const newGly = glyBefore + storage - liverOut;
+  const newGly = glyBefore + storage + directStorage - liverOut;
   assert.ok(newPool >= -1e-9, `t=${t} 血池为负`);
   assert.ok(newGly >= -1e-9 && newGly <= P.G_MAX + 1e-9, `t=${t} 肝糖原越界：${newGly}`);
-  near(newPool + newGly, poolBefore + glyBefore + mealIn - utilization, `t=${t} 单步守恒`);
+  near(newPool + newGly, poolBefore + glyBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
 
   st.circulation.glucosePool = newPool;
   st.reserve.liverGlycogen = newGly;
@@ -237,9 +245,16 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   totals.storage += storage;
   totals.utilization += utilization;
 
+  if (hepatic) {
+    totals.lactateIn = (totals.lactateIn ?? 0) + lactateIn;
+    totals.aminoIn = (totals.aminoIn ?? 0) + aminoIn;
+    totals.directStorage = (totals.directStorage ?? 0) + directStorage;
+    totals.storageOverflow = (totals.storageOverflow ?? 0) + storageOverflow;
+  }
   const cum = { ...totals };
   return {
     t, mealIn, liverOut, storage, utilization, insulin, glucagon,
+    ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
     poolBefore, glyBefore, glucosePool: newPool, liverGlycogen: newGly, cum,
   };
 }

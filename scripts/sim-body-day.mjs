@@ -101,6 +101,17 @@ const canonFact = (f) => {
 };
 const sameFact = (a, b) => canonFact(a) === canonFact(b);
 
+const byOccurrence = (a, b) => a.at - b.at || (a.second ?? 0) - (b.second ?? 0)
+  || (a.seq ?? Infinity) - (b.seq ?? Infinity) || a.id.localeCompare(b.id);
+
+function precisionGap(fact) {
+  if (!fact.second || fact.kind === K.ACT) return [];
+  return [{
+    id: fact.id,
+    note: `发生时刻 ${fact.hhmm} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
+  }];
+}
+
 // 事实入账：同 id 幂等；同 id 不同内容冲突拒绝。投递序 seq 与发生序 at 分开。
 function ingest(snap, fact) {
   assert.ok(fact && typeof fact.id === 'string' && fact.id.length > 0, '事实须有稳定 id');
@@ -112,12 +123,7 @@ function ingest(snap, fact) {
   const copy = { ...fact, seq: snap.facts.length };
   snap.facts.push(copy);
   snap.factIds[copy.id] = canonFact(copy);
-  if (fact.second && fact.kind !== K.ACT) {
-    snap.gaps.push({
-      id: fact.id,
-      note: `发生时刻 ${fact.hhmm} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
-    });
-  }
+  snap.gaps.push(...precisionGap(fact));
   return true;
 }
 
@@ -439,7 +445,7 @@ function settleTo(snap, target, opts = {}) {
     // 活动事实可在分钟内切段，各分钟账本接收时间加权后的实际剂量。
     const { dose: intensity, activeFraction } = settleActivity(snap.activity, due);
     // 肝碳分流使用真实吸收；氮入账只写同一份肾账。
-    const split = liverAdvance(snap.liver.state, flow, t, () => activeFraction, true, snap.liver.totals);
+    const split = liverAdvance(snap.liver.state, flow, t, () => activeFraction, true, snap.liver.totals, { exportGlucose: true });
     if (split.nIn > 1e-12) {
       snap.fluid = renalApply(snap.fluid, { id: `amino-${t}`, kind: 'absorb',
         nitrogen: Math.min(split.nIn, snap.fluid.gi.nitrogen) });
@@ -470,7 +476,14 @@ function settleTo(snap, target, opts = {}) {
     }
 
     // 4) 糖/能量：复用 glucose.advance，活动实际量进 utilization。
-    glucoseAdvance(snap.energy, flow, t, () => intensity, true, true, snap.energy.totals);
+    const sugar = glucoseAdvance(snap.energy, flow, t, () => intensity, true, true, snap.energy.totals, {
+      lactateIn: split.lacToGlc * LIVER.BLOOD_SHARE / LIVER.GLC_C_PER_G,
+      aminoIn: split.aaToGlc * LIVER.BLOOD_SHARE / LIVER.GLC_C_PER_G,
+      toStorage: split.storeC / LIVER.GLC_C_PER_G,
+    });
+    const receivedC = (sugar.lactateIn + sugar.aminoIn + sugar.directStorage + sugar.storageOverflow)
+      * LIVER.GLC_C_PER_G;
+    assert.ok(Math.abs(receivedC - split.exportedC) < 1e-9, `t=${t} 肝移出碳当量等于糖池收到`);
 
     // 5) 疲劳与睡眠债（睡眠确认状态先用于本分钟递推，确认在分钟后落账）。
     if (snap.sleep.state === 'asleep') {
@@ -528,6 +541,8 @@ function settleTo(snap, target, opts = {}) {
       snap.morningResults[t + 1] = {
         climbed: snap.activity.climbed, water: snap.fluid.available.water,
         spent: snap.energy.totals.utilization,
+        glucose: snap.energy.circulation.glucosePool, glycogen: snap.energy.reserve.liverGlycogen,
+        lactateIn: snap.energy.totals.lactateIn, aminoIn: snap.energy.totals.aminoIn,
       };
     }
     snap.t = t;
@@ -539,8 +554,9 @@ function settleTo(snap, target, opts = {}) {
 // 从检查点按发生序重放事实到 target。facts 为全集，含 at <= checkpoint.t 的前缀。
 function buildFull(checkpoint, facts, target, opts = {}) {
   const snap = clone(checkpoint);
-  snap.facts = [...facts].sort((a, b) => a.at - b.at || a.seq - b.seq);
+  snap.facts = [...facts].sort(byOccurrence);
   snap.factIds = {};
+  snap.gaps = snap.facts.flatMap(precisionGap);
   for (const f of snap.facts) {
     assert.ok(!Object.prototype.hasOwnProperty.call(snap.factIds, f.id), `重放事实 id 重复：${f.id}`);
     snap.factIds[f.id] = canonFact(f);
@@ -576,7 +592,7 @@ function applyLate(state, lateFacts, opts = {}) {
     if (!existing) pending.set(fact.id, fact);
   }
   if (pending.size === 0) return { published: false, reason: 'duplicate', oldPublic };
-  const allFacts = [...known.values(), ...pending.values()].sort((a, b) => a.at - b.at || a.seq - b.seq);
+  const allFacts = [...known.values(), ...pending.values()].sort(byOccurrence);
   const firstPendingAt = Math.min(...Array.from(pending.values(), (f) => f.at));
   const keepPending = () => {
     const merged = new Map(state.pendingQueue.map((fact) => [fact.id, fact]));
@@ -621,7 +637,7 @@ if (restartFlag === '--day-restart') {
 // ---------------------------------------------------------------------------
 
 // 基线：一次无重启、按发生序投入。
-const baselineFacts = [...FACTS].sort((a, b) => a.at - b.at || a.seq - b.seq);
+const baselineFacts = [...FACTS].sort(byOccurrence);
 const baseSnap = initialSnapshot();
 const deliveryOrder = [];
 for (const f of FACTS) {
@@ -662,6 +678,28 @@ const waterRhs = baseSnap.fluid.gi.water + baseSnap.fluid.available.water + base
 assert.ok(Math.abs(waterLhs - waterRhs) < 1e-6, `水量守恒：${waterLhs} vs ${waterRhs}`);
 assert.equal(baseSnap.fluid.external.meal.water, 300, '早餐水只计一次');
 assert.equal(baseSnap.fluid.external.drink.water, 500, '午后饮水只计一次');
+const glucoseTotals = baseSnap.energy.totals;
+assert.ok(glucoseTotals.lactateIn > 0 && glucoseTotals.aminoIn > 0, '两种产糖都实际进入血池');
+const exportedC = (glucoseTotals.lactateIn + glucoseTotals.aminoIn
+  + glucoseTotals.directStorage + glucoseTotals.storageOverflow) * LIVER.GLC_C_PER_G;
+assert.ok(Math.abs(exportedC - baseSnap.liver.totals.bloodC - baseSnap.liver.totals.storeC) < 1e-7);
+assert.equal(baseSnap.liver.state.glucoseBloodC, 0, '已交接的入血份额不再留在肝模型');
+assert.equal(baseSnap.liver.state.glucoseStoreC, 0, '储存份额只进入唯一糖原池');
+const endBlood = GLU.B0 + glucoseTotals.mealIn + glucoseTotals.lactateIn + glucoseTotals.aminoIn
+  + glucoseTotals.storageOverflow + glucoseTotals.liverOut - glucoseTotals.storage - glucoseTotals.utilization;
+const endGlycogen = GLU.G0 + glucoseTotals.storage + glucoseTotals.directStorage - glucoseTotals.liverOut;
+assert.ok(Math.abs(endBlood - baseSnap.energy.circulation.glucosePool) < 1e-7, '血糖累计来源和去向闭合');
+assert.ok(Math.abs(endGlycogen - baseSnap.energy.reserve.liverGlycogen) < 1e-7, '肝糖原累计进出闭合');
+// 独立满仓对照隔离储存份额：无餐糖、无糖原释放，溢出进入血中一次。
+const fullReserve = glucoseNewState();
+fullReserve.reserve.liverGlycogen = GLU.G_MAX;
+const fullResult = glucoseAdvance(fullReserve, { t: 1, absorb: { carb: 0 } }, 1,
+  () => 0, true, true, { mealIn: 0, liverOut: 0, storage: 0, utilization: 0 },
+  { toStorage: 2 });
+assert.equal(fullResult.storageOverflow, 2);
+assert.equal(fullResult.directStorage, 0);
+assert.equal(fullResult.mealIn + fullResult.liverOut, 0);
+assert.equal(fullResult.glucosePool + fullResult.utilization, GLU.B0 + 2);
 console.log('[测试1] 真实逐分钟吸收、糖碳守恒、水量守恒：通过');
 
 // ---- 测试 2：早餐/饮水重复投递不额外计；同 ID 冲突拒绝 ----
@@ -685,6 +723,8 @@ const noActSnap = initialSnapshot();
 for (const f of noActFacts) ingest(noActSnap, f);
 let fatigueNoActAtWalkEnd = 0;
 settleTo(noActSnap, END, { onMinute: (s, t) => { if (t === 960) fatigueNoActAtWalkEnd = s.fatigue; } });
+assert.equal(noActSnap.energy.totals.lactateIn, 0, '无活动对照没有乳酸产糖进项');
+assert.ok(noActSnap.energy.totals.aminoIn > 0, '无活动时餐后氨基酸仍可进肝产糖');
 assert.ok(baseSnap.energy.totals.utilization > noActSnap.energy.totals.utilization, '实走/爬楼累计利用更高');
 assert.ok(baseSnap.totals.sweat > noActSnap.totals.sweat, '活动实际量驱动出汗');
 assert.ok(fatigueAtWalkEnd > fatigueNoActAtWalkEnd, '走路结束时刻活动实际量驱动疲劳');
@@ -727,7 +767,7 @@ assert.deepEqual(withoutSeq(scrSnap), withoutSeq(state.public),
   '乱序投递按发生序结算后与无重启一致（投递序 seq 除外）');
 
 // 迟到事实的对照：从一开始就把迟到事实按发生序投入。
-const allWithLate = [...FACTS, lateDrink, lateWake].sort((a, b) => a.at - b.at || (a.seq ?? 0) - (b.seq ?? 0));
+const allWithLate = [...FACTS, lateDrink, lateWake].sort(byOccurrence);
 const lateSnap = initialSnapshot();
 for (const f of allWithLate) ingest(lateSnap, f);
 settleTo(lateSnap, END);
@@ -762,29 +802,33 @@ assert.deepEqual(interruptState.public, state.public, '回放期间旧结果保�
 assert.deepEqual(interruptState.pendingQueue, [lateWake, lateDrink], '迟到事实与新事实都留待续跑');
 
 // 持久化事实+安全点：JSON 序列化模拟进程重启。
-const restartDir = mkdtempSync(join(tmpdir(), 'day-restart-'));
-const rStatePath = join(restartDir, 'state.json');
-const rResultPath = join(restartDir, 'result.json');
-try {
-  const persistedFacts = [...baseSnap.facts, ...interruptState.pendingQueue]
-    .sort((a, b) => a.at - b.at || (a.seq ?? 0) - (b.seq ?? 0));
-  writeFileSync(rStatePath, JSON.stringify({
-    checkpoint: findReplayBase(persistedFacts, history, Math.min(...interruptState.pendingQueue.map((f) => f.at))),
-    facts: persistedFacts,
-    target: END,
-    version: interruptState.public.version,
-  }));
-  const child = spawnSync(process.execPath, [
-    fileURLToPath(import.meta.url), '--day-restart', rStatePath, rResultPath,
-  ], { encoding: 'utf8', stdio: ['ignore', 'inherit', 'pipe'], timeout: 15000 });
-  assert.equal(child.status, 0, child.error?.message ?? child.stderr);
-  const { public: restarted } = JSON.parse(readFileSync(rResultPath, 'utf8'));
-  assert.deepEqual(stripSeq(restarted), stripSeq(lateExpected), 'JSON 重启模拟后公开快照与无重启一致（投递序 seq 除外）');
-  assert.notEqual(restarted, interruptState.public, '重启结果是新换版对象');
-} finally {
-  for (const file of [rStatePath, rResultPath]) rmSync(file, { force: true });
-  rmdirSync(restartDir);
+function restartReplay(replay) {
+  const restartDir = mkdtempSync(join(tmpdir(), 'day-restart-'));
+  const rStatePath = join(restartDir, 'state.json');
+  const rResultPath = join(restartDir, 'result.json');
+  try {
+    const persistedFacts = [...replay.snapshot.facts, ...replay.pendingQueue]
+      .sort(byOccurrence);
+    writeFileSync(rStatePath, JSON.stringify({
+      checkpoint: findReplayBase(persistedFacts, replay.history, Math.min(...replay.pendingQueue.map((f) => f.at))),
+      facts: persistedFacts,
+      target: replay.snapshot.t,
+      version: replay.public.version,
+    }));
+    const child = spawnSync(process.execPath, [
+      fileURLToPath(import.meta.url), '--day-restart', rStatePath, rResultPath,
+    ], { encoding: 'utf8', stdio: ['ignore', 'inherit', 'pipe'], timeout: 15000 });
+    assert.equal(child.status, 0, child.error?.message ?? child.stderr);
+    const { public: restarted } = JSON.parse(readFileSync(rResultPath, 'utf8'));
+    return restarted;
+  } finally {
+    for (const file of [rStatePath, rResultPath]) rmSync(file, { force: true });
+    rmdirSync(restartDir);
+  }
 }
+const restarted = restartReplay(interruptState);
+assert.deepEqual(stripSeq(restarted), stripSeq(lateExpected), 'JSON 重启模拟后公开快照与无重启一致（投递序 seq 除外）');
+assert.notEqual(restarted, interruptState.public, '重启结果是新换版对象');
 console.log('[测试7] 回放中新事实丢弃草稿、旧公开快照不变、JSON 重启续跑一致：通过');
 
 // ---- 测试 8：联合覆盖声明，禁止伪称全身联通 ----
@@ -806,7 +850,9 @@ const newEffort = F('new-effort', K.ACT, 486, { phase: '开始', action: '爬楼
 const secondExpected = initialSnapshot();
 for (const fact of [...FACTS, stopSecond, resumeSecond, newEffort]) ingest(secondExpected, fact);
 settleTo(secondExpected, END);
-const secondState = { snapshot: baseSnap, history: [initialSnapshot(), ...history], pendingQueue: [], public: clone(baseSnap) };
+const beforeStairs = buildFull(initialSnapshot(), baseSnap.facts.filter((fact) => fact.at < 480), 479).snapshot;
+assert.ok(beforeStairs.energy.totals.aminoIn > 0, '重启检查点已有一部分已入账的氨基酸来源产糖');
+const secondState = { snapshot: baseSnap, history: [beforeStairs, ...history], pendingQueue: [], public: clone(baseSnap) };
 const secondInterrupted = applyLate(secondState, [stopSecond], {
   shouldAbort: (_snap, t) => {
     if (t !== 482) return false;
@@ -827,6 +873,11 @@ assert.equal(restoredSecond.public.activity.byAction['走路'], baseSnap.activit
 assert.equal(applyLate(restoredSecond, [stopSecond, resumeSecond, newEffort]).reason, 'duplicate');
 assert.equal(restoredSecond.public.facts.filter((fact) => fact.id === newEffort.id).length, 1);
 assert.equal(restoredSecond.public.morningResults[487].climbed - restoredSecond.public.morningResults[486].climbed, 15);
+const secondRestarted = restartReplay(secondState);
+assert.ok(stable(stripSeq(secondRestarted)) === stable(stripSeq(restoredSecond.public)),
+  '秒级迟到和新增事实经独立进程重启，产糖、糖原和各时刻读数与内存恢复一致');
+assert.ok(secondRestarted.morningResults[481].lactateIn < baseSnap.morningResults[481].lactateIn);
+assert.equal(secondRestarted.energy.totals.mealIn, secondRestarted.digestion.absorbed.carb);
 console.log('[秒级回放] 08:01、08:05、08:06、08:07 同版校正，迟到与新增事实各入账一次：通过');
 
 console.log('[测试8] 联合覆盖与未接入系统区分、不伪称全身联通：通过');
@@ -919,6 +970,8 @@ console.log('[测试15] 生殖系统按天进快照（周期第 2 天、痛经 >
 console.log('\n--- 全天联合模拟（合成事实，非实盘、非生理校准）---');
 console.log(`  结算 t=0..${END}（${DAY1} 00:00 → ${DAY2} 08:00） | 事实 ${baseSnap.facts.length} 条 | 投递序=${deliveryOrder.join('→')}`);
 console.log(`  早餐碳水 ${baseSnap.digestion.totalMeal.carb} g → 吸收 ${baseSnap.energy.totals.mealIn.toFixed(2)} g；饮水 ${baseSnap.fluid.external.drink.water} mL + 迟到 ${lateState.snapshot.fluid.external.drink.water - baseSnap.fluid.external.drink.water} mL`);
+console.log(`  血糖入账：餐糖 ${glucoseTotals.mealIn.toFixed(3)} g，乳酸 ${glucoseTotals.lactateIn.toFixed(3)} g，氨基酸 ${glucoseTotals.aminoIn.toFixed(3)} g，糖原释放 ${glucoseTotals.liverOut.toFixed(3)} g。`);
+console.log(`  新生糖直接存入肝糖原 ${glucoseTotals.directStorage.toFixed(3)} g，溢出入血 ${glucoseTotals.storageOverflow.toFixed(3)} g；满仓对照溢出 2 g 一次入血。`);
 console.log(`  肝肾：吸收氮 ${baseSnap.liver.totals.nIn.toFixed(3)} gN，组织保留 ${baseSnap.fluid.tissue.nitrogen.toFixed(3)} gN，新增尿素氮 ${baseSnap.liver.totals.precursorN.toFixed(3)} gN`);
 console.log(`  秒级回放：08:00:25 停、08:00:35 恢复，减少 ${baseSnap.morningResults[481].climbed - secondExpected.morningResults[481].climbed} 模拟级。`);
 console.log(`  水量守恒：进水 ${waterLhs.toFixed(2)} = 体内与已外排合计 ${waterRhs.toFixed(2)} mL；出汗 ${baseSnap.totals.sweat.toFixed(1)} mL，产尿 ${baseSnap.totals.urine.toFixed(1)} mL`);
