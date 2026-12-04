@@ -7,10 +7,10 @@
 import assert from 'node:assert/strict';
 
 const DT = 1;
-const STEPS = 120;
-const TOL = 1e-6;
+export const STEPS = 120;
+export const TOL = 1e-6;
 
-const W0 = 10000;
+export const W0 = 10000;
 const S0 = 1000;
 const PLASMA_ML = 3000;
 const K_SHARE = 0.18; // 中心池入水份额（v6 设计系数）
@@ -49,13 +49,16 @@ const near = (a, b, msg) =>
 // ---------------------------------------------------------------------------
 // 最小分钟模型：各流量按发生时刻处理，水盐逐笔守恒。
 // ---------------------------------------------------------------------------
-function simulate({
+export function simulate({
   mealSalt = EVENTS.meal.salt,
   voids = VOIDS,
   voidFraction = 1,
   fixedKidney = false,
+  absorbStream = null, // opt-in：数组，索引 t-1 为该分钟上游消化已吸收的水(mL)；null 保持原路径
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
+  const streamMode = absorbStream !== null;
+  let streamWaterTotal = 0; // 外部标记：本子系统从上游吸收流直接收到的水
 
   let giWater = 0;
   let giSalt = 0;
@@ -109,7 +112,7 @@ function simulate({
   );
 
   for (let t = 1; t <= STEPS; t += DT) {
-    // 1) 各流量随发生时刻处理：汗 → 饮 → 餐 → 饭后饮
+    // 1) 各流量随发生时刻处理：汗（始终）→ 饮/餐（仅原路径）
     if (t === EVENTS.sweat.t) {
       const sw = Math.min(EVENTS.sweat.water, availableWater);
       const ss = Math.min(EVENTS.sweat.salt, availableSalt);
@@ -122,19 +125,39 @@ function simulate({
       sweatWater += sw;
       sweatSalt += ss;
     }
-    if (t === EVENTS.drink1.t) {
-      giWater += EVENTS.drink1.water;
-      drinkWater += EVENTS.drink1.water;
-    }
-    if (t === EVENTS.meal.t) {
-      giWater += EVENTS.meal.water;
-      giSalt += mealSalt;
-      mealWater += EVENTS.meal.water;
-      mealSaltTotal += mealSalt;
-    }
-    if (t === EVENTS.drink2.t) {
-      giWater += EVENTS.drink2.water;
-      drinkWater += EVENTS.drink2.water;
+    if (streamMode) {
+      // 吸收流路径：水已由上游消化吸收进血，直接入可用体液与中心/其余池，并记外部标记；
+      // 跳过本子系统自己的餐水、饮水和胃肠吸收（胃肠为空，第 2 步自然为零）。
+      const w = absorbStream[t - 1] ?? 0;
+      assert.ok(Number.isFinite(w) && w >= 0, `t=${t} 上游吸收流水须为有限非负数`);
+      if (w > 0) {
+        availableWater += w;
+        centralWater += w * K_SHARE;
+        peripheralWater += w * (1 - K_SHARE);
+        streamWaterTotal += w;
+      }
+      // 盐不由消化流提供，餐盐仍按时刻直接入可用盐（不经胃肠）
+      if (t === EVENTS.meal.t) {
+        availableSalt += mealSalt;
+        centralSalt += mealSalt * K_SHARE;
+        peripheralSalt += mealSalt * (1 - K_SHARE);
+        mealSaltTotal += mealSalt;
+      }
+    } else {
+      if (t === EVENTS.drink1.t) {
+        giWater += EVENTS.drink1.water;
+        drinkWater += EVENTS.drink1.water;
+      }
+      if (t === EVENTS.meal.t) {
+        giWater += EVENTS.meal.water;
+        giSalt += mealSalt;
+        mealWater += EVENTS.meal.water;
+        mealSaltTotal += mealSalt;
+      }
+      if (t === EVENTS.drink2.t) {
+        giWater += EVENTS.drink2.water;
+        drinkWater += EVENTS.drink2.water;
+      }
     }
 
     // 2) 胃肠排空并吸收：吸收量不得超过胃肠现存量，按中心份额入池
@@ -214,8 +237,10 @@ function simulate({
     }
 
     // 7) 每步守恒
+    // 吸收流路径的上游水作为本子系统外部进项入账；原路径 streamWaterTotal 恒为 0，式子不变。
     const errWholeW =
-      W0 + drinkWater + mealWater - (giWater + availableWater + bladderWater + sweatWater + voidWater);
+      W0 + drinkWater + mealWater + streamWaterTotal -
+      (giWater + availableWater + bladderWater + sweatWater + voidWater);
     const errWholeS =
       S0 + mealSaltTotal - (giSalt + availableSalt + bladderSalt + sweatSalt + voidSalt);
     const errPoolW = centralWater + peripheralWater - availableWater;
@@ -252,6 +277,9 @@ function simulate({
     mealWater,
     drinkWater,
     mealSalt: mealSaltTotal,
+    streamWaterTotal, // 外部标记：从上游吸收流直接收到的水
+    sweatWater,
+    sweatSalt,
     producedWaterTotal,
     producedSaltTotal,
     producedPerMinute,
@@ -268,6 +296,9 @@ function simulate({
   };
 }
 
+// 公开契约：被 import 时只暴露 simulate 与常量，不跑下面的自检与样例输出。
+// 自检断言逐字保留；直接 node 运行时 import.meta.main 为真，行为与改动前一致。
+if (import.meta.main) {
 // ---- 场景 ----
 const main = simulate();
 const noSalt = simulate({ mealSalt: 0 });
@@ -461,3 +492,4 @@ console.log(
 console.log('\n--- 简化 ---');
 console.log('  分钟模型、单胃肠池、中心/其余按固定份额、排盐系数与 ADH 权重均为设计初值；');
 console.log('  只验方向与守恒，不宣称生理校准、肾调参或动态渗透压绝对值。');
+}

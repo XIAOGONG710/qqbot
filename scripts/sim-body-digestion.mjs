@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 const DT = 1;
 const STEPS = 300;
 const MID = 100; // 餐后中途快照点（两餐之后、排便事件之前）
-const TOL = 1e-6;
+export const TOL = 1e-6;
 
 // ---- 预设阶段流量（设计系数，非实测） ----
 const FLOW = {
@@ -26,7 +26,7 @@ const KEYS = ['w', 'carb', 'protein', 'fat', 'res']; // w:mL，其余:g
 const SOLIDS = ['carb', 'protein', 'fat', 'res'];
 const NUTR = ['carb', 'protein', 'fat'];
 
-const BASE_EVENTS = [
+export const BASE_EVENTS = [
   { id: 'mealA', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12 },
   { id: 'mealB', t: 8, kind: 'meal', w: 250, carb: 40, protein: 15, fat: 12, res: 15 },
   { id: 'poop', t: 200, kind: 'defecate' },
@@ -36,7 +36,7 @@ const pool = () => ({ w: 0, carb: 0, protein: 0, fat: 0, res: 0 });
 const sum = (o, keys) => keys.reduce((a, k) => a + (o[k] || 0), 0);
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
 const clone = (x) => JSON.parse(JSON.stringify(x));
-const near = (a, b, msg) =>
+export const near = (a, b, msg) =>
   assert.ok(
     Math.abs(a - b) < TOL,
     `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
@@ -216,7 +216,7 @@ function advance(s, events, t) {
 const snapshot = (s) => clone(s);
 const restore = (snap) => clone(snap);
 
-function run({ events = BASE_EVENTS, from = null, until = STEPS } = {}) {
+export function run({ events = BASE_EVENTS, from = null, until = STEPS } = {}) {
   const s = from ? restore(from) : fresh();
   const queue = [...events].sort((a, b) => a.t - b.t); // 游标按时刻顺序读取剩余事件
   const rows = [];
@@ -229,6 +229,9 @@ function run({ events = BASE_EVENTS, from = null, until = STEPS } = {}) {
   return { state: s, rows, flows };
 }
 
+// 公开契约：被 import 时只暴露上面的导出，不跑下面的自检与样例输出。
+// 自检断言逐字保留；直接 node 运行时 import.meta.main 为真，行为与改动前一致。
+if (import.meta.main) {
 // ---- 红阶段：必须产出每分钟行 ----
 {
   const r = run();
@@ -362,3 +365,4 @@ console.log(
   ).toFixed(1)} + 吸收 ${main.state.absorbed.w.toFixed(1)} + 排出 ${main.state.out.w.toFixed(1)}（容差 ${TOL}）`
 );
 console.log('  接真实食物库/血糖桩/泌尿 influx 不在本脚本范围；只验方向与守恒，不做生理校准。');
+}
