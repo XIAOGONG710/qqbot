@@ -22,7 +22,7 @@
 // 跑法：node scripts/sim-body-calibrate-trajectories.mjs
 import assert from 'node:assert/strict';
 import { applyAll } from './sim-body-recovery.mjs';
-import { adaptRun } from './sim-body-adaptation.mjs';
+import { adaptRun, vo2max } from './sim-body-adaptation.mjs';
 
 // ---------------------------------------------------------------------------
 // 公开数据（转录常量，非运行时下载；不读真实角色资料）
@@ -123,12 +123,19 @@ export function coyleModelTrajectory() {
   for (const day of COYLE.day) {
     s = adaptRun(s, [{ type: 'tick', days: day - prevDay }]);
     prevDay = day;
-    rows.push({ day, adaptation: s.adaptation, retention: s.adaptation / 1, age: s.age });
+    rows.push({ day, adaptation: s.adaptation, retention: s.adaptation / 1, vo2max: vo2max(s), age: s.age });
   }
   return rows;
 }
 
 const observedRetention = (day) => COYLE.vo2maxMLkgMin[`d${day}`] / COYLE.vo2maxMLkgMin.pre;
+
+// 增量保留口径：扣掉久坐基线 43.3 后的训练增量，观察与模型同尺度。
+// 观察侧 (vo2max−43.3)/(62.1−43.3)，模型侧用 vo2max(s) 同一公式，两列并列对照。
+const SED_VO2 = COYLE.sedentaryControl;
+const PRE_VO2 = COYLE.vo2maxMLkgMin.pre;
+const incrementRetentionOf = (vo2) => (vo2 - SED_VO2) / (PRE_VO2 - SED_VO2);
+const observedIncrementRetention = (day) => incrementRetentionOf(COYLE.vo2maxMLkgMin[`d${day}`]);
 
 // ---------------------------------------------------------------------------
 // 单元自检：单位、量纲、声明口径、可复现性、缺口账
@@ -158,7 +165,12 @@ function unitSelfCheck() {
   for (const r of co) {
     assert.ok(r.retention >= 0 && r.retention <= 1, 'adaptation 保留分数 0–1');
     assert.ok(r.age <= 1 && r.age > 0.9, 'age 只按日缓慢漂移，84 天内不得大幅变化');
+    assert.ok(r.vo2max >= 43.3 && r.vo2max <= 62.1, '模型 VO2max 量程 43.3–62.1');
   }
+  for (let i = 1; i < co.length; i++) {
+    assert.ok(co[i].vo2max < co[i - 1].vo2max, '模型 VO2max 随停练单调下降');
+  }
+  assert.ok(vo2max({ adaptation: 0 }) >= 43.3, '无训练时 vo2max 不低于久坐地板 43.3');
   // 0.85^84 应远小于观察保留分数：差异是结论，不是拟合目标。
   assert.ok(co.at(-1).retention < 1e-4 && observedRetention(84) > 0.8,
     '结构差异须如实暴露，不得为对齐而改 DETRAIN');
@@ -202,20 +214,21 @@ function report() {
     + `观察端 LEFS 未用于承重（见缺口 lefs-not-bearingcap）。`);
   console.log(`Fig 4 只给方向：${BLEAKLEY.fig4}；组间活动痛 P=${BLEAKLEY.betweenGroupPainP}。`);
 
-  console.log('\n--- 2) Coyle 1984 停练保留分数：观察 vs 模型 ---');
-  console.log('单位：观察 VO2max mL·kg⁻¹·min⁻¹ → 相对 pre 分数；模型 adaptation 无量纲 → 相对归一化 1.0 分数。');
+  console.log('\n--- 2) Coyle 1984 停练增量保留：观察 vs 模型 ---');
+  console.log('单位：观察 VO2max mL·kg⁻¹·min⁻¹ → 增量保留 (vo2max−43.3)/(62.1−43.3)；模型同口径用 vo2max(s)。');
   console.log('工况：训练后停练 12/21/56/84d；模型 adaptation@trained=1 + adaptRun tick，无训练事件。');
-  console.log(' 天 | VO2max(mL/kg/min) | 观察保留 | 模型保留(0.85^n)');
+  console.log(' 天 | VO2max(mL/kg/min) | 观察增量保留 | 模型VO2max | 模型增量保留');
   co.forEach((r, i) => {
     const day = r.day;
     const vo = COYLE.vo2maxMLkgMin[`d${day}`];
-    const ov = observedRetention(day);
+    const oir = observedIncrementRetention(day);
+    const mir = incrementRetentionOf(r.vo2max);
     console.log(` ${String(day).padStart(2)} | ${f(vo, 1).padStart(7)} ± ${f(COYLE.se[`d${day}`], 1).padEnd(4)}`
-      + ` | ${f(ov, 3).padStart(7)} | ${f(r.retention, 6).padStart(12)}`);
+      + ` | ${f(oir, 3).padStart(7)} | ${f(r.vo2max, 1).padStart(7)} | ${f(mir, 3).padStart(7)}`);
   });
   console.log(`pre=${COYLE.vo2maxMLkgMin.pre}，久坐对照=${COYLE.sedentaryControl}；`
-    + `84d 观察保留 ${f(observedRetention(84), 3)} 仍高于久坐 ${f(COYLE.sedentaryControl / COYLE.vo2maxMLkgMin.pre, 3)}，`
-    + `模型保留 ${f(co.at(-1).retention, 6)}（见缺口 coyle-plateau-and-floor）。`);
+    + `84d 观察增量保留 ${f(observedIncrementRetention(84), 3)} 仍高于 0（见缺口 coyle-plateau-and-floor），`
+    + `模型增量保留 ${f(incrementRetentionOf(co.at(-1).vo2max), 3)}（0.85^n 无量纲，见缺口 vo2max-unit-mismatch）。`);
 
   console.log('\n--- 缺口账（不可比 / 只有方向 / 单位不可换算，均不硬拟合）---');
   gaps.forEach((g, i) => console.log(` ${i + 1}. [${g.id}] ${g.note}`));

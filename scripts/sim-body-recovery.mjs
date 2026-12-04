@@ -13,7 +13,7 @@ const P = Object.freeze({
   // A' 抗体可检出程度（滞后病程，不做滴度）、淋巴回流、组织负荷
   ANTIBODY_TAU_H: 336, LYMPH_GAIN: 0.4, TISSUE_TAU_H: 720,
   // B 局部修复
-  PAIN_TAU: 24, LOAD_TAU: 48, BASE_REPAIR: 0.5, OVERLOAD_PENALTY: 0.45,
+  REST_PAIN_TAU: 24, ACTIVITY_PAIN_TAU: 2, LOAD_TAU: 48, BASE_REPAIR: 0.5, OVERLOAD_PENALTY: 0.45,
   REPAIR_RATE: 0.008, PAIN_GAIN: 1.2,
   // C 快慢压力
   ACUTE_TAU: 3, SLOW_TAU_H: 14 * 24, ACUTE_GAIN: 20, BASE_GAIN: 20, HR_BASE: 72,
@@ -53,21 +53,30 @@ export function runIllness(hours, events, init) {
 }
 
 // B：单部位单写。injure 按 id 幂等；load 按 id 去重；tick 只让疼痛/承重衰减并累积修复。
+// 疼痛拆成静息痛（restPain）与活动诱发痛（activityPain）两个分量，pain 作为复合读数保留。
+// 旧存档兼容：缺 restPain 时用 pain 兜底为静息痛、活动痛置 0。
+function normalizeInjury(s) {
+  return s.restPain == null ? { ...s, restPain: s.pain ?? 0, activityPain: 0 } : s;
+}
 export function applyAll(init, events) {
-  return events.reduce((s, ev) => {
+  return events.reduce((acc, ev) => {
+    const s = normalizeInjury(acc);
     if (ev.type === 'injure') {
       if (s.log.includes(ev.id)) return s;
-      return { ...s, injuryId: ev.id, pain: 0.8, load: 0, repairSpeed: 0.5, repair: 0,
+      return { ...s, injuryId: ev.id, restPain: 0.8, activityPain: 0, pain: 0.8,
+        load: 0, repairSpeed: 0.5, repair: 0,
         bearingCap: 0.25, log: [...s.log, ev.id] };
     }
     if (ev.type === 'load' || ev.type === 'walk') {
       if (s.charged.includes(ev.id)) return s;
       const distance = ev.type === 'walk' ? ev.requested * s.bearingCap : 0;
       const dose = ev.amount ?? distance / 100;
+      const activityPain = clamp(s.activityPain + P.PAIN_GAIN * dose, 0, 1);
       return { ...s, charged: [...s.charged, ev.id],
         distance: s.distance + distance, spent: s.spent + distance * 0.001,
         load: clamp(s.load + dose, 0, 1),
-        pain: clamp(s.pain + P.PAIN_GAIN * dose, 0, 1) };
+        activityPain,
+        pain: clamp(s.restPain + activityPain, 0, 1) };
     }
     if (ev.type === 'tick') {
       const dt = ev.dt;
@@ -75,8 +84,11 @@ export function applyAll(init, events) {
       const repairSpeed = clamp(P.BASE_REPAIR - P.OVERLOAD_PENALTY * load, 0.05, 1);
       const loadHours = s.load * P.LOAD_TAU * -Math.expm1(-dt / P.LOAD_TAU);
       const repair = clamp(s.repair + P.REPAIR_RATE * (P.BASE_REPAIR * dt - P.OVERLOAD_PENALTY * loadHours), 0, 1);
+      const restPain = s.restPain * Math.exp(-dt / P.REST_PAIN_TAU);
+      const activityPain = s.activityPain * Math.exp(-dt / P.ACTIVITY_PAIN_TAU);
       return { ...s,
-        pain: s.pain * Math.exp(-dt / P.PAIN_TAU),
+        restPain, activityPain,
+        pain: clamp(restPain + activityPain, 0, 1),
         load,
         repairSpeed,
         repair, bearingCap: 0.25 + 0.75 * repair };
@@ -176,7 +188,16 @@ near(walk.spent, 0.025, '耗能按实际位移');
 assert.deepEqual(applyAll(walk, [{ type: 'walk', id: 'W1', requested: 100 }]), walk);
 const splitRest = applyAll(loadDup, [{ type: 'tick', dt: 24 }, { type: 'tick', dt: 48 }]);
 near(splitRest.repair, applyAll(loadDup, [{ type: 'tick', dt: 72 }]).repair, '负重后修复与检查点分段无关');
-console.log('[B] 单写+三字段分离+耗能一次+症状减轻≠修复完成+无新伤+低负重对照：通过');
+// 疼痛拆项：静息痛/活动痛各自衰减，pain 为复合读数。
+const rest5d = applyAll(inj, [{ type: 'tick', dt: 24 * 5 }]);
+assert.ok(rest5d.restPain < 0.01, '纯休息 5 天静息痛 < 0.01');
+const afterLoad = applyAll(inj, [{ type: 'load', id: 'pain-load', amount: 0.5 }]);
+assert.ok(afterLoad.activityPain > inj.activityPain, '活动后活动痛上升');
+assert.ok(afterLoad.pain > inj.pain, '活动后复合痛上升');
+const activityDecay = applyAll(afterLoad, [{ type: 'tick', dt: 2 }]);
+near(activityDecay.activityPain, afterLoad.activityPain * Math.exp(-1), '活动痛 2 小时衰减到约 1/e');
+near(afterLoad.restPain, inj.restPain, '静息痛不受 load 影响');
+console.log('[B] 单写+三字段分离+耗能一次+症状减轻≠修复完成+无新伤+低负重对照+疼痛拆项：通过');
 
 // C. 压力结束一天内急性回落、长期背景按日衰减；睡眠债取确认历史不二次加；参数纯示意。
 const STR0 = Object.freeze({ acute: 0, base: 0 });

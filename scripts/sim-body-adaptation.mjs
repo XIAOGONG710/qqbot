@@ -18,6 +18,9 @@ const P = Object.freeze({
   RES_TAU: 14,          // 储备恢复时间常数（天）
   CYC_TAU: 60,          // 周期预测恢复时间常数（天，最慢）
   PERIOD_BURDEN: 1,     // 一次确认经期记的经期负担
+  SED_VO2: 43.3,        // 久坐对照 VO2max（mL·kg⁻¹·min⁻¹）
+  PRE_VO2: 62.1,        // 训练后参照 VO2max（mL·kg⁻¹·min⁻¹）
+  ADAPT_REF: 1,         // 训练后 adaptation 参照值
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
@@ -40,6 +43,11 @@ export function capacity(s) {
 // 与当天疲劳（fatigue）与免疫 staminaCap 是两本独立的账，不在此相乘。
 export function intensityCap(s) {
   return clamp(capacity(s) / P.CAP_REF, 0, 1);
+}
+// VO2max 读数：adaptation 无量纲增量映射到有量纲 VO2max（久坐地板 43.3 → 训练参照 62.1）。
+// 只读映射，不改 capacity 与 DETRAIN；量程与单调由 adaptation 决定，地板/封顶由 clamp 保证。
+export function vo2max(s) {
+  return P.SED_VO2 + (P.PRE_VO2 - P.SED_VO2) * clamp(s.adaptation / P.ADAPT_REF, 0, 1);
 }
 export function adaptRun(init, events) {
   let s = { ...init, seen: [...init.seen], log: [...init.log] };
@@ -212,7 +220,12 @@ const lowReserveOut = adaptRun({ ...fitClean, reserve: 0.4 }, [{ type: 'activity
 assert.ok(lowReserveOut < fitOut, '可用储备单独压低同路段输出');
 const tiredOut = adaptRun({ ...fitClean, fatigue: 0.5 }, [{ type: 'activity', id: 'z', requested: 1 }]).log.at(-1);
 assert.ok(tiredOut < fitOut, '当天疲劳单独压低同路段输出');
-console.log('[A] 年龄漂移+实际完工计剂量+封顶+疲劳/休息+停练去适应+四因素分解释：通过');
+// VO2max 读数：量程 43.3–62.1、随停练单调下降、无训练落到久坐地板。
+near(vo2max(A0), 43.3, '无训练时 vo2max 落到久坐地板 43.3');
+assert.ok(vo2max(fit) >= 43.3 && vo2max(fit) <= 62.1, 'vo2max 量程 43.3–62.1');
+assert.ok(vo2max(detrained) < vo2max(fit), '停练后 vo2max 单调下降');
+near(vo2max({ ...A0, adaptation: 2 }), 62.1, 'adaptation 超参照封顶在 62.1');
+console.log('[A] 年龄漂移+实际完工计剂量+封顶+疲劳/休息+停练去适应+四因素分解释+VO2max 读数：通过');
 
 // A2. 已完成剂量只结算一次：不重算能力、不重扣储备、不动当天疲劳；长时能力独立限幅。
 const D0 = Object.freeze({ ...A0, reserve: 0.4, fatigue: 0.3 });
@@ -283,6 +296,7 @@ const f = (x, n = 4) => x.toFixed(n);
 console.log('\n--- A 年龄/训练/疲劳/储备：同一路段输出 ---');
 console.log(`  年龄基线 1→${f(a10.age)}（10 天缓慢漂移）`);
 console.log(`  训练 7 天适应 ${f(fit.adaptation)} → 停练 5 天 ${f(detrained.adaptation)}；同路段输出 ${f(fitOut)} → ${f(detrainOut)}`);
+console.log(`  VO2max 读数：训练后 ${f(vo2max(fit), 1)} → 停练 5 天 ${f(vo2max(detrained), 1)} mL·kg⁻¹·min⁻¹（久坐地板 ${f(P.SED_VO2, 1)}、参照 ${f(P.PRE_VO2, 1)}）`);
 console.log(`  同日第二次输出 ${f(noRest.log[1])}（疲劳压低）→ 休息后 ${f(withRest.log[1])}（疲劳清零）`);
 console.log(`  储备 0.8→0.4 时同路段输出 ${f(fitOut)} → ${f(lowReserveOut)}；疲劳 0→0.5 时 → ${f(tiredOut)}`);
 console.log(`  进食 ${f(aMeal.reserve)} / 重复 id ${f(aDupMeal.reserve)}；实际完工 ${f(aAct.log[0])} 计剂量 ${f(aAct.adaptation)}，封顶 ${f(aCap.log[0])} 计 ${f(aCap.adaptation)}`);
