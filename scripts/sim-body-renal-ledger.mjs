@@ -131,7 +131,7 @@ export function validate(s) {
   );
   near(
     START.nitrogen + s.external.meal.nitrogen,
-    s.gi.nitrogen + s.tissue.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen,
+    s.gi.nitrogen + s.tissue.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen + s.external.defecate.nitrogen,
     '氮守恒'
   );
   near(START.acid, s.available.acid + s.bladder.acid + s.external.void.acid, '酸守恒');
@@ -175,8 +175,11 @@ export function applyEvent(state, event) {
     case 'defecate': {
       const w = Math.min(event.water ?? 0, next.gi.water);
       const sa = Math.min(event.salt ?? 0, next.gi.salt);
+      const n = Math.min(event.nitrogen ?? 0, next.gi.nitrogen);
       next.gi.water -= w;
       next.gi.salt -= sa;
+      next.gi.nitrogen -= n;
+      next.external.defecate.nitrogen += n;
       next.external.defecate.water += w;
       next.external.defecate.salt += sa;
       break;

@@ -96,13 +96,16 @@ function handleEvent(s, ev, flow) {
     s.grease = ev.greasiness ?? 0;
     if ((ev.temp ?? 37) < 20) s.cold = 1;
     flow.meals.push(ev.id);
+  } else if (ev.kind === 'drink') {
+    s.stomach.w += ev.w;
+    s.totalMeal.w += ev.w;
   } else if (ev.kind === 'vomit') {
     flow.vomit = { id: ev.id, w: s.stomach.w, solids: sum(s.stomach, SOLIDS), salt: s.stomach.salt };
     for (const k of KEYS) { s.out[k] += s.stomach[k]; s.stomach[k] = 0; }
     s.burn = 0;
     s.nausea = 0;
   } else if (ev.kind === 'defecate') {
-    flow.defecate = { id: ev.id, w: s.stool.w, s: sum(s.stool, SOLIDS), gas: s.gas };
+    flow.defecate ??= { id: ev.id, w: s.stool.w, s: sum(s.stool, SOLIDS), salt: s.stool.salt, protein: s.stool.protein, gas: s.gas };
     for (const k of KEYS) {
       s.out[k] += s.stool[k];
       s.stool[k] = 0;

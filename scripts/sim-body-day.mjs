@@ -1,7 +1,5 @@
 // 第 11 项：全天独立联合模拟（只读验证，不接运行时、不读真实资料）。
-// 只新增本文件；最小改 sim-body-glucose.mjs 使纯函数可导入（import.meta.main 包 CLI，原断言保留）。
 // 联合覆盖：消化逐分钟吸收、肾账体液、血糖/活动/疲劳、睡眠确认事实、事实去重与迟到回放。
-// 未接入：循环/呼吸/运动体温/神经内感受外观/时间睡眠相位/免疫/生殖长期适应（第 4-10 项）。
 // 禁止伪称全身联通；此处只证明「已验收的流量与状态从检查点接到同一份快照」。
 // 跑法：node scripts/sim-body-day.mjs
 import assert from 'node:assert/strict';
@@ -18,6 +16,9 @@ import {
 import {
   newState as glucoseNewState, advance as glucoseAdvance, P as GLU,
 } from './sim-body-glucose.mjs';
+import {
+  advance as liverAdvance, newState as liverInitial, newTotals as liverTotals, P as LIVER,
+} from './sim-body-liver.mjs';
 import { simulate as circSim } from './sim-body-circulation.mjs';
 import { simulate as respSim } from './sim-body-respiration.mjs';
 import {
@@ -47,6 +48,7 @@ const at = (day, hhmm) => {
   return Math.floor((t - T0) / 60000);
 };
 const END = at(DAY2, '08:00');
+const MORNING_CUTS = new Set([481, 485, 486, 487]);
 const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午后走路后、入睡时
 
 // ---------------------------------------------------------------------------
@@ -59,7 +61,7 @@ const K = {
 const F = (id, kind, min, extra = {}) => ({ id, kind, at: min, ...extra });
 const FACTS = [
   F('meal-breakfast', K.MEAL, at(DAY1, '07:30'),
-    { hhmm: '07:30', water: 300, carb: 50, protein: 10, fat: 5, res: 12, salt: 5, nitrogen: 8, temp: 60, spiciness: 0, greasiness: 0.25 }),
+    { hhmm: '07:30', water: 300, carb: 50, protein: 10, fat: 5, res: 12, salt: 5, temp: 60, spiciness: 0, greasiness: 0.25 }),
   F('rise', K.POSE, at(DAY1, '07:33'), { phase: '起身', posture: '站' }),
   F('sit-breakfast', K.POSE, at(DAY1, '07:50'), { phase: '坐下', posture: '静坐' }),
   F('stairs-on-1', K.ACT, at(DAY1, '08:00'), { phase: '开始', action: '爬楼', intensity: 2 }),
@@ -110,7 +112,7 @@ function ingest(snap, fact) {
   const copy = { ...fact, seq: snap.facts.length };
   snap.facts.push(copy);
   snap.factIds[copy.id] = canonFact(copy);
-  if (fact.second) {
+  if (fact.second && fact.kind !== K.ACT) {
     snap.gaps.push({
       id: fact.id,
       note: `发生时刻 ${fact.hhmm} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
@@ -300,7 +302,9 @@ function initialSnapshot() {
     digestion: runDigestion({ events: [], until: 0 }).state,
     fluid: renalInitial(),
     energy,
-    activity: { action: null, intensity: 0, minutes: 0, byAction: {} },
+    liver: { state: liverInitial(), totals: liverTotals() },
+    activity: { action: null, intensity: 0, minutes: 0, byAction: {}, climbed: 0 },
+    morningResults: {},
     fatigue: 0,
     sleep: { state: 'awake', confirmedAt: null, debt: 0.8 },
     pose: { standing: false, changedAt: null, changed: null },
@@ -316,14 +320,55 @@ function initialSnapshot() {
   };
 }
 
-// 消化事件只来自事实；水不进消化池，水体账由肾账独立拥有，避免外部摄入双记。
+// 同一份摄入事实登记胃肠库存，消化流水决定何时离开胃肠。
 function digestionEvents(snap) {
-  return snap.facts
-    .filter((f) => f.kind === K.MEAL || f.kind === K.POOP)
-    .map((f) => (f.kind === K.MEAL
-      ? { id: f.id, t: f.at, kind: 'meal', w: 0, carb: f.carb, protein: f.protein, fat: f.fat, res: f.res, salt: f.salt ?? 0, temp: f.temp ?? 37, spiciness: f.spiciness ?? 0, greasiness: f.greasiness ?? 0 }
-      : { id: f.id, t: f.at, kind: 'defecate' }))
-    .sort((a, b) => a.t - b.t);
+  return snap.facts.flatMap((f) => {
+    const event = { id: f.id, t: f.at };
+    switch (f.kind) {
+      case K.MEAL:
+        return [{ ...event, kind: 'meal', w: f.water, carb: f.carb, protein: f.protein,
+          fat: f.fat, res: f.res, salt: f.salt ?? 0, temp: f.temp ?? 37,
+          spiciness: f.spiciness ?? 0, greasiness: f.greasiness ?? 0 }];
+      case K.DRINK:
+        return [{ ...event, kind: 'drink', w: f.water }];
+      case K.POOP:
+        return [{ ...event, kind: 'defecate' }];
+      default:
+        return [];
+    }
+  }).sort((a, b) => a.t - b.t);
+}
+
+function settleActivity(activity, due) {
+  const changes = due.filter((fact) => fact.kind === K.ACT)
+    .sort((a, b) => (a.second ?? 0) - (b.second ?? 0));
+  let previous = 0;
+  let doseSeconds = 0;
+  let activeSeconds = 0;
+  for (const fact of [...changes, { second: 60 }]) {
+    const second = fact.second ?? 0;
+    assert.ok(Number.isInteger(second) && second >= 0 && (fact.kind ? second < 60 : second === 60));
+    const elapsed = second - previous;
+    doseSeconds += elapsed * activity.intensity;
+    if (elapsed > 0 && activity.intensity > 0) {
+      activeSeconds += elapsed;
+      const action = activity.action;
+      activity.byAction[action] = (activity.byAction[action] ?? 0) + elapsed / 60;
+      if (action === '爬楼') activity.climbed += elapsed * activity.intensity / 4;
+    }
+    if (fact.kind && fact.phase === '开始') {
+      activity.action = fact.action;
+      activity.intensity = fact.intensity;
+    } else if (fact.kind) {
+      assert.equal(activity.action, fact.action, '停止的活动须与开始匹配');
+      activity.action = null;
+      activity.intensity = 0;
+    }
+    previous = second;
+  }
+  const dose = doseSeconds / 60;
+  activity.minutes += dose;
+  return { dose, activeFraction: activeSeconds / 60 };
 }
 
 // 分钟步进：先发生序取事实，再走各子系统流量，每一步守恒由各子系统自身断言。
@@ -360,58 +405,68 @@ function settleTo(snap, target, opts = {}) {
     for (const f of due) {
       if (f.kind === K.MEAL) {
         snap.fluid = renalApply(snap.fluid, {
-          id: `renal-${f.id}`, kind: 'meal', water: f.water, salt: f.salt, nitrogen: f.nitrogen,
+          id: `renal-${f.id}`, kind: 'meal', water: f.water, salt: f.salt, nitrogen: f.protein * LIVER.AA_N_PER_PROTEIN_G,
         });
       } else if (f.kind === K.DRINK) {
         snap.fluid = renalApply(snap.fluid, { id: `renal-${f.id}`, kind: 'drink', water: f.water });
       } else if (f.kind === K.VOID) {
         snap.fluid = renalApply(snap.fluid, { id: `renal-${f.id}`, kind: 'void', fraction: f.fraction });
-      } else if (f.kind === K.POOP) {
-        const pw = Math.min(snap.fluid.gi.water * 0.5, 200);
-        const ps = Math.min(snap.fluid.gi.salt * 0.3, snap.fluid.gi.salt);
-        snap.fluid = renalApply(snap.fluid, { id: `renal-${f.id}`, kind: 'defecate', water: pw, salt: ps });
       }
     }
-    // 肠道→体液是内部转移（gi → available），不是新的外部进项。
-    const giWater = snap.fluid.gi.water;
-    if (giWater > 1e-9) {
-      const absorbW = Math.min(giWater * 0.08, 40);
-      snap.fluid = renalApply(snap.fluid, { id: `absorb-water-${t}`, kind: 'absorb', water: absorbW });
+    if (flow.defecate) {
+      snap.fluid = renalApply(snap.fluid, {
+        id: `renal-${flow.defecate.id}`, kind: 'defecate',
+        water: Math.min(flow.defecate.w, snap.fluid.gi.water),
+        salt: Math.min(flow.defecate.salt, snap.fluid.gi.salt),
+        nitrogen: flow.defecate.protein * LIVER.AA_N_PER_PROTEIN_G,
+      });
     }
-    // 盐按消化流水的实际吸收量交接（meal 盐先进 gi，随吸收转入可用体液）。
-    const absorbS = Math.min(flow.absorb.salt ?? 0, snap.fluid.gi.salt);
-    if (absorbS > 1e-9) {
-      snap.fluid = renalApply(snap.fluid, { id: `absorb-salt-${t}`, kind: 'absorb', salt: absorbS });
+    // 只处理本分钟新增的内部转移。min 消除两个库存计算顺序造成的舍入差。
+    if (flow.absorb.w > 0 || flow.absorb.salt > 0) {
+      snap.fluid = renalApply(snap.fluid, {
+        id: `digest-${t}`, kind: 'absorb',
+        water: Math.min(flow.absorb.w, snap.fluid.gi.water),
+        salt: Math.min(flow.absorb.salt, snap.fluid.gi.salt),
+      });
     }
+    const gut = ['stomach', 'intestine', 'colon', 'stool'];
+    for (const [digestKey, ledgerKey] of [['w', 'water'], ['salt', 'salt']]) {
+      const inventory = gut.reduce((sum, pool) => sum + snap.digestion[pool][digestKey], 0);
+      assert.ok(Math.abs(inventory - snap.fluid.gi[ledgerKey]) < 1e-7, `t=${t} 胃肠${ledgerKey}交接库存不一致`);
+      assert.ok(Math.abs(snap.digestion.out[digestKey] - snap.fluid.external.defecate[ledgerKey]) < 1e-7,
+        `t=${t} 排便${ledgerKey}只按消化流水外排`);
+    }
+    // 活动事实可在分钟内切段，各分钟账本接收时间加权后的实际剂量。
+    const { dose: intensity, activeFraction } = settleActivity(snap.activity, due);
+    // 肝碳分流使用真实吸收；氮入账只写同一份肾账。
+    const split = liverAdvance(snap.liver.state, flow, t, () => activeFraction, true, snap.liver.totals);
+    if (split.nIn > 1e-12) {
+      snap.fluid = renalApply(snap.fluid, { id: `amino-${t}`, kind: 'absorb',
+        nitrogen: Math.min(split.nIn, snap.fluid.gi.nitrogen) });
+      snap.fluid = renalApply(snap.fluid, { id: `tissue-${t}`, kind: 'tissueRetain', nitrogen: split.tissueN });
+      snap.fluid = renalApply(snap.fluid, { id: `urea-${t}`, kind: 'liver', nitrogen: split.precursorN });
+    }
+    const fluid = snap.fluid;
+    const gutProtein = gut.reduce((sum, pool) => sum + snap.digestion[pool].protein, 0);
+    assert.ok(Math.abs(fluid.gi.nitrogen - gutProtein * LIVER.AA_N_PER_PROTEIN_G) < 1e-7,
+      `t=${t} 蛋白吸收和排便按同一份消化流水移交氮`);
+    const urea = fluid.available.ureaNitrogen + fluid.bladder.nitrogen + fluid.external.void.nitrogen;
+    assert.ok(Math.abs(urea - RENAL_START.ureaNitrogen - snap.liver.totals.precursorN) < 1e-7,
+      `t=${t} 尿素氮只由肝生成，滤过在同一份肾账转移`);
+    assert.ok(Math.abs(fluid.tissue.nitrogen - snap.liver.totals.tissueN) < 1e-7,
+      `t=${t} 组织保留氮只交接一次`);
+
     // 肾产尿同样是内部转移（available → bladder），确认排尿才出体。
     if (snap.fluid.available.water > 20) {
       const fw = Math.min(snap.fluid.available.water * 0.0008, 2);
       const fs = Math.min(snap.fluid.available.salt * 0.0008, 0.2);
-      const fn = Math.min(snap.fluid.available.nitrogen * 0.0004, 0.01);
+      const fn = Math.min(snap.fluid.available.ureaNitrogen * 0.0004, 0.01);
       snap.fluid = renalApply(snap.fluid, {
         id: `kidney-${t}`, kind: 'kidney',
         filter: { water: fw, salt: fs, nitrogen: fn },
         reabsorb: { water: fw * 0.5, salt: fs * 0.8, nitrogen: fn * 0.5 },
       });
       snap.totals.urine += fw * 0.5;
-    }
-
-    // 3) 活动：开始/停止改变实际强度，强度×分钟同时驱动糖利用、出汗与疲劳。
-    for (const f of due) {
-      if (f.kind !== K.ACT) continue;
-      if (f.phase === '开始') {
-        snap.activity.action = f.action;
-        snap.activity.intensity = f.intensity;
-      } else {
-        assert.equal(snap.activity.action, f.action, `t=${t} 停止的活动须与开始匹配`);
-        snap.activity.action = null;
-        snap.activity.intensity = 0;
-      }
-    }
-    const intensity = snap.activity.intensity;
-    snap.activity.minutes += intensity;
-    if (intensity > 0) {
-      snap.activity.byAction[snap.activity.action] = (snap.activity.byAction[snap.activity.action] || 0) + 1;
     }
 
     // 4) 糖/能量：复用 glucose.advance，活动实际量进 utilization。
@@ -468,6 +523,13 @@ function settleTo(snap, target, opts = {}) {
       });
     }
 
+    // 活动窗口是 [t, t+1)，在右端发布已结算读数。
+    if (MORNING_CUTS.has(t + 1)) {
+      snap.morningResults[t + 1] = {
+        climbed: snap.activity.climbed, water: snap.fluid.available.water,
+        spent: snap.energy.totals.utilization,
+      };
+    }
     snap.t = t;
     if (opts.onMinute) opts.onMinute(snap, t);
   }
@@ -490,9 +552,9 @@ function buildFull(checkpoint, facts, target, opts = {}) {
 // 安全检查点必须是事实前缀、且早于全部待回放事实。
 function findReplayBase(facts, history, eventAt) {
   return history
-    .filter((h) => h.t <= eventAt
+    .filter((h) => h.t < eventAt
       && h.facts.every((f, i) => f.at <= h.t && facts[i] && sameFact(f, facts[i]))
-      && facts.slice(h.facts.length).every((f) => f.at >= h.t))
+      && facts.slice(h.facts.length).every((f) => f.at > h.t))
     .sort((a, b) => b.t - a.t)[0];
 }
 
@@ -506,21 +568,35 @@ function publish(state, snapshot) {
 // 迟到更正：从安全点重算；旧公开快照全程保留；回放中被新事实打断则草稿作废。
 function applyLate(state, lateFacts, opts = {}) {
   const oldPublic = state.public;
-  const allFacts = [...state.snapshot.facts, ...lateFacts].sort((a, b) => a.at - b.at || a.seq - b.seq);
-  const firstPendingAt = Math.min(...lateFacts.map((f) => f.at));
+  const known = new Map(state.snapshot.facts.map((fact) => [fact.id, fact]));
+  const pending = new Map();
+  for (const fact of [...state.pendingQueue, ...lateFacts]) {
+    const existing = known.get(fact.id) ?? pending.get(fact.id);
+    if (existing && !sameFact(existing, fact)) throw new Error(`事实同 ID 冲突：${fact.id}`);
+    if (!existing) pending.set(fact.id, fact);
+  }
+  if (pending.size === 0) return { published: false, reason: 'duplicate', oldPublic };
+  const allFacts = [...known.values(), ...pending.values()].sort((a, b) => a.at - b.at || a.seq - b.seq);
+  const firstPendingAt = Math.min(...Array.from(pending.values(), (f) => f.at));
+  const keepPending = () => {
+    const merged = new Map(state.pendingQueue.map((fact) => [fact.id, fact]));
+    for (const [id, fact] of pending) if (!merged.has(id)) merged.set(id, fact);
+    state.pendingQueue = [...merged.values()];
+  };
   const base = findReplayBase(allFacts, state.history, firstPendingAt);
   if (!base) {
-    state.pendingQueue.push(...lateFacts);
+    keepPending();
     return { published: false, reason: 'no-checkpoint', oldPublic };
   }
   const built = buildFull(base, allFacts, state.snapshot.t, opts);
   if (!built.ok) {
-    state.pendingQueue.push(...lateFacts);
+    keepPending();
     return { published: false, reason: 'aborted', oldPublic };
   }
   assert.equal(state.public, oldPublic, '回放期间旧公开快照不得改变');
   const next = publish(state, built.snapshot);
   state.snapshot = built.snapshot;
+  state.pendingQueue = [];
   return { published: true, reason: 'ok', public: next, oldPublic };
 }
 
@@ -723,6 +799,36 @@ assert.match(state.public.coverage.claim, /不宣称全身已联通/);
 // 读数已进快照：抽查心率与核心温在合理范围，且四条路径的读数由测试 6 逐字比对覆盖
 assert.ok(baseSnap.body.readouts.hr > 40 && baseSnap.body.readouts.hr < 120, '心率读数在合理范围');
 assert.ok(Math.abs(baseSnap.body.readouts.coreTemp - 37) < 1, '核心温度读数在 37 附近');
+// 08:00 这分钟保留 50 秒爬楼。乱序晚到后原子换版，三个读数同版。
+const stopSecond = F('stop-second', K.ACT, 480, { second: 25, phase: '停止', action: '爬楼' });
+const resumeSecond = F('resume-second', K.ACT, 480, { second: 35, phase: '开始', action: '爬楼', intensity: 2 });
+const newEffort = F('new-effort', K.ACT, 486, { phase: '开始', action: '爬楼', intensity: 1 });
+const secondExpected = initialSnapshot();
+for (const fact of [...FACTS, stopSecond, resumeSecond, newEffort]) ingest(secondExpected, fact);
+settleTo(secondExpected, END);
+const secondState = { snapshot: baseSnap, history: [initialSnapshot(), ...history], pendingQueue: [], public: clone(baseSnap) };
+const secondInterrupted = applyLate(secondState, [stopSecond], {
+  shouldAbort: (_snap, t) => {
+    if (t !== 482) return false;
+    secondState.pendingQueue.push(resumeSecond, newEffort);
+    return true;
+  },
+});
+assert.equal(secondInterrupted.reason, 'aborted');
+assert.equal(secondState.public, secondInterrupted.oldPublic);
+const restoredSecond = clone(secondState);
+assert.equal(applyLate(restoredSecond, [stopSecond]).published, true);
+assert.deepEqual(restoredSecond.public.morningResults, secondExpected.morningResults);
+assert.equal(baseSnap.morningResults[481].climbed - restoredSecond.public.morningResults[481].climbed, 5);
+assert.ok(restoredSecond.public.morningResults[481].spent < baseSnap.morningResults[481].spent);
+assert.ok(restoredSecond.public.morningResults[481].water > baseSnap.morningResults[481].water);
+assert.equal(restoredSecond.public.fluid.external.drink.water, baseSnap.fluid.external.drink.water);
+assert.equal(restoredSecond.public.activity.byAction['走路'], baseSnap.activity.byAction['走路']);
+assert.equal(applyLate(restoredSecond, [stopSecond, resumeSecond, newEffort]).reason, 'duplicate');
+assert.equal(restoredSecond.public.facts.filter((fact) => fact.id === newEffort.id).length, 1);
+assert.equal(restoredSecond.public.morningResults[487].climbed - restoredSecond.public.morningResults[486].climbed, 15);
+console.log('[秒级回放] 08:01、08:05、08:06、08:07 同版校正，迟到与新增事实各入账一次：通过');
+
 console.log('[测试8] 联合覆盖与未接入系统区分、不伪称全身联通：通过');
 
 // ---- 测试 9：读数随昼夜变化（睡眠债夜间下降） ----
@@ -813,7 +919,9 @@ console.log('[测试15] 生殖系统按天进快照（周期第 2 天、痛经 >
 console.log('\n--- 全天联合模拟（合成事实，非实盘、非生理校准）---');
 console.log(`  结算 t=0..${END}（${DAY1} 00:00 → ${DAY2} 08:00） | 事实 ${baseSnap.facts.length} 条 | 投递序=${deliveryOrder.join('→')}`);
 console.log(`  早餐碳水 ${baseSnap.digestion.totalMeal.carb} g → 吸收 ${baseSnap.energy.totals.mealIn.toFixed(2)} g；饮水 ${baseSnap.fluid.external.drink.water} mL + 迟到 ${lateState.snapshot.fluid.external.drink.water - baseSnap.fluid.external.drink.water} mL`);
-console.log(`  水量守恒：进水 ${waterLhs.toFixed(2)} = 体内 ${waterRhs.toFixed(2)} mL；出汗 ${baseSnap.totals.sweat.toFixed(1)} mL，产尿 ${baseSnap.totals.urine.toFixed(1)} mL`);
+console.log(`  肝肾：吸收氮 ${baseSnap.liver.totals.nIn.toFixed(3)} gN，组织保留 ${baseSnap.fluid.tissue.nitrogen.toFixed(3)} gN，新增尿素氮 ${baseSnap.liver.totals.precursorN.toFixed(3)} gN`);
+console.log(`  秒级回放：08:00:25 停、08:00:35 恢复，减少 ${baseSnap.morningResults[481].climbed - secondExpected.morningResults[481].climbed} 模拟级。`);
+console.log(`  水量守恒：进水 ${waterLhs.toFixed(2)} = 体内与已外排合计 ${waterRhs.toFixed(2)} mL；出汗 ${baseSnap.totals.sweat.toFixed(1)} mL，产尿 ${baseSnap.totals.urine.toFixed(1)} mL`);
 console.log(`  活动 ${baseSnap.activity.minutes.toFixed(0)} 强度·分钟（爬楼 ${baseSnap.activity.byAction['爬楼']} min，走路 ${baseSnap.activity.byAction['走路']} min）：利用 ${baseSnap.energy.totals.utilization.toFixed(2)} > 不活动 ${noActSnap.energy.totals.utilization.toFixed(2)} g；走路末疲劳 ${fatigueAtWalkEnd.toFixed(4)} > ${fatigueNoActAtWalkEnd.toFixed(4)}`);
 console.log(`  睡眠：确认入睡 t=${at(DAY1, '23:00')} → 消息不改状态 → 确认醒来 t=${baseSnap.sleep.confirmedAt}；睡眠债 ${baseSnap.sleep.debt.toFixed(6)}`);
 const ro = baseSnap.body.readouts;

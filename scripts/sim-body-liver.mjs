@@ -17,7 +17,7 @@ const activityAt = (t) => (ACTIVITY_WINDOWS.some(([a, b]) => t >= a && t < b) ? 
 const near = nearDig; // 1e-6：碳/氮/能量浮点累计容差；肾账自身用 nearRenal 的 1e-9
 
 // 显式 toy 系数（量纲自洽，非生理值）
-const P = Object.freeze({
+export const P = Object.freeze({
   AA_C_PER_PROTEIN_G: 0.4,   // g 碳 / g 吸收蛋白
   AA_N_PER_PROTEIN_G: 0.2,   // g 氮 / g 吸收蛋白
   TISSUE_SHARE: 0.5,         // 组织保留份额
@@ -42,6 +42,7 @@ const P = Object.freeze({
 // ===========================================================================
 // 红灯：断言先于实现写好（simulate 为提升的函数声明，红灯段可先行调用）
 // ===========================================================================
+if (import.meta.main) {
 const digest = runDigestion({ events: BASE_EVENTS, until: DURATION });
 const main = simulate({ flows: digest.flows });
 
@@ -174,10 +175,56 @@ near(main.state.energyReserve, noVoid.state.energyReserve, '排尿不改能量�
 validate(voidRest);
 console.log('[测试6] 重复排尿去重：通过');
 
+// ---------------------------------------------------------------------------
+// 输出：真实运行读数（由流水算出，不是写死曲线）
+// ---------------------------------------------------------------------------
+console.log('\n--- 主场：真实消化流水 → 碳氮分流 → 肝产糖 → 肾账排尿 ---');
+console.log(`  吸收蛋白 ${digest.state.absorbed.protein.toFixed(3)} g → 碳 ${main.totals.cIn.toFixed(3)} gC / 氮 ${main.totals.nIn.toFixed(3)} gN`);
+console.log(`  组织保留 碳 ${main.totals.tissueC.toFixed(3)} / 氮 ${main.totals.tissueN.toFixed(3)}；肝脱氨前体氮 ${main.totals.precursorN.toFixed(3)}`);
+console.log(`  循环游离余量 碳 ${main.state.aaCirculating.c.toFixed(3)} / 氮 ${main.state.aaCirculating.n.toFixed(3)}`);
+console.log(`  乳酸产出 ${main.totals.lactateMade.toFixed(3)} gC（肌糖原结余 ${P.MUSCLE_C0} → ${main.state.muscleGlycogenC.toFixed(3)}）；乳酸池余 ${main.state.lactateCarbon.toFixed(3)}`);
+console.log(`  肝产糖碳 ${main.totals.glucoseC.toFixed(3)} gC = ${main.totals.glucoseG.toFixed(3)} g 葡萄糖（乳酸 ${main.totals.lacToGlc.toFixed(3)} + 氨基酸碳 ${main.totals.aaToGlc.toFixed(3)}）`);
+console.log(`    └ 去向 入血 ${main.totals.bloodC.toFixed(3)} / 储存 ${main.totals.storeC.toFixed(3)} / 氧化 ${main.totals.oxidizedGlc.toFixed(3)} gC（0.5/0.3/0.2）；乳酸直接氧化 ${main.totals.lacToOx.toFixed(3)} gC`);
+console.log(`  独立能量 ${P.ENERGY0} → ${main.state.energyReserve.toFixed(3)} kcal（Δ ${main.totals.dEnergy.toFixed(3)}）`);
+
+console.log('\n--- 守恒残差（验算容差 1e-6；肾账 1e-9）---');
+const carbonResidual = main.rows.reduce((a, r) => Math.max(a, Math.abs(r.dCarbon - r.cIn)), 0);
+const ureaLhs = START.ureaNitrogen + main.totals.precursorN;
+const ureaRhs = main.renal.available.ureaNitrogen + main.renal.bladder.nitrogen + main.renal.external.void.nitrogen;
+const dietLhs = main.totals.nIn;
+const dietRhs = main.renal.tissue.nitrogen + (main.renal.available.nitrogen - START.nitrogen)
+  + main.renal.gi.nitrogen + main.renal.bladder.nitrogen + main.renal.external.void.nitrogen;
+console.log(`  逐分钟碳（含肌糖原结余）最大残差 ${carbonResidual.toExponential(2)}`);
+console.log(`  尿素总账 ${ureaLhs.toFixed(3)} = ${ureaRhs.toFixed(3)}  残差 ${(ureaLhs - ureaRhs).toExponential(2)}`);
+console.log(`  膳食氮总账 ${dietLhs.toFixed(3)} = ${dietRhs.toFixed(3)}  残差 ${(dietLhs - dietRhs).toExponential(2)}`);
+
+console.log('\n--- 肾账本事件流（唯一一套氮账，重吸收只在内部回流）---');
+for (const e of main.events) {
+  console.log(`  ${e.id.padEnd(14)} ${e.kind.padEnd(12)} ${e.nitrogen !== undefined ? `氮 ${e.nitrogen.toFixed(3)}` : ''}`);
+}
+console.log(`  肾 validate() 通过；膀胱余氮 ${main.renal.bladder.nitrogen.toFixed(3)}，外部排尿氮 ${main.renal.external.void.nitrogen.toFixed(3)}`);
+
+console.log('\n--- 对照（同一消化流水）---');
+const line = (name, s) => console.log(
+  `  ${name.padEnd(8)} 乳酸产 ${s.totals.lactateMade.toFixed(3)}  池余 ${s.state.lactateCarbon.toFixed(3)}`
+  + `  产糖 ${s.totals.glucoseC.toFixed(3)}  能量 ${s.state.energyReserve.toFixed(3)}`
+  + `  前体N ${s.totals.precursorN.toFixed(3)}  膀胱N ${s.renal.bladder.nitrogen.toFixed(3)}`
+  + `  排尿N ${s.renal.external.void.nitrogen.toFixed(3)}`
+);
+line('主场', main);
+line('断肝', noLiver);
+line('无排尿', noVoid);
+
+console.log('\n--- 说明 ---');
+console.log('  乳酸来自肌糖原结余，断肝仍产但不被肝回收；前体氮与游离余量只在肾账各计一次；');
+console.log('  kidney.reabsorb 是滤液内部回流不是新增；肌糖原结余计入整体碳守恒；数字为 toy 设计值、非生理非临床。');
+
+}
+
 // ===========================================================================
 // 绿灯：实现（函数声明提升，红灯段可先行调用）
 // ===========================================================================
-function newState() {
+export function newState() {
   return {
     tissueC: 0,
     aaCirculating: { c: 0, n: 0 },
@@ -205,15 +252,19 @@ function pools(s) {
   };
 }
 
-function simulate({ flows, activity = activityAt, connectLiver = true, connectVoid = true } = {}) {
-  assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
-  const st = newState();
-  const rows = [];
-  const totals = {
+export function newTotals() {
+  return {
     cIn: 0, nIn: 0, tissueC: 0, tissueN: 0, precursorN: 0, surplusC: 0, surplusN: 0,
     lactateMade: 0, aaToGlc: 0, lacToGlc: 0, lacToOx: 0, glucoseC: 0, glucoseG: 0,
     bloodC: 0, storeC: 0, oxidizedGlc: 0, dEnergy: 0,
   };
+}
+
+function simulate({ flows, activity = activityAt, connectLiver = true, connectVoid = true } = {}) {
+  assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
+  const st = newState();
+  const rows = [];
+  const totals = newTotals();
   for (let t = 1; t <= flows.length; t++) {
     rows.push(advance(st, flows[t - 1], t, activity, connectLiver, totals));
   }
@@ -222,7 +273,7 @@ function simulate({ flows, activity = activityAt, connectLiver = true, connectVo
   return { state: st, rows, totals, events, renal };
 }
 
-function advance(st, flow, t, activity, connectLiver, totals) {
+export function advance(st, flow, t, activity, connectLiver, totals) {
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const before = pools(st);
   const cIn = flow.absorb.protein * P.AA_C_PER_PROTEIN_G;
@@ -247,7 +298,7 @@ function advance(st, flow, t, activity, connectLiver, totals) {
   st.aaCirculating.n += surplusN;
 
   // 乳酸：活动分钟从肌糖原结余转出。肌肉产乳酸与肝无关，断肝也照转。
-  const lactateMade = Math.min(st.muscleGlycogenC, activity(t) ? P.LACTATE_RATE_C : 0);
+  const lactateMade = Math.min(st.muscleGlycogenC, P.LACTATE_RATE_C * Math.min(1, activity(t)));
   st.muscleGlycogenC -= lactateMade;
   st.lactateCarbon += lactateMade;
 
@@ -341,47 +392,3 @@ function renalEvents(totals, connectLiver, connectVoid) {
   }
   return events;
 }
-
-// ===========================================================================
-// 输出：真实运行读数（由流水算出，不是写死曲线）
-// ===========================================================================
-console.log('\n--- 主场：真实消化流水 → 碳氮分流 → 肝产糖 → 肾账排尿 ---');
-console.log(`  吸收蛋白 ${digest.state.absorbed.protein.toFixed(3)} g → 碳 ${main.totals.cIn.toFixed(3)} gC / 氮 ${main.totals.nIn.toFixed(3)} gN`);
-console.log(`  组织保留 碳 ${main.totals.tissueC.toFixed(3)} / 氮 ${main.totals.tissueN.toFixed(3)}；肝脱氨前体氮 ${main.totals.precursorN.toFixed(3)}`);
-console.log(`  循环游离余量 碳 ${main.state.aaCirculating.c.toFixed(3)} / 氮 ${main.state.aaCirculating.n.toFixed(3)}`);
-console.log(`  乳酸产出 ${main.totals.lactateMade.toFixed(3)} gC（肌糖原结余 ${P.MUSCLE_C0} → ${main.state.muscleGlycogenC.toFixed(3)}）；乳酸池余 ${main.state.lactateCarbon.toFixed(3)}`);
-console.log(`  肝产糖碳 ${main.totals.glucoseC.toFixed(3)} gC = ${main.totals.glucoseG.toFixed(3)} g 葡萄糖（乳酸 ${main.totals.lacToGlc.toFixed(3)} + 氨基酸碳 ${main.totals.aaToGlc.toFixed(3)}）`);
-console.log(`    └ 去向 入血 ${main.totals.bloodC.toFixed(3)} / 储存 ${main.totals.storeC.toFixed(3)} / 氧化 ${main.totals.oxidizedGlc.toFixed(3)} gC（0.5/0.3/0.2）；乳酸直接氧化 ${main.totals.lacToOx.toFixed(3)} gC`);
-console.log(`  独立能量 ${P.ENERGY0} → ${main.state.energyReserve.toFixed(3)} kcal（Δ ${main.totals.dEnergy.toFixed(3)}）`);
-
-console.log('\n--- 守恒残差（验算容差 1e-6；肾账 1e-9）---');
-const carbonResidual = main.rows.reduce((a, r) => Math.max(a, Math.abs(r.dCarbon - r.cIn)), 0);
-const ureaLhs = START.ureaNitrogen + main.totals.precursorN;
-const ureaRhs = main.renal.available.ureaNitrogen + main.renal.bladder.nitrogen + main.renal.external.void.nitrogen;
-const dietLhs = main.totals.nIn;
-const dietRhs = main.renal.tissue.nitrogen + (main.renal.available.nitrogen - START.nitrogen)
-  + main.renal.gi.nitrogen + main.renal.bladder.nitrogen + main.renal.external.void.nitrogen;
-console.log(`  逐分钟碳（含肌糖原结余）最大残差 ${carbonResidual.toExponential(2)}`);
-console.log(`  尿素总账 ${ureaLhs.toFixed(3)} = ${ureaRhs.toFixed(3)}  残差 ${(ureaLhs - ureaRhs).toExponential(2)}`);
-console.log(`  膳食氮总账 ${dietLhs.toFixed(3)} = ${dietRhs.toFixed(3)}  残差 ${(dietLhs - dietRhs).toExponential(2)}`);
-
-console.log('\n--- 肾账本事件流（唯一一套氮账，重吸收只在内部回流）---');
-for (const e of main.events) {
-  console.log(`  ${e.id.padEnd(14)} ${e.kind.padEnd(12)} ${e.nitrogen !== undefined ? `氮 ${e.nitrogen.toFixed(3)}` : ''}`);
-}
-console.log(`  肾 validate() 通过；膀胱余氮 ${main.renal.bladder.nitrogen.toFixed(3)}，外部排尿氮 ${main.renal.external.void.nitrogen.toFixed(3)}`);
-
-console.log('\n--- 对照（同一消化流水）---');
-const line = (name, s) => console.log(
-  `  ${name.padEnd(8)} 乳酸产 ${s.totals.lactateMade.toFixed(3)}  池余 ${s.state.lactateCarbon.toFixed(3)}`
-  + `  产糖 ${s.totals.glucoseC.toFixed(3)}  能量 ${s.state.energyReserve.toFixed(3)}`
-  + `  前体N ${s.totals.precursorN.toFixed(3)}  膀胱N ${s.renal.bladder.nitrogen.toFixed(3)}`
-  + `  排尿N ${s.renal.external.void.nitrogen.toFixed(3)}`
-);
-line('主场', main);
-line('断肝', noLiver);
-line('无排尿', noVoid);
-
-console.log('\n--- 说明 ---');
-console.log('  乳酸来自肌糖原结余，断肝仍产但不被肝回收；前体氮与游离余量只在肾账各计一次；');
-console.log('  kidney.reabsorb 是滤液内部回流不是新增；肌糖原结余计入整体碳守恒；数字为 toy 设计值、非生理非临床。');
