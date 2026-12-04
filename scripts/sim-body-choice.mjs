@@ -18,6 +18,14 @@ const P = Object.freeze({
   CHRONIC_PENALTY: 0.8, // 长期背景的压制（相对量程）
   STRESS_REF: 20,       // stressRun 的满量程参照（ACUTE_GAIN + BASE_GAIN）
   COST: 0.01,           // 单位实际尝试强度记的耗能
+  VAGUE_MIN: 3,         // 低于此完全没感觉；[VAGUE_MIN, VAGUE_MAX] 内低置信算「轻微说不清」
+  VAGUE_MAX: 45,        // 高于此单路就能归因，不再算模糊不适
+  URGENT_AT: 0.5,       // urgency 达到此值即「着急」，不再因模糊不适暂停
+});
+// 这些感受的 level 是对应能力的估计；能力已封顶时不重复扣它的 level，只保留不确定折减。
+const SENSATION_CAP = Object.freeze({
+  legPain: 'bearingCap', pain: 'bearingCap',
+  fatigue: 'staminaCap', legFatigue: 'staminaCap',
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
@@ -36,6 +44,9 @@ export function chooseAction(input = {}) {
   const context = input.context ?? {};
   assert.ok(typeof request.id === 'string' && request.id.length > 0, '请求须有非空 id');
   const requested = clamp(Number.isFinite(request.requested) ? request.requested : 0, 0, 1);
+  // 可选处境：canWait 默认 true（旧调用不传 → 维持原判定）；urgency 高或 canWait=false 即着急。
+  const urgency = clamp(Number.isFinite(context.urgency) ? context.urgency : 0, 0, 1);
+  const canWait = context.canWait !== false && urgency < P.URGENT_AT;
 
   if (context.priorFacts?.includes(request.id) || request.kind === 'fact') {
     return {
@@ -76,11 +87,14 @@ export function chooseAction(input = {}) {
     const level = clamp(Number.isFinite(s.level) ? s.level : 0, 0, 100);
     const confidence = clamp(Number.isFinite(s.confidence) ? s.confidence : 0, 0, 1);
     const uncertainty = clamp(Number.isFinite(s.uncertainty) ? s.uncertainty : 0, 0, 1);
-    const hazard = (level / 100) * confidence;
+    // 能力已封顶的通道：level 不再扣第二遍，只留与它不同的不确定折减。
+    const capKey = SENSATION_CAP[name];
+    const coveredByCap = Boolean(capKey && Number.isFinite(constraints[capKey]));
+    const hazard = coveredByCap ? 0 : (level / 100) * confidence;
     const mult = (1 - P.HAZARD_GAIN * hazard) * (1 - P.UNC_PENALTY * uncertainty);
     cap *= mult;
     reasons.push({
-      factor: `感受:${name}`, level, confidence, uncertainty, hazard,
+      factor: `感受:${name}`, level, confidence, uncertainty, hazard, coveredByCap,
       reliable: confidence >= P.MIN_CONF,
       effect: multStr(mult),
     });
@@ -89,6 +103,27 @@ export function chooseAction(input = {}) {
   const bounded = clamp(cap, 0, 1);
   let allowed = Math.min(requested, bounded);
   let decision = allowed <= 0 ? 'pause' : (allowed < requested ? 'reduce' : 'accept');
+
+  // 可选处境：可等时多路低置信轻微信号聚成「说不清的不适」→ 当刻暂停；
+  // 着急时同一身体照常尝试，但上面算出的物理上限始终有效，不因着急突破。
+  const vagueChannels = Object.entries(sensations).filter(([name, s]) => {
+    if (!s || typeof s !== 'object') return false;
+    if (SENSATION_CAP[name]) return false; // 能归因到能力的通道不算「说不清」
+    const l = clamp(Number.isFinite(s.level) ? s.level : 0, 0, 100);
+    const c = clamp(Number.isFinite(s.confidence) ? s.confidence : 0, 0, 1);
+    return l >= P.VAGUE_MIN && l <= P.VAGUE_MAX && c < P.MIN_CONF;
+  });
+  const malaise = input.malaise ?? context.malaise;
+  const vagueMalaise = Boolean(malaise && Number.isFinite(malaise.level) && malaise.level > 0
+    && (Number.isFinite(malaise.confidence) ? malaise.confidence : 0) < P.MIN_CONF);
+  if (vagueChannels.length >= 2 || vagueMalaise) {
+    reasons.push({
+      factor: canWait ? '可等-多路低置信不适' : '着急-不因模糊不适暂停',
+      canWait, urgency, vagueCount: vagueChannels.length, vagueMalaise,
+      effect: canWait ? 'allowed=0' : '保留物理上限',
+    });
+    if (canWait) { allowed = 0; decision = 'pause'; }
+  }
 
   // 保护反射优先于 voluntary 请求：触发当刻一律暂停，不把反射当作同意继续。
   if (context.protectionTriggered === true) {
@@ -155,7 +190,8 @@ export function recordOutcome(previous, outcome, { accountCost = true } = {}) {
 export function explain(reasons = []) {
   return reasons.map((r) => {
     const bits = [r.factor];
-    for (const k of ['level', 'confidence', 'uncertainty', 'value', 'acute', 'chronic', 'blocked', 'exposed']) {
+    for (const k of ['level', 'confidence', 'uncertainty', 'value', 'acute', 'chronic', 'blocked', 'exposed',
+      'hazard', 'coveredByCap', 'canWait', 'urgency', 'vagueCount', 'vagueMalaise']) {
       if (r[k] != null) bits.push(`${k}=${r[k]}`);
     }
     if (r.effect != null) bits.push(r.effect);
@@ -313,6 +349,44 @@ if (import.meta.main) {
   assert.equal(meta.reuses.length, 4);
   console.log(`[6] 标注 ${meta.integration}/生产=${meta.production}/线上=${meta.online}/闭环=${meta.closedLoop}；复用 ${meta.reuses.length} 处导出：通过`);
 
+  // 7. 可选处境：同一身体可等→暂停、着急→尝试；物理上限始终有效；感受水平不重复扣能力。
+  const vagueBody = {
+    request: { id: 'g1', requested: 0.6 },
+    sensations: { heat: S(12, 0.4, 0.6), thirst: S(10, 0.35, 0.65) },
+    constraints: {}, context: {},
+  };
+  const waitChoice = chooseAction({ ...vagueBody, context: { canWait: true } });
+  const urgentChoice = chooseAction({ ...vagueBody, context: { canWait: false } });
+  const urgencyChoice = chooseAction({ ...vagueBody, context: { urgency: 0.8 } });
+  assert.equal(waitChoice.decision, 'pause', '可等：多路低置信轻微信号 → 暂停');
+  assert.equal(waitChoice.allowedIntensity, 0);
+  assert.equal(urgentChoice.decision, 'accept', '着急：同一身体照常尝试');
+  assert.equal(urgencyChoice.decision, 'accept', 'urgency 高同样不暂停');
+  assert.ok(waitChoice.reasons.some((r) => r.factor === '可等-多路低置信不适'));
+  assert.ok(urgentChoice.reasons.some((r) => r.factor === '着急-不因模糊不适暂停'));
+  assert.deepEqual(chooseAction({ ...vagueBody, context: { canWait: false } }), urgentChoice, '处境重跑逐字段一致');
+  const urgentCapped = chooseAction({ ...vagueBody,
+    request: { id: 'g4', requested: 1 }, constraints: { bearingCap: 0.3 }, context: { canWait: false } });
+  assert.ok(urgentCapped.allowedIntensity <= 0.3, '着急也不越过物理上限');
+  assert.equal(urgentCapped.decision, 'reduce');
+
+  const injury = chooseAction({
+    request: { id: 'g2', requested: 1 },
+    sensations: { pain: S(80, 0.9, 0.05) },
+    constraints: { bearingCap: 0.4 }, context: { canWait: false },
+  });
+  near(injury.allowedIntensity, 0.4 * (1 - 0.25 * 0.05), '能力封顶后疼痛 level 不再扣，只留不确定折减');
+  const painReason = injury.reasons.find((r) => r.factor === '感受:pain');
+  assert.equal(painReason.hazard, 0, '疼痛水平不重复扣能力');
+  assert.equal(painReason.coveredByCap, true);
+  const bare = chooseAction({ request: { id: 'g3', requested: 1 },
+    sensations: { heat: S(80, 0.9, 0.05) }, constraints: {}, context: { canWait: false } });
+  assert.ok(bare.allowedIntensity < 0.9, '无能力上限时感受水平仍按估计扣');
+  console.log(`[7] 处境与不重复扣：可等 ${waitChoice.decision}(${F(waitChoice.allowedIntensity)}) → `
+    + `着急 ${urgentChoice.decision}(${F(urgentChoice.allowedIntensity)})/urgency ${urgencyChoice.decision}(${F(urgencyChoice.allowedIntensity)})；`
+    + `着急承重封顶 ${F(urgentCapped.allowedIntensity)}；`
+    + `有承重上限疼痛 ${F(injury.allowedIntensity)} vs 无上限热 ${F(bare.allowedIntensity)}：通过`);
+
   // ===========================================================================
   // 输出：真运行读数（由模型算出，不是写死曲线）
   // ===========================================================================
@@ -346,5 +420,12 @@ if (import.meta.main) {
     + `休息 120h 承重 ${F(healed.bearingCap)} → 允许 ${F(after.allowedIntensity)}`);
   console.log(`  完成 1 次耗能 ${F(once.ledger.spent)}，重复/失败/冲突后 ${F(dup.ledger.spent)}/${F(fail.ledger.spent)}/${F(conflict.ledger.spent)}；`
     + `拒绝 ${conflict.ledger.rejected.length} 条；回写位移 ${walked.distance} m / 耗能 ${walked.spent}`);
+
+  console.log('\n--- 7 可选处境 canWait/urgency（同一身体）---');
+  for (const [name, r] of [['可等', waitChoice], ['着急', urgentChoice], ['urgency=0.8', urgencyChoice], ['着急+承重', urgentCapped]]) {
+    console.log(`  ${name.padEnd(12)} ${r.decision.padEnd(6)} 请求 ${F(r.requested, 2)} → 允许 ${F(r.allowedIntensity)}  ${explain(r.reasons)}`);
+  }
+  console.log(`  感受水平不重复扣能力：有承重上限疼痛 → ${F(injury.allowedIntensity)}（hazard=0，只留不确定）；`
+    + `无上限热 → ${F(bare.allowedIntensity)}（仍按估计扣）`);
   console.log('所有系数与读数均为合成设计假设，无运行时/临床含义；未与真实模拟联验，未接线上。');
 }

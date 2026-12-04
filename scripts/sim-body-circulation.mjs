@@ -61,6 +61,7 @@ export function simulate({
   activityOf = activityAt, postureOf = postureAt,
   standAt = STAND_AT, sitAt = SIT_AT, dayMode = false,
   volumeScale = from?.volumeScale ?? 1,
+  exerciseResponse = from?.exerciseResponse ?? null,
 } = {}) {
   // 体积代理：只缩放两池总量与回流目标，反射/分区系数一律不动。
   const vs = clamp(Number.isFinite(volumeScale) ? volumeScale : 1, P.VOL_SCALE_MIN, P.VOL_SCALE_MAX);
@@ -71,6 +72,12 @@ export function simulate({
   let lowSec = from ? from.lowSec : 0;
   let goodSec = from ? from.goodSec : 0;
   let dizzy = from ? from.dizzy : false;
+  let exerciseHr = from?.exerciseHr ?? 0;
+  if (exerciseResponse) {
+    assert.ok(Number.isFinite(exerciseResponse.gain) && exerciseResponse.gain >= 0);
+    assert.ok([exerciseResponse.riseSeconds, exerciseResponse.fallSeconds]
+      .every((value) => Number.isFinite(value) && value > 0));
+  }
   const rows = [];
   const t0 = from ? from.t : 0;
 
@@ -94,7 +101,14 @@ export function simulate({
 
     // 2–3. 泵与血管（当秒用上一秒的 drive，滞后就在这里）
     const sv = clamp(P.SV_PER_ML * central, 0, P.SV_MAX);
-    const hr = clamp(P.HR0 + drive * P.HR_GAIN + activity * P.ACTIVITY_HR, P.HR_MIN, P.HR_MAX);
+    if (exerciseResponse) {
+      const target = activity * exerciseResponse.gain;
+      const tau = target > exerciseHr ? exerciseResponse.riseSeconds : exerciseResponse.fallSeconds;
+      exerciseHr += (target - exerciseHr) * -Math.expm1(-1 / tau);
+    } else {
+      exerciseHr = activity * P.ACTIVITY_HR;
+    }
+    const hr = clamp(P.HR0 + drive * P.HR_GAIN + exerciseHr, P.HR_MIN, P.HR_MAX);
     const co = hr * sv / 1000;
     const tone = clamp(1 + drive * P.TONE_GAIN - activity * P.ACTIVITY_VASODIL, P.TONE_MIN, P.TONE_MAX);
     const tpr = P.TPR0 * tone;
@@ -129,13 +143,13 @@ export function simulate({
     if (dizzy && goodSec >= P.DIZZY_OFF) dizzy = false;
 
     rows.push({
-      t, posture, activity, central, peripheral, sv, hr, tone, co, tpr, map, drive,
+      t, posture, activity, central, peripheral, sv, hr, exerciseHr, tone, co, tpr, map, drive,
       brainFlow, brainO2, total, heartFlow, muscleDemand, muscleFlow, remaining, otherFlow,
       renalFlow, renalPerfusion,
       spo2: P.SPO2, low, dizzy,
     });
   }
-  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs } };
+  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs, exerciseHr, exerciseResponse } };
 }
 
 

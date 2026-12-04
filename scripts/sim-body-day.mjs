@@ -3,6 +3,8 @@
 // 禁止伪称全身联通；此处只证明「已验收的流量与状态从检查点接到同一份快照」。
 // 跑法：node scripts/sim-body-day.mjs
 import assert from 'node:assert/strict';
+import { run as runLongitudinal, makeFacts as longitudinalFixture } from './sim-body-longitudinal.mjs';
+import { senseBody } from './sim-body-sensation.mjs';
 import { chooseAction, recordOutcome, emptyLedger as emptyChoiceLedger } from './sim-body-choice.mjs';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
@@ -168,6 +170,7 @@ function initialBody() {
     },
     sleepPhase: { S: 0.8, phaseOffset: 0, fatigue: 0.3, at: null },
     immune: { course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] },
+    sensation: null,
     lastTrainingDose: 0,
     ankle: { injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
       bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] },
@@ -343,14 +346,29 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
     serotoninDip: rp.serotoninDip,
     bbtShift: rp.bbtShift,
   };
+  b.sensation = senseBody(b.sensation, {
+    heat: clamp((b.readouts.coreTemp - 37.2) * 50, 0, 100),
+    thirst: b.readouts.perceivedThirst == null ? null : b.readouts.perceivedThirst * 100,
+    fatigue: snap.fatigue * 100,
+    pain: b.ankle.injuryId ? b.ankle.pain * 100 : null,
+    hunger: b.readouts.perceivedHunger,
+    dyspnea: lastResp.breathlessness,
+  }, 1);
   return thermalRow.sec;
 }
 
-function initialSnapshot() {
+// 接收先前日界长时状态。保留跨天限制，不把日尺度指数写进克数或体液库存。
+function initialSnapshot(history = null) {
   const energy = {
     ...glucoseNewState(),
     totals: { mealIn: 0, liverOut: 0, storage: 0, utilization: 0 },
   };
+  const body = initialBody();
+  if (history !== null) {
+    assert.ok(Number.isInteger(history.day) && history.day >= 0, '长时状态须来自已完成的日界');
+    Object.assign(body.adaptation, { age: history.age, adaptation: history.adaptation, reserve: history.reserve });
+    body.ankle = clone(history.injury);
+  }
   return {
     t: 0,
     facts: [], // 事实全集（回放按 at 排序使用；seq 保留投递序）
@@ -367,7 +385,7 @@ function initialSnapshot() {
     sleep: { state: 'awake', confirmedAt: null, debt: 0.8 },
     pose: { standing: false, changedAt: null, changed: null },
     totals: { sweat: 0, urine: 0, void: 0 },
-    body: initialBody(),
+    body,
     version: 0,
     coverage: {
       integrated: ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实',
@@ -536,16 +554,17 @@ function settleTo(snap, target, opts = {}) {
       const requested = fact.intensity / 2;
       const decision = chooseAction({
         request: { id: fact.id, requested },
-        constraints: { intensityCap: busy ? 0 : requested * physicalCap * adaptCap, blocked: protection?.blocked },
-        sensations: {
-          ...(snap.body.ankle.injuryId && {
-            legPain: { level: snap.body.ankle.pain * 100, confidence: 0.8, uncertainty: 0.15 },
-          }),
-          ...(snap.body.readouts.perceivedThirst != null && context.canWait !== false && {
-            thirst: { level: snap.body.readouts.perceivedThirst * 100, confidence: 0.7, uncertainty: 0.1 },
-          }),
+        constraints: {
+          intensityCap: busy ? 0 : requested * physicalCap * adaptCap,
+          ...(snap.body.ankle.injuryId && { bearingCap: requested * bearing }),
+          blocked: protection?.blocked,
         },
-        context: { protectionTriggered: (protection?.withdrawTriggered || protection?.unobservedAfterWindow) === true, exposed: protection?.exposed },
+        sensations: Object.fromEntries(Object.entries(snap.body.sensation?.sensations ?? {})
+          .filter(([, value]) => !value.unknown && value.level >= 8)),
+        malaise: snap.body.sensation?.malaise.level >= 10 ? snap.body.sensation.malaise : null,
+        context: { canWait: context.canWait, urgency: context.urgency,
+          protectionTriggered: (protection?.withdrawTriggered || protection?.unobservedAfterWindow) === true,
+          exposed: protection?.exposed },
       });
       decisions.push(decision);
       if (!busy && decision.allowedIntensity > 0) voluntary = { fact, decision };
@@ -1156,6 +1175,20 @@ assert.deepEqual(restartedChoice.choices, requestInjured.choices);
 assert.deepEqual(restartedChoice.energy, requestInjured.energy);
 
 console.log(`[行动选择] 同一走路请求，健康 ${requestHealthy.choices.results[request.id].decision}，崴脚 ${requestInjured.choices.results[request.id].decision}；迟到伤情回放结果一致。`);
+const vagueInput = { heat: 21, thirst: 24, fatigue: 10, pain: null, hunger: 24, dyspnea: 14 };
+const vagueChoices = [false, true].map((canWait) => {
+  const snap = initialSnapshot();
+  snap.body.sensation = senseBody(null, vagueInput, 45);
+  ingest(snap, F('same-body', K.REQUEST, 1, { action: '走路', intensity: 1, context: { canWait } }));
+  settleTo(snap, 1);
+  assert.equal(snap.facts.length, 1, '内感受与动作选择不追加确认事实');
+  return snap;
+});
+assert.equal(vagueChoices[1].choices.results['same-body'].decision, 'pause');
+assert.ok(vagueChoices[0].choices.results['same-body'].actualIntensity > 0);
+assert.equal(vagueChoices[1].activity.minutes, 0);
+console.log(`[内感受与处境] 同一份说不清的不适，可等暂停，着急尝试，实际强度 ${vagueChoices[0].activity.minutes.toFixed(3)}。`);
+
 const contactResults = [false, true].map((blocked) => {
   const snap = initialSnapshot();
   ingest(snap, F('hot-cup', K.HEAT_CONTACT, 2, { observedSeconds: 10, blocked }));
@@ -1181,6 +1214,22 @@ assert.equal(afterContact.choices.contact.dose, contactResults[1].dose, '缺观�
 console.log(`[保护反射] 触热脱离 / 受阻剂量 ${contactResults[0].dose} / ${contactResults[1].dose}，两条路径都暂停请求。`);
 
 
+// 同一短时请求消费两份真实纵向模拟结果。日内账从同样的克数/毫升初值启动。
+const longitudinalHistories = [14, 16].map((throughDay) =>
+  runLongitudinal({ facts: longitudinalFixture(), throughDay }));
+const longitudinalDays = longitudinalHistories.map((profile) => {
+  const snap = initialSnapshot(profile);
+  assert.equal(snap.energy.circulation.glucosePool, GLU.B0);
+  assert.equal(snap.fluid.available.water, RENAL_START.water);
+  ingest(snap, F('long-same-request', K.REQUEST, 1, {
+    action: '走路', intensity: 1, context: { canWait: false },
+  }));
+  settleTo(snap, 2);
+  return snap;
+});
+assert.ok(longitudinalDays[1].activity.minutes < longitudinalDays[0].activity.minutes);
+assert.equal(longitudinalDays[1].facts.length, 1, '前一日的损伤影响当前能力，不重复登记今天的伤情事实');
+console.log(`[跨日状态] 同一短时请求消费第 14 / 16 日状态，实际剂量 ${longitudinalDays.map((snap) => snap.activity.minutes.toFixed(3)).join(' / ')}。`);
 const roSnap = initialSnapshot();
 for (const f of FACTS) ingest(roSnap, f);
 let debtAtBed = null;
