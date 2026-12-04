@@ -44,26 +44,32 @@ const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午�
 // 事实：三类确认/消息严格分开；投递序(seq)与发生序(at)分开存放。
 // ---------------------------------------------------------------------------
 const K = {
-  MEAL: '进餐', DRINK: '饮水', ACT: '活动',
+  MEAL: '进餐', DRINK: '饮水', ACT: '活动', POSE: '姿势', ILL: '生病',
   SLEEP: '确认入睡', WAKE: '确认醒来', MSG: '消息', POOP: '排便', VOID: '排尿',
 };
 const F = (id, kind, min, extra = {}) => ({ id, kind, at: min, ...extra });
 const FACTS = [
   F('meal-breakfast', K.MEAL, at(DAY1, '07:30'),
     { hhmm: '07:30', water: 300, carb: 50, protein: 10, fat: 5, res: 12, salt: 5, nitrogen: 8 }),
+  F('rise', K.POSE, at(DAY1, '07:33'), { phase: '起身', posture: '站' }),
+  F('sit-breakfast', K.POSE, at(DAY1, '07:50'), { phase: '坐下', posture: '静坐' }),
   F('stairs-on-1', K.ACT, at(DAY1, '08:00'), { phase: '开始', action: '爬楼', intensity: 2 }),
   F('stairs-off-1', K.ACT, at(DAY1, '08:30'), { phase: '停止', action: '爬楼', intensity: 0 }),
   F('stairs-on-2', K.ACT, at(DAY1, '08:45'), { phase: '开始', action: '爬楼', intensity: 2 }),
   F('stairs-off-2', K.ACT, at(DAY1, '09:15'), { phase: '停止', action: '爬楼', intensity: 0 }),
+  F('sit-after-stairs', K.POSE, at(DAY1, '09:16'), { phase: '坐下', posture: '静坐' }),
   // 发生时刻带 30s：降级为分钟序，并记为模拟缺口。
   F('drink-afternoon', K.DRINK, at(DAY1, '14:00'), { hhmm: '14:00', second: 30, water: 500 }),
   F('walk-on', K.ACT, at(DAY1, '14:30'), { phase: '开始', action: '走路', intensity: 1 }),
   F('walk-off', K.ACT, at(DAY1, '15:30'), { phase: '停止', action: '走路', intensity: 0 }),
+  F('sit-after-walk', K.POSE, at(DAY1, '15:31'), { phase: '坐下', posture: '静坐' }),
   F('poop', K.POOP, at(DAY1, '20:00')),
   F('void', K.VOID, at(DAY1, '20:10'), { fraction: 0.5 }),
+  F('lie', K.POSE, at(DAY1, '23:00'), { phase: '躺下', posture: '躺' }),
   F('sleep', K.SLEEP, at(DAY1, '23:00')),
   F('message-night', K.MSG, at(DAY1, '23:30'), { text: '（合成消息）' }),
   F('wake', K.WAKE, at(DAY2, '07:32')),
+  F('rise-2', K.POSE, at(DAY2, '07:33'), { phase: '起身', posture: '站' }),
 ];
 const lateDrink = F('drink-late', K.DRINK, at(DAY1, '13:00'), { hhmm: '13:00', water: 500 });
 const lateWake = F('wake-late', K.WAKE, at(DAY2, '07:00'));
@@ -150,11 +156,14 @@ function stepBody(snap, t) {
   const b = snap.body;
   const intensity = snap.activity.intensity;
   const act = Math.min(1, intensity / 2);
-  const posture = intensity > 0 ? '走动' : '静坐';
+  const posture = intensity > 0 ? '走动' : (snap.pose.standing ? '站' : '静坐');
+  // 本分钟内的起身：姿势事实的秒级时刻落在本分钟，只在这一分钟触发一次等量转移。
+  const rising = snap.pose.changed && snap.pose.changed.at === t && snap.pose.changed.phase === '起身';
+  const standAt = rising ? (t - 1) * 60 + 1 : 0;
 
   // 循环：本分钟 60 秒，姿势与活动由已结算的实际量决定
   const circ = circSim({
-    from: b.circulation, until: t * 60, standAt: 0, dayMode: true,
+    from: b.circulation, until: t * 60, standAt, dayMode: true,
     activityOf: () => act, postureOf: () => posture,
   });
   b.circulation = circ.state;
@@ -181,8 +190,13 @@ function stepBody(snap, t) {
     state: snap.sleep.state === 'asleep' ? 'sleep' : 'awake',
   }]);
 
-  // 免疫：每小时推进 1 小时（无病程事实时保持健康读数）
-  if (t % 60 === 0) b.immune = runIllness(1, [], b.immune);
+  // 免疫：每小时推进 1 小时；病程事实按 onset 进入 course，缺席时保持健康读数
+  if (t % 60 === 0) {
+    const ill = snap.facts
+      .filter((f) => f.kind === K.ILL && f.at <= t)
+      .map((f) => ({ id: f.id, onset: f.onset }));
+    b.immune = runIllness(1, ill, b.immune);
+  }
   // 适应：入睡时刻推进 1 天长期适应
   if (t === at(DAY1, '23:00')) b.adaptation = adaptRun(b.adaptation, [{ type: 'tick', days: 1 }]);
   // 外观：每 15 分钟投影一次，读体温/交感/汗余额
@@ -230,6 +244,7 @@ function initialSnapshot() {
     activity: { action: null, intensity: 0, minutes: 0, byAction: {} },
     fatigue: 0,
     sleep: { state: 'awake', confirmedAt: null, debt: 0.8 },
+    pose: { standing: false, changedAt: null, changed: null },
     totals: { sweat: 0, urine: 0, void: 0 },
     body: initialBody(),
     version: 0,
@@ -351,6 +366,11 @@ function settleTo(snap, target, opts = {}) {
         }
       } else if (f.kind === K.MSG) {
         // 消息是独立类型：既不确认入睡也不确认醒来，只作为事实留痕。
+      } else if (f.kind === K.POSE) {
+        // 姿势事实：只改当前姿态，起身的秒级转移由 stepBody 在本分钟触发。
+        snap.pose.standing = f.phase === '起身';
+        snap.pose.changedAt = t;
+        snap.pose.changed = { phase: f.phase, at: t, posture: f.posture };
       }
     }
     // 7) 身体读数：循环/呼吸/体温/睡眠相位/免疫/适应/外观（分钟级投影）
@@ -610,6 +630,34 @@ settleTo(roSnap, END, {
 assert.ok(debtAtBed > roSnap.body.sleepPhase.S,
   `夜间睡眠债须下降：入睡 ${debtAtBed.toFixed(4)} → 醒来后 ${roSnap.body.sleepPhase.S.toFixed(4)}`);
 console.log('[测试9] 夜间睡眠债下降：通过');
+
+// ---- 测试 10：姿势事实驱动循环起身路径（等量转移 + 反射代偿） ----
+const poseSnap = initialSnapshot();
+for (const f of FACTS) ingest(poseSnap, f);
+const hrTrack = new Map();
+settleTo(poseSnap, at(DAY1, '07:45'), {
+  onMinute: (s, m) => hrTrack.set(m, s.body.readouts.hr),
+});
+const avgHr = (from, to) => {
+  let sum = 0;
+  for (let m = from; m <= to; m++) sum += hrTrack.get(m);
+  return sum / (to - from + 1);
+};
+const riseAt = at(DAY1, '07:33');
+assert.ok(avgHr(riseAt, riseAt + 4) > avgHr(riseAt - 5, riseAt - 1),
+  `起身后反射代偿须让心率上升：起身前 ${avgHr(riseAt - 5, riseAt - 1).toFixed(2)} → 起身后 ${avgHr(riseAt, riseAt + 4).toFixed(2)}`);
+console.log('[测试10] 姿势事实驱动起身：通过');
+
+// ---- 测试 11：病程事实驱动免疫读数（没有病程事实时保持健康） ----
+const illSnap = initialSnapshot();
+for (const f of FACTS) ingest(illSnap, f);
+ingest(illSnap, F('fever-onset', K.ILL, at(DAY1, '18:00'), { onset: 0.9 }));
+settleTo(illSnap, at(DAY1, '21:00'));
+assert.equal(baseSnap.body.immune.course, 0, '健康日无病程读数');
+assert.ok(illSnap.body.immune.course > 0.5, `病程读数须进入 course：${illSnap.body.immune.course.toFixed(3)}`);
+assert.ok(illSnap.body.immune.tempTarget > 37.5, `设定点须上调：${illSnap.body.immune.tempTarget.toFixed(2)}`);
+assert.ok(illSnap.body.immune.appetite < 0.9, `食欲须下降：${illSnap.body.immune.appetite.toFixed(2)}`);
+console.log('[测试11] 病程事实驱动免疫读数：通过');
 
 // ---------------------------------------------------------------------------
 // 输出

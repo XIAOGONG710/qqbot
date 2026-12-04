@@ -34,6 +34,7 @@ export function runIllness(hours, events, init) {
     if (s.seen.includes(e.id)) continue;
     s.seen.push(e.id);
     s.energy = clamp(s.energy + (e.gain ?? 0) - (e.cost ?? 0), 0, 1);
+    if (e.onset != null) s.course = clamp(e.onset, 0, 1);
   }
   for (let h = 0; h < hours; h++) {
     const course = s.course * Math.exp(-1 / P.COURSE_TAU);
