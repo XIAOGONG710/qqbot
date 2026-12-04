@@ -212,6 +212,10 @@ function stepBody(snap, t) {
 
   const lastCirc = circ.rows[circ.rows.length - 1];
   const lastResp = resp.rows[resp.rows.length - 1];
+  if (t % 60 === 0) {
+    // 循环→泌尿：动脉血 pH 读数（慢变量），每小时喂给肾账
+    snap.fluid = renalApply(snap.fluid, { id: `bloodph-${t}`, kind: 'bloodPh', ph: lastResp.pH });
+  }
   b.readouts = {
     hr: lastCirc.hr,
     map: lastCirc.map,
@@ -225,6 +229,7 @@ function stepBody(snap, t) {
     immuneCourse: b.immune.course,
     adaptation: b.adaptation.adaptation,
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
+    bloodPh: snap.fluid.compensationPh,
   };
 }
 
@@ -669,6 +674,14 @@ assert.equal(baseSnap.fluid.external.meal.salt, 5, '餐盐须如实记入外部�
 assert.ok(baseSnap.fluid.gi.salt < 5, `餐盐须从胃肠吸收：${baseSnap.fluid.gi.salt}`);
 renalValidate(baseSnap.fluid);
 console.log('[测试12] 餐盐随吸收交接：通过');
+
+// ---- 测试 13：循环→泌尿血 pH 慢变量（读数进肾账，生理区间） ----
+assert.ok(
+  baseSnap.fluid.compensationPh >= 7.35 && baseSnap.fluid.compensationPh <= 7.45,
+  `血 pH 须在生理区间：${baseSnap.fluid.compensationPh}`,
+);
+assert.equal(baseSnap.body.readouts.bloodPh, baseSnap.fluid.compensationPh, '读数与肾账一致');
+console.log('[测试13] 血 pH 慢变量进入肾账：通过');
 
 // ---------------------------------------------------------------------------
 // 输出

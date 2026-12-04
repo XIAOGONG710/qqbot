@@ -57,6 +57,7 @@ export function initial() {
       void: vec(),
     },
     sources: { buffer: 0 }, // 净排酸对应的新增缓冲
+    compensationPh: 7.4, // 动脉血 pH 读数（循环→泌尿），慢变量，只供下游读
     toBladder: vec(), // 累计进膀胱（肾产尿 + 净排酸新增酸）
     applied: [],
   };
@@ -199,6 +200,11 @@ export function applyEvent(state, event) {
       next.bladder.acid += event.acid;
       next.available.buffer += event.newBuffer;
       next.toBladder.acid += event.acid;
+      break;
+    }
+    case 'bloodPh': {
+      assert.ok(Number.isFinite(event.ph), '血 pH 必须是数');
+      next.compensationPh = Math.max(7.0, Math.min(7.8, event.ph));
       break;
     }
     case 'void': {
