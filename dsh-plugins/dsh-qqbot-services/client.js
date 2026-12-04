@@ -671,7 +671,7 @@ window.__ModuleLoader__.load({
         setNotice('')
         setGraph(null)
         try {
-          const response = await fetch(`${api}/memory/search?q=${encodeURIComponent(q)}&page=${nextPage}&limit=8`)
+          const response = await fetch(`${api}/memory/search?q=${encodeURIComponent(q)}&page=${nextPage}`)
           const outcome = await response.json()
           if (!response.ok) throw Error('request')
           setResult(outcome)
@@ -747,7 +747,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         let alive = true
-        const query = new URLSearchParams({ source, page: String(page), limit: '20' })
+        const query = new URLSearchParams({ source, page: String(page) })
         for (const event of events) query.append('event', event)
         fetch(`${api}/logs/list?${query}`)
           .then(response => response.ok ? response.json() : Promise.reject(Error('read')))

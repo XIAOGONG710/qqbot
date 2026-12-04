@@ -35,9 +35,11 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { activeKoishiPlugin } from './chat.js'
 import { runPanelJob, sharedJob } from './panel-jobs.js'
+import { PANEL_PARAMS } from './panel-params.mjs'
 import { DEFAULT_TIME_ZONE, shiftDay, validTimeZone, zoned } from './panel-time.js'
 
-const METRICS_TTL_MS = 10 * 60_000
+// 几分钟内不重算：面板展示参数表（panel-params.mjs，QQBOT_PANEL_PARAMS；默认就是原来的 10 分钟）
+const METRICS_TTL_MS = PANEL_PARAMS.metricsTtlMs
 const IDENT = /^[A-Za-z0-9_.:/-]{1,60}$/
 const ident = value => typeof value === 'string' && IDENT.test(value) ? value : '?'
 const MODE = /^[A-Za-z]{1,24}$/

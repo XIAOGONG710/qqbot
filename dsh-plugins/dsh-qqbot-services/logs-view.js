@@ -6,13 +6,15 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { PANEL_PARAMS } from './panel-params.mjs'
 
 /** 只认这两个文件；新来源要显式加在这里 */
 export const LOG_SOURCES = {
   operations: { label: '运维事件', file: 'runtime/services-watchdog.log', home: false },
   recall: { label: '召回诊断', file: '.dsh/linmengyao-memory.log', home: true },
 }
-export const LOG_LIMIT = 20
+// 默认一页几条：面板展示参数表（panel-params.mjs，QQBOT_PANEL_PARAMS；默认就是原来的 20）；每页上限 MAX_LIMIT 是保护，不进表
+export const LOG_LIMIT = PANEL_PARAMS.logPageSize
 const MAX_LIMIT = 50
 const MAX_PAGE = 50
 const EXPORT_MAX = 500

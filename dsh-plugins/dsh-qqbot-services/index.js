@@ -21,6 +21,7 @@ import { createLogsView, summarizeRecallLog, summarizeWatchdog } from './logs-vi
 import { createRestoreStages } from '../../scripts/restore-stages.mjs'
 import { nodeCommand } from './node-run.js'
 import { failedStatus } from './status-fallback.js'
+import { PANEL_PARAMS_RESULT, panelParamsLogLine } from './panel-params.mjs'
 import { localStatus, mergeStatus } from './local-status.js'
 import { createProjectPanels } from './project-panels.js'
 import { createOffThreadHerState } from './her-state.js'
@@ -543,6 +544,8 @@ export function apply(ctx, config = {}) {
   // 补回预算调过或文件不对时，在面板的探测日志里记一行（全部默认不记）
   const catchUp = catchUpLine()
   if (catchUp) noteProbe(catchUp)
+  const panelParams = panelParamsLogLine(PANEL_PARAMS_RESULT)
+  if (panelParams) noteProbe(panelParams)
   let detailed = null
   let detailedAt = 0
   let probing = false

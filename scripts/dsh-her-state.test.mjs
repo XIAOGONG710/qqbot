@@ -246,6 +246,10 @@ test('B 层她的一天：按她的一天（02:00 起）分组，用状态行的
     // 没有 owner：谁的约都只说「约了人」
     const anonymous = createHerState({ root: env.root, soulDir: env.soul, readConfig: () => ({ plugins: { qqbot: {} } }), now: () => NIGHT })
     assert.ok((await anonymous.herDay()).events.filter(event => event.kind === 'meet').every(event => event.summary === '在外面，约了人'))
+    // 面板展示参数（硬编码改造第八批第二步）：只列最近 1 天、摘要 20 个字以内；列哪几件、怎么说不变
+    const narrow = await make(env, { display: { herDaysListed: 1, herDayEvents: 80, herSummaryChars: 20 } }).herDay()
+    assert.deepEqual(narrow.days, [{ date: '2026-11-25', count: 6 }])
+    assert.deepEqual(narrow.events, night.events)
   } finally { env.cleanup() }
 })
 

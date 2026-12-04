@@ -51,16 +51,15 @@ import { pathToFileURL } from 'node:url'
 import { activeKoishiPlugin, configuredManualOwner } from './chat.js'
 import { HER_DAY_START_HOUR, herDayOf, validTimeZone, zoned } from './panel-time.js'
 import { runPanelJob, sharedJob } from './panel-jobs.js'
+import { PANEL_PARAMS } from './panel-params.mjs'
 
 export { HER_DAY_START_HOUR, herDayOf }
 
 const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]']
 const COMMON_BANK = /^([a-zA-Z0-9_-]{1,80})-common$/
 const DAY = /^\d{4}-\d{2}-\d{2}$/
-/** 一天最多给多少件；days 往回列多少个有事的日子 */
-const DAY_EVENTS_MAX = 80
-const DAYS_LISTED = 14
-const SUMMARY_MAX = 60
+// 列几天、一天列几件、摘要几个字、几秒内不重算：面板展示参数表（panel-params.mjs，QQBOT_PANEL_PARAMS；默认就是原来的 14 / 80 / 60 / 5 秒），
+// 前三个从 createHerState 的 display 选项读（默认 PANEL_PARAMS）
 /** 文件大小上限：超了当读不了，不把大文件读进面板进程 */
 const SMALL = 2_000_000
 const LARGE = 32_000_000
@@ -136,8 +135,9 @@ export function herStateConfig(config) {
  * @param {typeof fetch} [options.fetcher]
  * @param {() => Date} [options.now]
  * @param {number} [options.timeoutMs] 每个 Hindsight 请求的超时
+ * @param {Pick<typeof PANEL_PARAMS, 'herDaysListed' | 'herDayEvents' | 'herSummaryChars'>} [options.display] 展示参数（测试用；默认面板展示参数表）
  */
-export function createHerState({ root, readConfig, dataDir, soulDir, hindsightUrl, fetcher = fetch, now = () => new Date(), timeoutMs = 3000 }) {
+export function createHerState({ root, readConfig, dataDir, soulDir, hindsightUrl, fetcher = fetch, now = () => new Date(), timeoutMs = 3000, display = PANEL_PARAMS }) {
   const load = file => import(pathToFileURL(join(root, file)).href)
   const soul = () => resolve(soulDir || process.env.QQBOT_SOUL_DIR || join(homedir(), '.dsh', 'linmengyao'))
 
@@ -388,13 +388,13 @@ export function createHerState({ root, readConfig, dataDir, soulDir, hindsightUr
       const items = lived.filter(event => event.day === day)
         .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt))
         .flatMap(event => {
-          const summary = clean(summarize(event, owner, typedOccupation), SUMMARY_MAX)
+          const summary = clean(summarize(event, owner, typedOccupation), display.herSummaryChars)
           return summary ? [{ time: zoned(new Date(event.startedAt), ctx.timeZone).time, kind: event.kind, summary }] : []
         })
-        .slice(0, DAY_EVENTS_MAX)
+        .slice(0, display.herDayEvents)
       const counts = new Map()
       for (const event of lived) if (summarize(event, owner, typedOccupation)) counts.set(event.day, (counts.get(event.day) ?? 0) + 1)
-      const days = [...counts].sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0)).slice(0, DAYS_LISTED).map(([d, n]) => ({ date: d, count: n }))
+      const days = [...counts].sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0)).slice(0, display.herDaysListed).map(([d, n]) => ({ date: d, count: n }))
       return { date: day, today, events: items, days }
     },
   }
@@ -466,7 +466,7 @@ function summarize(event, owner, typedOccupation) {
 }
 
 const SECTIONS = ['memory', 'emotion', 'life', 'qq', 'day']
-const HER_TTL_MS = 5_000
+const HER_TTL_MS = PANEL_PARAMS.herStateTtlMs
 
 /**
  * createHerState 的子进程版：方法名、返回值一样；没有 qqbot 插件块时直接回 null，不起子进程。

@@ -470,7 +470,7 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 
 ### 第一步完成记录（2026-12-04，Claude）：补回预算表，手机 PWA 的协议常数和本地默认值分开
 
-这一模块也没有「交给她判断」的部分，只做「统一跨端可调的补回预算；桌面和手机本地默认值与共享协议分开」。面板展示窗口留到第二步。
+这一模块也没有「交给她判断」的部分，只做「统一跨端可调的补回预算；桌面和手机本地默认值与共享协议分开」。面板展示窗口在第二步。
 
 **盘点**：
 
@@ -507,9 +507,32 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 - 原有的切号、断线续读、重复页测试（`dsh-qq-chat.test.mjs`、`backfill.test.ts`、`e2e.test.ts`）照旧通过。
 - 汇总：`test:scripts` 270 过 0 失败；`chat-bridge` 90 过；`mobile-companion-app` 15 过；`npm run typecheck` 通过。bot 全量结果见提交说明。
 
-### 第二步（待做）：面板展示窗口
+### 第二步完成记录（2026-12-04，Claude）：面板展示参数表
 
-面板「她这几天」列几天（`her-state.js` DAYS_LISTED 14）、一天最多列几件事（DAY_EVENTS_MAX 80）、日志页默认几条（`logs-view.js` LOG_LIMIT 20）、公开记忆一页几条（`public-memory.js` PAGE_LIMIT 8）、几处缓存多久（HER_TTL_MS 5 秒、METRICS_TTL_MS 10 分钟、public-memory CACHE_MS 30 秒）。这些是桌面面板自己的本地默认值，计划放进面板自己的一张表（不和 QQ 共用）；各处的硬上限（MAX_LIMIT、MAX_PAGE、字节上限）留在程序。
+**盘点**（`dsh-plugins/dsh-qqbot-services/`）：
+
+| 写死的数 | 原来在哪 | 这一步 |
+| --- | --- | --- |
+| 「她这几天」列 14 天、一天最多列 80 件、每件摘要 60 字、5 秒内不重起子进程 | `her-state.js` DAYS_LISTED / DAY_EVENTS_MAX / SUMMARY_MAX / HER_TTL_MS | 进表 |
+| 日志页默认一页 20 条 | `logs-view.js` LOG_LIMIT，**页面 `client.js` 又写死请求 `limit: '20'`** | 进表；页面不再传，由服务端按表给 |
+| 公开记忆默认一页 8 条、搜过的结果留 30 秒 | `public-memory.js` PAGE_LIMIT / CACHE_MS，**页面又写死 `&limit=8`** | 进表；页面不再传 |
+| 项目指标和清单 10 分钟内不重算 | `project-panels.js` METRICS_TTL_MS | 进表 |
+| 每页最多几条、最多翻几页、导出最多几条、读文件的字节上限、正文和实体截断、缓存几项、子进程超时和并发、配置备份留几份 | 各文件 | **不进表**：是保护 |
+| 她的一天从凌晨 2 点算起 | `panel-time.js` HER_DAY_START_HOUR | **不进表**：和 QQ 那边是同一个事实，不是面板的显示偏好 |
+| 面板时区 | Koishi 配置里 qqbot 插件块的 `timeZone` | 本来就是配置 |
+
+**怎么调**：`QQBOT_PANEL_PARAMS` 指向 JSON 文件，只写要改的键（`panel-params.mjs`，8 个键，每个写了原来在哪、是什么、允许范围；两个页大小的上限就是对应的每页上限 50 / 12）。只有 DSH 面板和它起的子进程读（子进程照原样带环境变量），不和 QQ、手机共用，所以没进 `ENV_SETTINGS`（那张表登记的是 bot 源码里读的变量）。严格：读不了、不是对象、不认识的键（含 `__proto__`）、不是整数、超范围，有一样就整个不用、全部默认；调过或文件不对时在 `runtime/log/panel-probe.log` 记一行，全部默认不记。
+
+**默认时和原来一样**：页面不传 `limit` 时服务端给的就是原来页面写死的那个数（日志 20、公开记忆 8），翻页按服务端回的 `limit` 算，原来就是这样。
+
+**验收**：
+- `scripts/dsh-panel-params.test.mjs`（19 项）：
+  - 默认值和改造前逐个相同；不设变量时就用默认值、不记日志。
+  - 原处和页面不再留写死的数；每页上限还在程序里，表的上限不超过它。
+  - 严格解析：8 种不认的情况，加读文件和日志行。
+  - 另开进程设变量：不设时日志页 20 条、公开记忆 8 条；设对了时页面不传 `limit` 就按新数给；写错一个键全部默认。
+- `scripts/dsh-her-state.test.mjs` 加一段：只列 1 天时日子列表只剩最近那天，列哪几件、怎么说不变。
+- 汇总：`test:scripts` 289 过 0 失败；`npm run typecheck` 通过。
 
 ## 全部模块清单
 
@@ -526,7 +549,7 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 | 视觉、语音、唱歌 | 预算、声音、片段长度可配。由她判断是否需要看、听或调用工具，以及结果怎么说。 | 文件大小硬上限、能力限制、照片审核和出站留在程序。验证超出上限、模型超时或未获审核无越权输出。入口见 `vision/media.ts`、`ai-photo-quality.ts`、`voice-out.ts`、`voice/sing.ts`。 |
 | B 站与其他公开平台 | 兴趣主题、可用语言、轮询和普通频率可配；由她选择候选素材与草稿内容。 | 账号授权、平台协议、公开发布审批和审计由程序控制。验证合成草稿不触发实际发布。入口见 `bilibili-feed.ts`、`bilibili-comment.ts`、`bilibili-replies.ts`、`external-drafts.ts`。 |
 | Koishi、设备与常驻 | 部署路径、profile、端口、可调资源预算归配置；由她拆分获准任务并选择可用工具。遵循现有指令收敛。 | 主人校验、转发文本无指令权限、设备审批、任务 ID、回执检查留在程序。验证断线、丢回执、重复派发和未经授权零调用。入口见 `instruction-source.ts`、`device-actions.ts`、`her-resident.mjs`。 |
-| DSH 桌面、QQ 桥接与手机（第八批第一步做了补回预算表和 PWA 协议常数，见上） | 统一跨端可调的补回预算，地址、面板展示窗口放配置。桌面和手机本地默认值与共享协议分开。 | 配对、防重放、消息和媒体上限、账号及会话游标、取消后零出站留在程序。验证多页断线补回、切号和重复帧。入口见 `dsh-qqbot-services/chat.js`、`memory/backfill.ts`、`chat-bridge`、`mobile-companion`。 |
+| DSH 桌面、QQ 桥接与手机（第八批做了补回预算表、PWA 协议常数和面板展示参数表，见上） | 统一跨端可调的补回预算，地址、面板展示窗口放配置。桌面和手机本地默认值与共享协议分开。 | 配对、防重放、消息和媒体上限、账号及会话游标、取消后零出站留在程序。验证多页断线补回、切号和重复帧。入口见 `dsh-qqbot-services/chat.js`、`memory/backfill.ts`、`chat-bridge`、`mobile-companion`。 |
 | 观察、隐私与质量（K） | 把软风格检查和事实、能力越界从配置与报告里分清。口气建议可调，具体表达由她选。 | 保留审计字段白名单、隐私过滤、拦截原因、确认回执。检查日志与导出没有合成私聊标记和账号，出口不通过时零真实出站。入口见 `decision-audit.ts`、`exit-check.ts`。 |
 | 运维、备份与恢复（第七批做了运维参数表，见上） | 服务地址、备份时点、告警接收位置和重启预算归配置。 | 保留启动锁、哈希校验、隔离恢复、符号链接和路径边界、禁止覆写。用临时数据和隔离进程验，不读写生产状态。入口见 `services-watchdog.mjs`、`backup-integrity.mjs`、`restore-drill-state.mjs`。 |
 

@@ -5,16 +5,17 @@
 // 返回给页面的是投影，不是 Hindsight 的原始响应——原始字段、错误正文、库名都不外传。
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { PANEL_PARAMS } from './panel-params.mjs'
 import { activeKoishiPlugin, configuredManualOwner } from './chat.js'
 
 const BANK = /^[a-zA-Z0-9_-]{1,80}-common$/
 const LOOPBACK = ['127.0.0.1', 'localhost', '[::1]']
-/** 一页默认几条；最多留 60 条（每页 12 条时 5 页），面板不用翻完整个库 */
-export const PAGE_LIMIT = 8
+/** 一页默认几条、搜过的留多久：面板展示参数表（panel-params.mjs，QQBOT_PANEL_PARAMS；默认就是原来的 8 条、30 秒）。最多留 60 条（每页 12 条时 5 页），面板不用翻完整个库 */
+export const PAGE_LIMIT = PANEL_PARAMS.memoryPageSize
 const MAX_LIMIT = 12
 const MAX_PAGE = 5
 const MAX_ITEMS = MAX_LIMIT * MAX_PAGE
-const CACHE_MS = 30_000
+const CACHE_MS = PANEL_PARAMS.memoryCacheMs
 const CACHE_SIZE = 8
 const TEXT_MAX = 320
 const ENTITY_MAX = 6
