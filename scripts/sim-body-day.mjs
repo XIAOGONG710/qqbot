@@ -20,6 +20,9 @@ import {
 } from './sim-body-glucose.mjs';
 import { simulate as circSim } from './sim-body-circulation.mjs';
 import { simulate as respSim } from './sim-body-respiration.mjs';
+import {
+  initial as reproductiveInitial, advance as reproductiveAdvance, readouts as reproductiveReadouts,
+} from './sim-body-reproductive.mjs';
 import { simulate as thermSim, emptyLedger, P as THERM } from './sim-body-thermal-motion.mjs';
 import { advanceS } from './sim-body-sleep-phase.mjs';
 import { runIllness } from './sim-body-recovery.mjs';
@@ -157,6 +160,7 @@ function initialBody() {
     sensory: { appearance: null },
     endocrine: endocrineInitial(),
     neural: neuralInitial(),
+    reproductive: reproductiveInitial(0, -1),
     readouts: {},
   };
 }
@@ -251,6 +255,8 @@ function stepBody(snap, t) {
   }
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
+  if (t % 1440 === 0) b.reproductive = reproductiveAdvance(b.reproductive, t * 60000, {});
+  const rp = reproductiveReadouts(b.reproductive);
 
   b.readouts = {
     cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
@@ -273,6 +279,11 @@ function stepBody(snap, t) {
     cortisol: er.cortisol,
     arousal: nr.arousal,
     sleepDebtNeural: nr.sleepDebt,
+    cycleDay: rp.cycleDay,
+    cyclePhase: rp.phase,
+    dysmenorrheaPain: rp.dysmenorrheaPain,
+    serotoninDip: rp.serotoninDip,
+    bbtShift: rp.bbtShift,
   };
 }
 
@@ -785,6 +796,17 @@ assert.ok(erAt.get(1920).sleepPhaseS < erAt.get(1380).sleepPhaseS,
   `睡眠相位 S 同期同向下降：${erAt.get(1380).sleepPhaseS.toFixed(4)} → ${erAt.get(1920).sleepPhaseS.toFixed(4)}`);
 console.log('[测试14] 内分泌/神经接入全天（餐后胰岛素、夜间皮质醇、觉醒度区间、睡眠债同向）：通过');
 
+// ---- 测试 15（新增）：生殖系统按天进快照 ----
+const repro = baseSnap.body.reproductive;
+assert.equal(repro.cycleDay, 2, `全天跨两天，周期应到第 2 天：${repro.cycleDay}`);
+assert.equal(repro.phase, 'menstrual', '前两天都在月经期');
+assert.ok(repro.dysmenorrheaPain > 50, `经期第 2 天痛经应在 50 以上：${repro.dysmenorrheaPain}`);
+assert.equal(baseSnap.body.readouts.dysmenorrheaPain, repro.dysmenorrheaPain, '读数与生殖状态一致');
+assert.ok(!('estrogen_level' in repro), '生殖不写雌激素真值');
+assert.ok(!('progesterone_level' in repro), '生殖不写孕酮真值');
+assert.equal(repro.flags.pendingSignals.length, 4, '四条暂挂信号都在');
+console.log('[测试15] 生殖系统按天进快照（周期第 2 天、痛经 >50、无激素真值、四条暂挂）：通过');
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -797,6 +819,7 @@ console.log(`  睡眠：确认入睡 t=${at(DAY1, '23:00')} → 消息不改状�
 const ro = baseSnap.body.readouts;
 console.log(`  身体读数：心率 ${ro.hr.toFixed(1)} bpm，平均动脉压 ${ro.map.toFixed(1)} mmHg，血氧 ${ro.spo2.toFixed(1)}%，核心温 ${ro.coreTemp.toFixed(2)} °C，睡眠债 ${ro.sleepDebt.toFixed(4)}，免疫病程 ${ro.immuneCourse}，适应 ${ro.adaptation.toFixed(4)}`);
 console.log(`  静脉血气：PvO2 ${ro.venousPo2.toFixed(1)} mmHg，SvO2 ${ro.venousSo2.toFixed(1)}%`);
+console.log(`  生殖读数：周期第 ${ro.cycleDay} 天（${ro.cyclePhase}），痛经 ${ro.dysmenorrheaPain.toFixed(1)}/100，血清素下落 ${ro.serotoninDip.toFixed(2)}，体温偏移 +${ro.bbtShift.toFixed(2)} °C`);
 console.log(`  内分泌/神经读数：胰岛素 ${ro.insulin.toFixed(1)} mU/L，皮质醇 ${ro.cortisol.toFixed(1)} nmol/L，觉醒度 ${ro.arousal.toFixed(3)}，神经睡眠债 ${ro.sleepDebtNeural.toFixed(4)}（合成量）`);
 console.log(`  公开快照：基线 v${state.public.version} → 迟到更正 v${lateState.public.version}；回放中草稿作废后旧版始终可读`);
 console.log(`  缺口 ${baseSnap.gaps.length} 条：${baseSnap.gaps.map((g) => g.note).join('；')}`);
