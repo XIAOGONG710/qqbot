@@ -7,7 +7,7 @@
 // 跑法：node scripts/sim-body-thermal-motion.mjs
 import assert from 'node:assert/strict';
 
-const P = Object.freeze({
+export const P = Object.freeze({
   C_CORE: 40, C_SKIN: 10, T_CORE0: 37, T_SKIN0: 33,
   BLOOD_COND: 0.5, COLD_VASO: 0.4,          // 冷皮肤抑制皮肤血流（血管收缩）
   SHIVER_ON: 31, SHIVER_OFF: 31.8,          // 发抖滞回阈值（皮肤温度 °C）
@@ -19,6 +19,7 @@ const P = Object.freeze({
   WALK: 0.5, CLIMB: 1, STEP: 1, ACT_HEAT: 4, FUEL_ACT: 0.2,
   FATIGUE_UP: 0.015, FATIGUE_DOWN: 0.006,
   HEAT_LIMIT: 39.5, HEAT_MARGIN: 0.8,
+  DAY_TAU: 30, DAY_EFFORT_HEAT: 0.6, // 日尺度（dayMode）稳态趋近的时间常数（分钟）与活动升温幅度
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
@@ -43,7 +44,7 @@ export function applyMove(ledger, ev) {
   };
 }
 
-export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, from = null } = {}) {
+export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, from = null, dayMode = false } = {}) {
   const vent = (ph) => (ventilation === null ? (ph.wind ?? false) : ventilation);
   let core = from ? from.core : P.T_CORE0 * P.C_CORE;
   let skin = from ? from.skin : P.T_SKIN0 * P.C_SKIN;
@@ -60,6 +61,52 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
   const rows = [];
   const end = phases.at(-1).to;
   const t0 = from ? from.t : 0;
+
+  // 日尺度分支：1 步 = 1 分钟，按稳态一阶趋近，不复用秒级热池（秒级散热参数会在几分钟内把核心温度压穿）。
+  // 语义与秒级分支一致：读数只进快照、水账守恒、动作账按 id 幂等，不制造新事实。
+  if (dayMode) {
+    let coreT = core / P.C_CORE, skinT = skin / P.C_SKIN;
+    const rows = [];
+    for (let t = t0 + 1; t <= end; t++) {
+      const ph = phases.find((p) => t >= p.from && t <= p.to);
+      const effort = ph.effort ?? 0;
+      const env = ph.env;
+      const clothing = ph.clothing ?? false;
+      const target = P.T_CORE0 + P.DAY_EFFORT_HEAT * effort
+        + (clothing ? 0.15 : 0) + (env > 28 ? 0.25 : 0) + (env < 15 ? -0.25 : 0);
+      coreT += (target - coreT) * (1 - Math.exp(-1 / P.DAY_TAU));
+      skinT += (coreT - 3 + 0.1 * (env - 22) - skinT) * 0.25;
+      if (!shivering && coreT < 36.4) shivering = true;
+      if (shivering && coreT > 36.7) shivering = false;
+      if (shivering) {
+        coreT += 0.005;
+        fatigue = clamp(fatigue + P.FATIGUE_UP, 0, 1);
+      } else {
+        fatigue = clamp(fatigue - P.FATIGUE_DOWN, 0, 1);
+      }
+      const sweat = Math.max(0, coreT - P.SWEAT_CORE0) * P.SWEAT_GAIN * 60
+        + P.SWEAT_EFFORT * effort * 60;
+      const sec = Math.min(waterBody, sweat);
+      waterBody -= sec; waterSkin += sec; secTotal += sec;
+      const evap = Math.min(waterSkin, P.EVAP_BASE * 60 * (clothing ? P.EVAP_CLOTH_MULT : 1));
+      waterSkin -= evap; evapTotal += evap;
+      evapHeatTotal += P.LATENT * evap;
+      const drip = Math.max(0, waterSkin - P.SKIN_WATER_CAP);
+      waterSkin -= drip; dripTotal += drip;
+      if (effort > 0) {
+        led = applyMove(led, { id: `move-t${t}`, effort, requested: effort * P.STEP, cap: 1, feasible: true });
+      }
+      rows.push({ t, effort, env, clothing, Tcore: coreT, Tskin: skinT, shivering, sec, evap, drip, fatigue });
+    }
+    return {
+      rows,
+      state: {
+        t: end, core: coreT * P.C_CORE, skin: skinT * P.C_SKIN, waterBody, waterSkin,
+        fuel: from ? from.fuel : initialFuel, shivering, fatigue, led,
+        evapTotal, dripTotal, secTotal, evapHeatTotal,
+      },
+    };
+  }
 
   for (let t = t0 + 1; t <= end; t++) {
     const ph = phases.find((p) => t >= p.from && t <= p.to);

@@ -26,7 +26,7 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
 
 // 已形成的合成上游快照（来自规格的合成读数，不是运行时/真实模拟输出）
-const UPSTREAM = Object.freeze({
+export const UPSTREAM = Object.freeze({
   sympathetic_tone: 0.7,
   core_temperature: 37.0,
   skin_sweat: 6, // mL，皮肤汗余额，单列
@@ -36,6 +36,93 @@ const UPSTREAM = Object.freeze({
 // ===========================================================================
 // 红灯：断言先于实现写好（下列函数为函数声明，可提前调用）
 // ===========================================================================
+
+// ===========================================================================
+// 实现：纯函数；各路只按自己规则推进，不互相冒充
+// ===========================================================================
+
+export function startleRun({ replays = 0, ticks = 12, source = null } = {}) {
+  const deliveries = [{ id: 'bang', at: 1, amp: 1, source }];
+  for (let k = 1; k <= replays; k++) deliveries.push({ id: 'bang', at: 1 + k, amp: 1, source });
+  const seen = new Set();
+  let acute = 0, driveCount = 0, resp = P.RESP_BASE, hr = P.HR_BASE;
+  const rows = [];
+  for (let t = 1; t <= ticks; t++) {
+    let added = 0;
+    for (const d of deliveries) {
+      if (d.at === t && !seen.has(d.id)) { seen.add(d.id); added += d.amp; driveCount++; }
+    }
+    acute += added;
+    const respTarget = P.RESP_BASE + P.RESP_GAIN * acute;
+    const hrTarget = P.HR_BASE + P.HR_GAIN * acute;
+    resp += (respTarget - resp) / P.RESP_TAU;
+    hr += (hrTarget - hr) / P.HR_TAU;
+    acute *= Math.exp(-1 / P.ACUTE_TAU);
+    rows.push({ t, added, acute, respTarget, hrTarget, resp, hr });
+  }
+  return { rows, driveCount, source: source ?? '未知' };
+}
+
+export function poseEstimate(signals, now) {
+  const weights = { visual: P.W_VIS, vestibular: P.W_VEST, proprio: P.W_PROP };
+  const used = Object.keys(signals).filter((k) => signals[k] && signals[k].t === now);
+  if (used.length === 0) return { deg: null, confidence: 0, used: [], status: '未知' };
+  let w = 0, s = 0;
+  for (const k of used) { w += weights[k]; s += weights[k] * signals[k].deg; }
+  return { deg: s / w, confidence: w, used, status: w >= 0.8 ? '可用' : '降置信' };
+}
+
+export function step(from, ev) {
+  if (ev.landed !== true) return { support: from, changed: false, reason: '未着地' };
+  return { support: ev.targetSupport, changed: true, reason: '着地' };
+}
+
+export function thermalRun({ blocked = false, gate = 0, ticks = 10 } = {}) {
+  let dose = 0, injury = 0, repair = 0, exposed = true, withdrawTriggered = false;
+  const rows = [];
+  for (let t = 1; t <= ticks; t++) {
+    if (t === 2) withdrawTriggered = true;
+    if (withdrawTriggered && !blocked && exposed && t >= 3) exposed = false;
+    const doseInc = exposed ? P.DOSE_RATE : 0;
+    dose += doseInc;
+    injury += doseInc * P.INJ_RATE;
+    const pain = clamp(P.PAIN_GAIN * dose - gate, 0, 100);
+    if (!exposed) repair += P.REPAIR_RATE;
+    rows.push({ t, exposed, withdrawTriggered, dose, injury, pain, repair });
+  }
+  return { rows };
+}
+
+export function discomfortRun({ ticks = 6 } = {}) {
+  const gains = { heat: P.HEAT_GAIN, thirst: P.THIRST_GAIN, legFatigue: P.LEG_GAIN };
+  const taus = { heat: P.HEAT_TAU, thirst: P.THIRST_TAU, legFatigue: P.LEG_TAU };
+  const rows = [];
+  for (let t = 1; t <= ticks; t++) {
+    const est = {};
+    for (const k of Object.keys(P.TRUTH)) {
+      est[k] = P.TRUTH[k] * gains[k] * Math.exp(-(t - 1) / taus[k]);
+    }
+    rows.push({ t, est, truth: { ...P.TRUTH }, malaise: 45, category: '未知' });
+  }
+  return { rows };
+}
+
+export function appearanceRun(upstream, { minutes = 60 } = {}) {
+  let pallor = 80 * upstream.sympathetic_tone;
+  let eye = upstream.eye_redness;
+  const skinSweat = upstream.skin_sweat;
+  const rows = [];
+  for (let t = 1; t <= minutes; t++) {
+    if (t > 1) {
+      pallor *= Math.exp(-1 / P.PALLOR_TAU);
+      eye *= Math.exp(-1 / P.EYE_TAU);
+    }
+    rows.push({ t, pallor, eye, skinSweat });
+  }
+  return { rows, integration: '待联验', production: false, closedLoop: false };
+}
+
+if (import.meta.main) {
 
 // 1. 一次突响一个驱动 + 两条目标 + 读数滞后回落 + 来源未知不猜
 const bang = startleRun({ replays: 2, ticks: 12 });
@@ -119,91 +206,6 @@ assert.equal(app.closedLoop, false, '不宣称闭环');
 console.log('[测试5] 脸色眼周异速/汗余额单列 + 未联验明确标注：通过');
 
 // ===========================================================================
-// 实现：纯函数；各路只按自己规则推进，不互相冒充
-// ===========================================================================
-
-function startleRun({ replays = 0, ticks = 12, source = null } = {}) {
-  const deliveries = [{ id: 'bang', at: 1, amp: 1, source }];
-  for (let k = 1; k <= replays; k++) deliveries.push({ id: 'bang', at: 1 + k, amp: 1, source });
-  const seen = new Set();
-  let acute = 0, driveCount = 0, resp = P.RESP_BASE, hr = P.HR_BASE;
-  const rows = [];
-  for (let t = 1; t <= ticks; t++) {
-    let added = 0;
-    for (const d of deliveries) {
-      if (d.at === t && !seen.has(d.id)) { seen.add(d.id); added += d.amp; driveCount++; }
-    }
-    acute += added;
-    const respTarget = P.RESP_BASE + P.RESP_GAIN * acute;
-    const hrTarget = P.HR_BASE + P.HR_GAIN * acute;
-    resp += (respTarget - resp) / P.RESP_TAU;
-    hr += (hrTarget - hr) / P.HR_TAU;
-    acute *= Math.exp(-1 / P.ACUTE_TAU);
-    rows.push({ t, added, acute, respTarget, hrTarget, resp, hr });
-  }
-  return { rows, driveCount, source: source ?? '未知' };
-}
-
-function poseEstimate(signals, now) {
-  const weights = { visual: P.W_VIS, vestibular: P.W_VEST, proprio: P.W_PROP };
-  const used = Object.keys(signals).filter((k) => signals[k] && signals[k].t === now);
-  if (used.length === 0) return { deg: null, confidence: 0, used: [], status: '未知' };
-  let w = 0, s = 0;
-  for (const k of used) { w += weights[k]; s += weights[k] * signals[k].deg; }
-  return { deg: s / w, confidence: w, used, status: w >= 0.8 ? '可用' : '降置信' };
-}
-
-function step(from, ev) {
-  if (ev.landed !== true) return { support: from, changed: false, reason: '未着地' };
-  return { support: ev.targetSupport, changed: true, reason: '着地' };
-}
-
-function thermalRun({ blocked = false, gate = 0, ticks = 10 } = {}) {
-  let dose = 0, injury = 0, repair = 0, exposed = true, withdrawTriggered = false;
-  const rows = [];
-  for (let t = 1; t <= ticks; t++) {
-    if (t === 2) withdrawTriggered = true;
-    if (withdrawTriggered && !blocked && exposed && t >= 3) exposed = false;
-    const doseInc = exposed ? P.DOSE_RATE : 0;
-    dose += doseInc;
-    injury += doseInc * P.INJ_RATE;
-    const pain = clamp(P.PAIN_GAIN * dose - gate, 0, 100);
-    if (!exposed) repair += P.REPAIR_RATE;
-    rows.push({ t, exposed, withdrawTriggered, dose, injury, pain, repair });
-  }
-  return { rows };
-}
-
-function discomfortRun({ ticks = 6 } = {}) {
-  const gains = { heat: P.HEAT_GAIN, thirst: P.THIRST_GAIN, legFatigue: P.LEG_GAIN };
-  const taus = { heat: P.HEAT_TAU, thirst: P.THIRST_TAU, legFatigue: P.LEG_TAU };
-  const rows = [];
-  for (let t = 1; t <= ticks; t++) {
-    const est = {};
-    for (const k of Object.keys(P.TRUTH)) {
-      est[k] = P.TRUTH[k] * gains[k] * Math.exp(-(t - 1) / taus[k]);
-    }
-    rows.push({ t, est, truth: { ...P.TRUTH }, malaise: 45, category: '未知' });
-  }
-  return { rows };
-}
-
-function appearanceRun(upstream, { minutes = 60 } = {}) {
-  let pallor = 80 * upstream.sympathetic_tone;
-  let eye = upstream.eye_redness;
-  const skinSweat = upstream.skin_sweat;
-  const rows = [];
-  for (let t = 1; t <= minutes; t++) {
-    if (t > 1) {
-      pallor *= Math.exp(-1 / P.PALLOR_TAU);
-      eye *= Math.exp(-1 / P.EYE_TAU);
-    }
-    rows.push({ t, pallor, eye, skinSweat });
-  }
-  return { rows, integration: '待联验', production: false, closedLoop: false };
-}
-
-// ===========================================================================
 // 输出：真运行读数（由逐 tick 状态算出，不是写死的曲线）
 // ===========================================================================
 console.log('\n--- 突响：一次驱动 → 呼吸/循环两条目标，读数滞后回落 ---');
@@ -231,3 +233,4 @@ console.log('\n--- 外观：脸色/眼周残留比 + 汗余额单列 + 待联验
 console.log(`  脸色 ${(a1.pallor / a0.pallor).toFixed(3)} vs 眼周 ${(a1.eye / a0.eye).toFixed(3)}；`
   + `汗余额 ${a1.skinSweat} mL；状态 ${app.integration}/生产=${app.production}/闭环=${app.closedLoop}`);
 console.log('所有系数与读数均为合成设计示例，无运行时/临床含义；未与真实模拟联验。');
+}

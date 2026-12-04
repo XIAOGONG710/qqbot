@@ -48,7 +48,7 @@ function kidneyOnce() {
 export function simulate({
   ambient = 'fresh', profile = 'rest', acidAt = null,
   compensateAcid = false, kidney = false, duration = 90, circulation = null,
-  from = null, walkingOf = null,
+  from = null, walkingOf = null, circulationOf = null,
 } = {}) {
   const amb = P.AMBIENT[ambient];
   const piO2 = P.PI_O2 * (amb.o2 / P.O2_FRAC_REF);
@@ -63,8 +63,8 @@ export function simulate({
   const t0 = from ? from.t : 0;
 
   for (let t = t0 + 1; t <= duration; t++) {
-    const flow = circulation?.[t - 1];
-    if (circulation) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
+    const flow = circulationOf ? circulationOf(t) : circulation?.[t - 1];
+    if (circulation || circulationOf) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
     const walking = walkingOf ? walkingOf(t)
       : flow ? flow.activity > 0 : profile === 'walk' && t > P.WALK_FROM && t <= P.WALK_TO;
     let target = walking ? P.WALK : P.SIT;

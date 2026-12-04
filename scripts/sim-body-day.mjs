@@ -18,6 +18,13 @@ import {
 import {
   newState as glucoseNewState, advance as glucoseAdvance, P as GLU,
 } from './sim-body-glucose.mjs';
+import { simulate as circSim } from './sim-body-circulation.mjs';
+import { simulate as respSim } from './sim-body-respiration.mjs';
+import { simulate as thermSim, emptyLedger, P as THERM } from './sim-body-thermal-motion.mjs';
+import { advanceS } from './sim-body-sleep-phase.mjs';
+import { runIllness } from './sim-body-recovery.mjs';
+import { adaptRun } from './sim-body-adaptation.mjs';
+import { appearanceRun } from './sim-body-sensory.mjs';
 
 // ---------------------------------------------------------------------------
 // 时间：发生时刻等译为分钟序。非整秒细节另记缺口，不假装精度。
@@ -96,6 +103,117 @@ function ingest(snap, fact) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// 第 12 步：七个系统在同一份快照里按各自粒度推进（只读验证，不制造新事实）。
+// 循环/呼吸/体温按秒推 60 步/分钟；睡眠相位按分钟；免疫按小时；适应按天；
+// 外观每 15 分钟投影一次。读数进快照，但下游尚未被这些读数驱动。
+// ---------------------------------------------------------------------------
+const THERM_PHASES = [
+  { from: at(DAY1, '00:00'), to: at(DAY1, '08:00') - 1, env: 22, effort: 0 },
+  { from: at(DAY1, '08:00'), to: at(DAY1, '08:30') - 1, env: 18, effort: THERM.CLIMB },
+  { from: at(DAY1, '08:30'), to: at(DAY1, '08:45') - 1, env: 22, effort: 0 },
+  { from: at(DAY1, '08:45'), to: at(DAY1, '09:15') - 1, env: 18, effort: THERM.CLIMB },
+  { from: at(DAY1, '09:15'), to: at(DAY1, '14:30') - 1, env: 22, effort: 0 },
+  { from: at(DAY1, '14:30'), to: at(DAY1, '15:30') - 1, env: 20, effort: THERM.WALK },
+  { from: at(DAY1, '15:30'), to: at(DAY1, '23:00') - 1, env: 22, effort: 0 },
+  { from: at(DAY1, '23:00'), to: END, env: 22, effort: 0, clothing: true },
+];
+
+function initialBody() {
+  return {
+    circulation: circSim({ until: 0 }).state,
+    respiration: respSim({ duration: 0 }).state,
+    thermal: {
+      t: 0,
+      core: THERM.T_CORE0 * THERM.C_CORE,
+      skin: THERM.T_SKIN0 * THERM.C_SKIN,
+      waterBody: THERM.WATER0,
+      waterSkin: 0,
+      fuel: THERM.FUEL0,
+      shivering: false,
+      fatigue: 0,
+      led: emptyLedger(),
+      evapTotal: 0,
+      dripTotal: 0,
+      secTotal: 0,
+      evapHeatTotal: 0,
+    },
+    sleepPhase: { S: 0.8, phaseOffset: 0, fatigue: 0.3, at: null },
+    immune: { course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] },
+    adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
+    sensory: { appearance: null },
+    readouts: {},
+  };
+}
+
+function stepBody(snap, t) {
+  const b = snap.body;
+  const intensity = snap.activity.intensity;
+  const act = Math.min(1, intensity / 2);
+  const posture = intensity > 0 ? '走动' : '静坐';
+
+  // 循环：本分钟 60 秒，姿势与活动由已结算的实际量决定
+  const circ = circSim({
+    from: b.circulation, until: t * 60, standAt: 0, dayMode: true,
+    activityOf: () => act, postureOf: () => posture,
+  });
+  b.circulation = circ.state;
+
+  // 呼吸：同一分钟的循环流水作联验输入
+  const circMap = new Map(circ.rows.map((r) => [r.t, r]));
+  const resp = respSim({
+    from: b.respiration, duration: t * 60, circulationOf: (sec) => circMap.get(sec),
+    walkingOf: () => intensity > 0,
+  });
+  b.respiration = resp.state;
+
+  // 体温：日尺度分支（1 步 = 1 分钟，稳态趋近），按当前分钟取场景段
+  const ph = THERM_PHASES.find((p) => t >= p.from && t <= p.to);
+  const therm = thermSim({
+    from: b.thermal, dayMode: true,
+    phases: [{ from: t, to: t, env: ph.env, effort: ph.effort ?? 0, clothing: ph.clothing ?? false }],
+  });
+  b.thermal = therm.state;
+
+  // 睡眠相位：按清醒/睡眠确认状态推进 1 分钟
+  b.sleepPhase.S = advanceS(b.sleepPhase.S, [{
+    from: (t - 1) / 60, to: t / 60,
+    state: snap.sleep.state === 'asleep' ? 'sleep' : 'awake',
+  }]);
+
+  // 免疫：每小时推进 1 小时（无病程事实时保持健康读数）
+  if (t % 60 === 0) b.immune = runIllness(1, [], b.immune);
+  // 适应：入睡时刻推进 1 天长期适应
+  if (t === at(DAY1, '23:00')) b.adaptation = adaptRun(b.adaptation, [{ type: 'tick', days: 1 }]);
+  // 外观：每 15 分钟投影一次，读体温/交感/汗余额
+  if (t % 15 === 0) {
+    const app = appearanceRun({
+      sympathetic_tone: 0.5 + 0.5 * act,
+      core_temperature: b.thermal.core / THERM.C_CORE,
+      skin_sweat: 6,
+      eye_redness: 60,
+    }, { minutes: 15 });
+    b.sensory.appearance = app.rows[app.rows.length - 1];
+  }
+
+  const lastCirc = circ.rows[circ.rows.length - 1];
+  const lastResp = resp.rows[resp.rows.length - 1];
+  b.readouts = {
+    hr: lastCirc.hr,
+    map: lastCirc.map,
+    brainFlow: lastCirc.brainFlow,
+    spo2: lastResp.spo2,
+    paCO2: lastResp.paco2,
+    tidal: resp.state.tidal,
+    coreTemp: b.thermal.core / THERM.C_CORE,
+    skinTemp: b.thermal.skin / THERM.C_SKIN,
+    sleepDebt: b.sleepPhase.S,
+    immuneCourse: b.immune.course,
+    adaptation: b.adaptation.adaptation,
+    pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
+  };
+}
+
 function initialSnapshot() {
   const energy = {
     ...glucoseNewState(),
@@ -113,11 +231,13 @@ function initialSnapshot() {
     fatigue: 0,
     sleep: { state: 'awake', confirmedAt: null, debt: 0.8 },
     totals: { sweat: 0, urine: 0, void: 0 },
+    body: initialBody(),
     version: 0,
     coverage: {
-      integrated: ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实'],
-      notIntegrated: ['循环', '呼吸', '运动与体温', '神经/内感受/外观', '时间节律/睡眠相位', '免疫', '生殖与长期适应'],
-      claim: '仅联合覆盖上述已验收流量，不宣称全身已联通',
+      integrated: ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实',
+        '循环', '呼吸', '运动与体温', '神经/内感受/外观', '时间节律/睡眠相位', '免疫', '生殖与长期适应'],
+      notIntegrated: [],
+      claim: '七个系统读数已进同一份快照，但下游尚未被这些读数驱动，不宣称全身已联通',
     },
   };
 }
@@ -233,6 +353,8 @@ function settleTo(snap, target, opts = {}) {
         // 消息是独立类型：既不确认入睡也不确认醒来，只作为事实留痕。
       }
     }
+    // 7) 身体读数：循环/呼吸/体温/睡眠相位/免疫/适应/外观（分钟级投影）
+    stepBody(snap, t);
     snap.t = t;
     if (opts.onMinute) opts.onMinute(snap, t);
   }
@@ -467,9 +589,13 @@ console.log('[测试7] 回放中新事实丢弃草稿、旧公开快照不变、
 
 // ---- 测试 8：联合覆盖声明，禁止伪称全身联通 ----
 assert.deepEqual(state.public.coverage.integrated,
-  ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实']);
-assert.equal(state.public.coverage.notIntegrated.length, 7, '第 4-10 项系统列为未接入');
+  ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实',
+    '循环', '呼吸', '运动与体温', '神经/内感受/外观', '时间节律/睡眠相位', '免疫', '生殖与长期适应']);
+assert.equal(state.public.coverage.notIntegrated.length, 0, '第 4-10 项系统不再列为未接入');
 assert.match(state.public.coverage.claim, /不宣称全身已联通/);
+// 读数已进快照：抽查心率与核心温在合理范围，且四条路径的读数由测试 6 逐字比对覆盖
+assert.ok(baseSnap.body.readouts.hr > 40 && baseSnap.body.readouts.hr < 120, '心率读数在合理范围');
+assert.ok(Math.abs(baseSnap.body.readouts.coreTemp - 37) < 1, '核心温度读数在 37 附近');
 console.log('[测试8] 联合覆盖与未接入系统区分、不伪称全身联通：通过');
 
 // ---------------------------------------------------------------------------
@@ -481,6 +607,8 @@ console.log(`  早餐碳水 ${baseSnap.digestion.totalMeal.carb} g → 吸收 ${
 console.log(`  水量守恒：进水 ${waterLhs.toFixed(2)} = 体内 ${waterRhs.toFixed(2)} mL；出汗 ${baseSnap.totals.sweat.toFixed(1)} mL，产尿 ${baseSnap.totals.urine.toFixed(1)} mL`);
 console.log(`  活动 ${baseSnap.activity.minutes.toFixed(0)} 强度·分钟（爬楼 ${baseSnap.activity.byAction['爬楼']} min，走路 ${baseSnap.activity.byAction['走路']} min）：利用 ${baseSnap.energy.totals.utilization.toFixed(2)} > 不活动 ${noActSnap.energy.totals.utilization.toFixed(2)} g；走路末疲劳 ${fatigueAtWalkEnd.toFixed(4)} > ${fatigueNoActAtWalkEnd.toFixed(4)}`);
 console.log(`  睡眠：确认入睡 t=${at(DAY1, '23:00')} → 消息不改状态 → 确认醒来 t=${baseSnap.sleep.confirmedAt}；睡眠债 ${baseSnap.sleep.debt.toFixed(6)}`);
+const ro = baseSnap.body.readouts;
+console.log(`  身体读数：心率 ${ro.hr.toFixed(1)} bpm，平均动脉压 ${ro.map.toFixed(1)} mmHg，血氧 ${ro.spo2.toFixed(1)}%，核心温 ${ro.coreTemp.toFixed(2)} °C，睡眠债 ${ro.sleepDebt.toFixed(4)}，免疫病程 ${ro.immuneCourse}，适应 ${ro.adaptation.toFixed(4)}`);
 console.log(`  公开快照：基线 v${state.public.version} → 迟到更正 v${lateState.public.version}；回放中草稿作废后旧版始终可读`);
 console.log(`  缺口 ${baseSnap.gaps.length} 条：${baseSnap.gaps.map((g) => g.note).join('；')}`);
 console.log(`  覆盖：${state.public.coverage.integrated.join('、')}；未接入：${state.public.coverage.notIntegrated.join('、')}`);

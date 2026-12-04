@@ -75,7 +75,7 @@ function segmentsOf(ep) {
 }
 
 // S 按清醒/睡眠总时长推进（与第四节同式，逐分钟）。分期不改 S。
-function advanceS(S, segs) {
+export function advanceS(S, segs) {
   let s = S;
   for (const seg of segs) {
     const minutes = Math.round((seg.to - seg.from) * 60);

@@ -51,7 +51,7 @@ export function simulate({
   compensation = true, tinyDip = false,
   from = null, until = DURATION,
   activityOf = activityAt, postureOf = postureAt,
-  standAt = STAND_AT, sitAt = SIT_AT,
+  standAt = STAND_AT, sitAt = SIT_AT, dayMode = false,
 } = {}) {
   let central = from ? from.central : P.CENTRAL0;
   let drive = from ? from.drive : 0;
@@ -69,7 +69,7 @@ export function simulate({
     // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
     if (t === standAt) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
     if (t > standAt) {
-      const sitting = t >= sitAt;
+      const sitting = dayMode ? posture === '静坐' : t >= sitAt;
       const target = tinyDip || sitting ? P.CENTRAL0
         : P.CENTRAL0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);
       const tau = tinyDip ? P.TAU_TINY : sitting ? P.TAU_SIT : P.TAU_STAND;
