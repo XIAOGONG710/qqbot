@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 
 const TOL = 1e-9;
-const START = { water: 10000, salt: 1000, nitrogen: 1, ureaNitrogen: 0.5, acid: 0.5, buffer: 20 };
+export const START = { water: 10000, salt: 1000, nitrogen: 1, ureaNitrogen: 0.5, acid: 0.5, buffer: 20 };
 const KEYS = ['water', 'salt', 'nitrogen', 'acid'];
 const ABSORBABLE = ['water', 'salt', 'nitrogen'];
 
@@ -28,7 +28,7 @@ const stable = (x) => {
     .map((k) => `${JSON.stringify(k)}:${stable(x[k])}`)
     .join(',')}}`;
 };
-const near = (a, b, msg) =>
+export const near = (a, b, msg) =>
   assert.ok(
     Math.abs(a - b) < TOL,
     `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
@@ -36,10 +36,11 @@ const near = (a, b, msg) =>
 
 // ---- 状态与校验 ----
 
-function initial() {
+export function initial() {
   return {
     seen: {}, // id -> 事件规范化串，用于去重与冲突检测
     gi: { water: 0, salt: 0, nitrogen: 0 },
+    tissue: vec(), // 组织保留氮：氮的新出口，只由 tissueRetain 事件移入
     available: {
       water: START.water,
       salt: START.salt,
@@ -61,8 +62,8 @@ function initial() {
   };
 }
 
-function validate(s) {
-  for (const p of ['gi', 'available', 'bladder']) {
+export function validate(s) {
+  for (const p of ['gi', 'tissue', 'available', 'bladder']) {
     for (const k of KEYS) {
       assert.ok((s[p][k] ?? 0) >= -TOL, `${p}.${k} 不得为负`);
     }
@@ -88,7 +89,7 @@ function validate(s) {
   );
   near(
     START.nitrogen + s.external.meal.nitrogen,
-    s.gi.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen,
+    s.gi.nitrogen + s.tissue.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen,
     '氮守恒'
   );
   near(START.acid, s.available.acid + s.bladder.acid + s.external.void.acid, '酸守恒');
@@ -102,7 +103,7 @@ function validate(s) {
 
 // ---- 不可变事务：先改副本并校验，全过才提交；失败不留半笔 ----
 
-function applyEvent(state, event) {
+export function applyEvent(state, event) {
   assert.ok(event && typeof event.id === 'string' && event.id.length > 0, '事件必须有稳定 id');
   const canon = stable(event);
   if (Object.prototype.hasOwnProperty.call(state.seen, event.id)) {
@@ -147,6 +148,15 @@ function applyEvent(state, event) {
         next.gi[k] -= event[k] ?? 0;
         next.available[k] += event[k] ?? 0;
       }
+      break;
+    }
+    case 'tissueRetain': {
+      // 明确 transfer：非尿素氮从可用体液移到组织保留，不是外部摄入、不复制全身模型。
+      assert.ok(event.nitrogen >= 0, '组织保留氮不得为负');
+      assert.ok(event.nitrogen <= next.available.nitrogen - next.available.ureaNitrogen,
+        '组织保留氮不得超过可用非尿素氮');
+      next.available.nitrogen -= event.nitrogen;
+      next.tissue.nitrogen += event.nitrogen;
       break;
     }
     case 'liver': {
@@ -211,7 +221,7 @@ function applyEvent(state, event) {
   return next;
 }
 
-const run = (events) => events.reduce(applyEvent, initial());
+export const run = (events) => events.reduce(applyEvent, initial());
 
 // ---- 最小固定事件流 ----
 
@@ -246,6 +256,8 @@ const MAIN = [
   EV.void1,
 ];
 
+// 被 import 时只暴露账本方法；直接 node 运行时照跑下面的原自检（断言逐字不改）。
+if (import.meta.main) {
 // ---- 测试 1：四本守恒 + 局部等式（主跑）----
 
 const main = run(MAIN);
@@ -400,3 +412,4 @@ console.log('\n--- 说明 ---');
 console.log('  尿液进膀胱不是体外排出：kidney/netAcid 只把物质从可用体液移到膀胱，全身总量未变；');
 console.log('  只有 void 确认后才计入排尿流出。无排尿对照里膀胱照涨，四本账仍平。');
 console.log('  本验算只核账本守恒，不宣称已验证肾调参、体液分区或动态渗透压。');
+}
