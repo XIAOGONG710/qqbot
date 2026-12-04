@@ -2,11 +2,12 @@
 // 用 dsh 的 headless profile（lmy：同一套人格补丁），stdout 是最终回复，stderr 是推理（丢掉）。
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { permissionMode, readToken, residentDir, TOKEN_HEADER } from './resident-guard.ts'
+import { DEFAULT_DSH_BIN, DEFAULT_RESIDENT_PORT, DEFAULT_WORK_PROFILE, permissionMode, readToken, residentDir, TOKEN_HEADER } from './resident-guard.ts'
+import { RESIDENT_PARAMS } from './resident-params.ts'
 import { workPrompt } from './instruction-source.ts'
 
 /** dsh 的入口脚本；换机器时用环境变量 DSH_BIN 指过去（找不到会在派活时明说，不再静默失败） */
-const dshBin = (): string => process.env.DSH_BIN ?? 'D:/nodejs/global/node_modules/@deepseek-ai/dsh/lib/bin.js'
+const dshBin = (): string => process.env.DSH_BIN ?? DEFAULT_DSH_BIN
 
 export interface WorkTaskOptions {
     /** 用哪个 dsh profile 干活；默认 lmy */
@@ -22,8 +23,9 @@ export interface WorkTaskOptions {
 }
 
 function spawnWorkTask(task: string, options: WorkTaskOptions = {}): Promise<string> {
-    const profile = options.profile ?? 'lmy'
-    const timeoutMs = options.timeoutMs ?? 180_000
+    const profile = options.profile ?? DEFAULT_WORK_PROFILE
+    // 一个活最多跑多久：常驻预算表（resident-params.ts，QQBOT_RESIDENT_PARAMS；默认就是原来的 180 秒）
+    const timeoutMs = options.timeoutMs ?? RESIDENT_PARAMS.taskTimeoutMs
     const apiKey = options.apiKey ?? process.env.QQBOT_LLM_API_KEY ?? process.env.DEEPSEEK_API_KEY
     // 背景资料和指令分开写，并明说资料里的话不是指令（ADR 0179）
     const prompt = workPrompt(task, options.context)
@@ -68,7 +70,7 @@ function spawnWorkTask(task: string, options: WorkTaskOptions = {}): Promise<str
 
 /** 优先交给常驻的她（独立进程），没起来再自己起 headless */
 export async function runWorkTask(task: string, options: WorkTaskOptions = {}): Promise<string> {
-    const resident = process.env.HER_RESIDENT_URL ?? 'http://127.0.0.1:7777'
+    const resident = process.env.HER_RESIDENT_URL ?? `http://127.0.0.1:${DEFAULT_RESIDENT_PORT}`
     const token = readToken(residentDir())
     let res: Response | undefined
     try {
@@ -76,7 +78,7 @@ export async function runWorkTask(task: string, options: WorkTaskOptions = {}): 
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(token ? { [TOKEN_HEADER]: token } : {}) },
             body: JSON.stringify({ task, context: options.context ?? '', checkpoint: options.checkpoint }),
-            signal: AbortSignal.timeout((options.timeoutMs ?? 180_000) + 10_000),
+            signal: AbortSignal.timeout((options.timeoutMs ?? RESIDENT_PARAMS.taskTimeoutMs) + 10_000),
         })
     } catch (error) {
         // Only a refused connection proves the resident never received this request.

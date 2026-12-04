@@ -394,6 +394,8 @@ export const ENV_SETTINGS: readonly string[] = [
     'QQBOT_LIFE_PARAMS',
     // 补回预算表的覆盖文件（硬编码改造第八批，memory/backfill.ts；QQ、DSH 面板和手机桥读同一个）
     'QQBOT_CATCH_UP_PARAMS',
+    // 常驻预算表的覆盖文件（硬编码改造第九批，platform/resident-params.ts；常驻进程和 QQ 工作桥读同一个）
+    'QQBOT_RESIDENT_PARAMS',
     // 用户自己的声音 / 唱歌代码用的（agent 不碰）
     'QQBOT_TTS', 'QQBOT_TTS_DIR', 'QQBOT_VOICE_GATEWAY', 'QQBOT_VOICE_REFS',
 ];

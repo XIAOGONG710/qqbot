@@ -6,16 +6,17 @@ import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { checkRequest, ensureToken, permissionMode, residentDir } from '../packages/bot/src/platform/resident-guard.ts'
+import { checkRequest, DEFAULT_DSH_BIN, DEFAULT_RESIDENT_PORT, DEFAULT_WORK_PROFILE, ensureToken, permissionMode, residentDir } from '../packages/bot/src/platform/resident-guard.ts'
+import { RESIDENT_PARAMS, RESIDENT_PARAMS_RESULT, residentParamsLogLine } from '../packages/bot/src/platform/resident-params.ts'
 import { desktopPresencePath, leaseActive } from '../packages/bot/src/life/desktop-presence.ts'
 import { herAsleep, localDay, nowFreshText, sleepDue, wakeDue } from './her-schedule.mjs'
 import { IDLE_DATA_NOT_COMMANDS, workPrompt } from '../packages/bot/src/platform/instruction-source.ts'
 import { focusCheckpoint, FOCUS_CHECKPOINT_FILE } from '../dsh-plugins/dsh-linmengyao-memory/focus-checkpoints.mjs'
 
-const PORT = Number(process.env.HER_PORT || 7777)
-const PROFILE = process.env.HER_PROFILE || 'lmy'
+const PORT = Number(process.env.HER_PORT || DEFAULT_RESIDENT_PORT)
+const PROFILE = process.env.HER_PROFILE || DEFAULT_WORK_PROFILE
 // dsh 的入口；换机器用环境变量 DSH_BIN 指过去（找不到会在日志里明说，不再静默失败）
-const DSH_BIN = process.env.DSH_BIN || 'D:/nodejs/global/node_modules/@deepseek-ai/dsh/lib/bin.js'
+const DSH_BIN = process.env.DSH_BIN || DEFAULT_DSH_BIN
 const DIR = residentDir()
 // 灵魂目录和 packages/bot 的 soulDir()、DSH 插件一致
 const SOUL_DIR = process.env.QQBOT_SOUL_DIR || join(homedir(), '.dsh', 'linmengyao')
@@ -25,7 +26,8 @@ const NOW_FILE = join(SOUL_DIR, 'NOW.md')
 const PRESENCE_FILE = desktopPresencePath(SOUL_DIR)
 const LOG = join(DIR, 'resident.log')
 const MAX_BODY = 64 * 1024
-const TIMEOUT_MS = 180_000
+// 跑多久、多久看一次：常驻预算表（packages/bot/src/platform/resident-params.ts，QQBOT_RESIDENT_PARAMS；默认就是原来写死的数）
+const TIMEOUT_MS = RESIDENT_PARAMS.taskTimeoutMs
 const PRIVATE_DIAGNOSTICS = process.env.QQBOT_DECISION_AUDIT !== '1'
 
 mkdirSync(DIR, { recursive: true })
@@ -124,7 +126,7 @@ const server = http.createServer((req, res) => {
         const label = req.url === '/wake' ? 'wake-manual' : 'sleep-manual'
         // 手动触发也照实记账：原来只有定时那条路在成功后写 jobs.json，手动跑成了却不记，
         // 结果 sleepCheck 当晚还会再来一遍（DSH 信箱 11-22 1503，用户「都行」）
-        void idleRun(req.url === '/wake' ? WAKE_PROMPT : sleepPrompt(), label, req.url === '/wake' ? 300_000 : 600_000)
+        void idleRun(req.url === '/wake' ? WAKE_PROMPT : sleepPrompt(), label, req.url === '/wake' ? RESIDENT_PARAMS.wakeTimeoutMs : RESIDENT_PARAMS.sleepTimeoutMs)
             .then((ok) => {
                 if (!ok || req.url !== '/sleep') return
                 const done = loadState()
@@ -160,11 +162,13 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, '127.0.0.1', () => {
     log(`resident up pid=${process.pid} port=${PORT}${PRIVATE_DIAGNOSTICS ? ` profile=${PROFILE}` : ''}`)
-    // 心跳：每 5 分钟写一行，确认她还活着
-    setInterval(() => log('heartbeat'), 5 * 60_000).unref()
-    setInterval(sleepCheck, 30 * 60_000).unref()
+    const params = residentParamsLogLine(RESIDENT_PARAMS_RESULT)
+    if (params) log(params)
+    // 心跳：每 5 分钟写一行，确认她还活着（间隔和睡前整理多久看一次在常驻预算表里；她多久自己醒来一次不在表里）
+    setInterval(() => log('heartbeat'), RESIDENT_PARAMS.heartbeatEveryMs).unref()
+    setInterval(sleepCheck, RESIDENT_PARAMS.sleepCheckEveryMs).unref()
     setInterval(wakeCheck, 90 * 60_000).unref()
-    setTimeout(sleepCheck, 60_000).unref()
+    setTimeout(sleepCheck, RESIDENT_PARAMS.firstSleepCheckMs).unref()
 })
 
 // ───── 睡眠整合 + 自主时间 ─────
@@ -243,7 +247,7 @@ function sleepCheck() {
     // 睡没睡原来看 LIFE.json 的 activity === '睡觉'，现在看 QQ 的 NOW.md（ADR 0347 第 1 层）；NOW.md 不新鲜就按 23–07 算睡着
     if (asleepNow()) return
     // 10-30：做成了才记成做过（原来跑之前就写，崩了当天就不再试）
-    void idleRun(sleepPrompt(now), 'sleep', 600_000).then(ok => {
+    void idleRun(sleepPrompt(now), 'sleep', RESIDENT_PARAMS.sleepTimeoutMs).then(ok => {
         if (!ok) return
         const done = loadState()
         done.sleep = localDay(now)
@@ -253,7 +257,7 @@ function sleepCheck() {
 
 function wakeCheck() {
     if (!wakeDue({ now: new Date(), roll: Math.random(), asleep: asleepNow(), offline: offlineUntil() > Date.now() })) return
-    void idleRun(WAKE_PROMPT, 'wake', 300_000)
+    void idleRun(WAKE_PROMPT, 'wake', RESIDENT_PARAMS.wakeTimeoutMs)
 }
 
 process.on('SIGTERM', () => { log('resident stopping'); server.close(() => process.exit(0)) })

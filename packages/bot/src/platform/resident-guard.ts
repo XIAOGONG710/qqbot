@@ -15,6 +15,16 @@ import { join } from 'node:path';
 export const TOKEN_HEADER = 'x-her-token';
 export const TOKEN_FILE = 'RESIDENT_TOKEN';
 
+// 部署项的默认值（硬编码改造第九批）：原来常驻（scripts/her-resident.mjs）和 QQ 工作桥（work-bridge.ts）各写一份，现在只在这里。
+// 读环境变量的写法照旧各自不变（常驻：HER_PORT / HER_PROFILE / DSH_BIN 空串也当没设；工作桥：DSH_BIN、HER_RESIDENT_URL 只看有没有设，
+// 临时 headless 的 profile 不读 HER_PROFILE），改成一致会改变设了空串或只设了一边时的行为，留给用户定。
+/** 常驻监听的端口（scripts/watch-her-resident.ps1 里也写着 7777，PowerShell 读不了这里，改了要一起改） */
+export const DEFAULT_RESIDENT_PORT = 7777;
+/** 干活用的 dsh profile（lmy：同一套人格补丁） */
+export const DEFAULT_WORK_PROFILE = 'lmy';
+/** dsh 的入口脚本（这台机器上的安装位置；换机器用环境变量 DSH_BIN） */
+export const DEFAULT_DSH_BIN = 'D:/nodejs/global/node_modules/@deepseek-ai/dsh/lib/bin.js';
+
 /** 常驻进程自己的目录（日志、令牌）。和 scripts/her-resident.mjs 的 HER_DIR 一致 */
 export const residentDir = (env: NodeJS.ProcessEnv = process.env): string => env.HER_DIR ?? join(homedir(), '.dsh', 'her');
 

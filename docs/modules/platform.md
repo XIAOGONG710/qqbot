@@ -17,6 +17,7 @@
 - `platform/work-mode.ts`
 - `platform/soul-rating.ts`
 - `platform/resident-guard.ts`
+- `platform/resident-params.ts`
 - `platform/contact.ts`
 - `platform/config.ts`
 - `platform/switch-merge.ts`
