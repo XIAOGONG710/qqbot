@@ -59,6 +59,7 @@ export function simulate({
   let tidal = from ? from.tidal : P.SIT.tidal;
   let freq = from ? from.freq : P.SIT.freq;
   let acidDone = from ? from.acidDone : false;
+  let venousPo2 = 0, venousSo2 = 0;
   const rows = [];
   const t0 = from ? from.t : 0;
 
@@ -91,6 +92,19 @@ export function simulate({
       + Math.min(otherDemand, o2Delivered - muscleDelivery);
     const tissueCO2Prod = P.RQ * tissueO2Use;
 
+    // 混合静脉血气：Fick 原理（91 venous_blood_gas；02 第 5 步算法）
+    const HEMOGLOBIN_G_DL = 13;
+    const coLmin = flow ? flow.total / 1000 : 5;
+    const caO2 = 1.34 * HEMOGLOBIN_G_DL * spo2 / 100 + 0.003 * pao2; // mL/dL
+    const cvO2 = caO2 - tissueO2Use / (coLmin * 10);
+    const hillP = (sO2) => {
+      const x = clamp(sO2 / 100, 0.05, 0.99);
+      return Math.pow((26 ** 2.7) * (x / (1 - x)), 1 / 2.7);
+    };
+    const svO2Raw = clamp((cvO2 / (1.34 * HEMOGLOBIN_G_DL)) * 100, 5, 99);
+    venousPo2 = hillP(svO2Raw);
+    venousSo2 = clamp(((cvO2 - 0.003 * venousPo2) / (1.34 * HEMOGLOBIN_G_DL)) * 100, 5, 99);
+
     // 缓冲账：与气体账互不写对方
     const bufferBefore = buffer;
     let acidEvt = 0, metEvt = 0, kidneyEvt = 0;
@@ -121,11 +135,12 @@ export function simulate({
       o2Uptake, co2Removal, o2Delivered, muscleDelivery, tissueO2Use, tissueCO2Prod,
       bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt,
       pH, spo2, effortNorm, co2Norm, acidNorm, breathlessness,
+      venousPo2, venousSo2,
     });
   }
   return {
     rows, piO2,
-    state: { t: duration, o2, co2, buffer, tidal, freq, acidDone },
+    state: { t: duration, o2, co2, buffer, tidal, freq, acidDone, venousPo2, venousSo2 },
   };
 }
 
@@ -288,6 +303,12 @@ for (const [i, row] of linked.rows.entries()) {
 }
 assert.ok(linked.rows[54].tissueO2Use > mismatched.rows[54].tissueO2Use, '固定低肌肉供血应限制活动耗氧');
 assert.ok(linked.rows[54].tissueO2Use > linked.rows.at(-1).tissueO2Use, '坐下后耗氧回落');
+const restVen = linked.rows[0];
+const walkVen = linked.rows[54];
+assert.ok(restVen.venousSo2 >= 60 && restVen.venousSo2 <= 75, `静息 SvO2 须在 60–75%：${restVen.venousSo2.toFixed(1)}`);
+assert.ok(walkVen.venousSo2 < restVen.venousSo2 - 3, `运动 SvO2 须低于静息至少 3 个百分点：${restVen.venousSo2.toFixed(1)} → ${walkVen.venousSo2.toFixed(1)}`);
+assert.ok(walkVen.venousPo2 < restVen.venousPo2, `运动 PvO2 须低于静息：${restVen.venousPo2.toFixed(1)} → ${walkVen.venousPo2.toFixed(1)}`);
+console.log(`静脉血气：t=1 静息 PvO2 ${restVen.venousPo2.toFixed(1)} mmHg / SvO2 ${restVen.venousSo2.toFixed(1)}%，t=55 运动 PvO2 ${walkVen.venousPo2.toFixed(1)} / SvO2 ${walkVen.venousSo2.toFixed(1)}%`);
 console.log(`循环联验：t=55 实得肌血流 ${heart[54].muscleFlow.toFixed(0)} mL/min，组织耗氧 ${linked.rows[54].tissueO2Use.toFixed(0)} vs 限制供血 ${mismatched.rows[54].tissueO2Use.toFixed(0)} mL/min`);
 console.log('所有系数与读数为合成设计示例。');
 }

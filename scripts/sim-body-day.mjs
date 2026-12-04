@@ -260,6 +260,8 @@ function stepBody(snap, t) {
     adaptation: b.adaptation.adaptation,
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
+    venousPo2: lastResp.venousPo2,
+    venousSo2: lastResp.venousSo2,
     insulin: er.insulin,
     cortisol: er.cortisol,
     arousal: nr.arousal,
@@ -754,6 +756,7 @@ console.log(`  活动 ${baseSnap.activity.minutes.toFixed(0)} 强度·分钟（�
 console.log(`  睡眠：确认入睡 t=${at(DAY1, '23:00')} → 消息不改状态 → 确认醒来 t=${baseSnap.sleep.confirmedAt}；睡眠债 ${baseSnap.sleep.debt.toFixed(6)}`);
 const ro = baseSnap.body.readouts;
 console.log(`  身体读数：心率 ${ro.hr.toFixed(1)} bpm，平均动脉压 ${ro.map.toFixed(1)} mmHg，血氧 ${ro.spo2.toFixed(1)}%，核心温 ${ro.coreTemp.toFixed(2)} °C，睡眠债 ${ro.sleepDebt.toFixed(4)}，免疫病程 ${ro.immuneCourse}，适应 ${ro.adaptation.toFixed(4)}`);
+console.log(`  静脉血气：PvO2 ${ro.venousPo2.toFixed(1)} mmHg，SvO2 ${ro.venousSo2.toFixed(1)}%`);
 console.log(`  内分泌/神经读数：胰岛素 ${ro.insulin.toFixed(1)} mU/L，皮质醇 ${ro.cortisol.toFixed(1)} nmol/L，觉醒度 ${ro.arousal.toFixed(3)}，神经睡眠债 ${ro.sleepDebtNeural.toFixed(4)}（合成量）`);
 console.log(`  公开快照：基线 v${state.public.version} → 迟到更正 v${lateState.public.version}；回放中草稿作废后旧版始终可读`);
 console.log(`  缺口 ${baseSnap.gaps.length} 条：${baseSnap.gaps.map((g) => g.note).join('；')}`);
