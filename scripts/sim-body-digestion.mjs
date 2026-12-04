@@ -58,6 +58,7 @@ const fresh = () => ({
   spice: 0, // 未衰减的辣刺激存量
   grease: 0, // 最近一餐油腻度
   cold: 0, // 最近一餐是冷食时置 1，排空变慢，随时间衰减
+  gastrocolic: 0, // 胃结肠反射强度 0-1，进食后 20 分钟衰减
   absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0 },
   out: { ...pool(), gas: 0 },
   totalMeal: pool(),
@@ -89,6 +90,7 @@ function handleEvent(s, ev, flow) {
       s.totalMeal[k] += ev[k] || 0;
     }
     s.lastMealT = s.t;
+    s.gastrocolic = 1; // 进食触发胃结肠反射：结肠成便加快
     s.spice = Math.min(1, s.spice + (ev.spiciness ?? 0));
     s.grease = ev.greasiness ?? 0;
     if ((ev.temp ?? 37) < 20) s.cold = 1;
@@ -143,6 +145,7 @@ function stepFlows(s, flow) {
   }
   transfer(s, s.colon, s.stool, 'w', s.colon.w * FLOW.stoolWater, flow);
   // 灼热与恶心：辣读数驱动肠蠕动，油腻度拉低恶心阈值
+  s.gastrocolic *= Math.exp(-DT / 20);
   s.spice *= Math.exp(-DT / 45);
   s.cold *= Math.exp(-DT / 180);
   s.burn = clamp01(s.burn * Math.exp(-DT / 20) + s.spice * 0.1);
@@ -164,6 +167,7 @@ function readouts(s) {
     bloating: 100 * clamp01(s.gas / CAP.gas + Math.max(0, stomachVol - CAP.stomach) / 600),
     urge: 100 * clamp01((sum(s.stool, SOLIDS) + s.stool.w) / CAP.stool),
     burn: 100 * clamp01(s.burn),
+    gastrocolic: 100 * clamp01(s.gastrocolic),
     nausea: 100 * clamp01(s.nausea),
   };
 }
@@ -378,6 +382,14 @@ const vomitRun = run({ events: [{ id: 'v1', t: 1, kind: 'meal', w: 800, carb: 50
 assert.ok(sum(vomitRun.state.stomach, KEYS) === 0, '呕吐清空胃');
 assert.ok(vomitRun.state.out.w > 0 && vomitRun.state.out.salt > 0, '呕吐把水盐记出体，由泌尿/循环接');
 console.log('[测试14] 油腻低阈值与呕吐清空：通过');
+
+// ---- 测试 15：胃结肠反射（进食后结肠成便加快、20 分钟后回落） ----
+const gcr = run({ events: [{ id: 'gc1', t: 1, kind: 'meal', w: 400, carb: 30, protein: 10, fat: 6, res: 20 }] });
+assert.ok(gcr.rows[0].gastrocolic > 50, `进食当分胃结肠反射须置高：${gcr.rows[0].gastrocolic.toFixed(1)}`);
+const gcrLater = gcr.rows[Math.min(20, gcr.rows.length - 1)];
+assert.ok(gcrLater.gastrocolic < gcr.rows[0].gastrocolic * 0.5, `20 分钟后反射须衰减：${gcr.rows[0].gastrocolic.toFixed(1)} → ${gcrLater.gastrocolic.toFixed(1)}`);
+assert.ok(gcr.state.stool.w >= 0, '成便量不得为负');
+console.log('[测试15] 胃结肠反射：通过');
 
 // ---- 输出 ----
 console.log('\n--- 事件 ---');
