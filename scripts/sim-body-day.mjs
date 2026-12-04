@@ -27,10 +27,10 @@ import {
 import { simulate as thermSim, emptyLedger, P as THERM } from './sim-body-thermal-motion.mjs';
 import { advanceS } from './sim-body-sleep-phase.mjs';
 import { runIllness } from './sim-body-recovery.mjs';
-import { adaptRun } from './sim-body-adaptation.mjs';
+import { adaptRun, intensityCap } from './sim-body-adaptation.mjs';
 import { appearanceRun } from './sim-body-sensory.mjs';
 import {
-  initial as endocrineInitial, advance as endocrineAdvance, readouts as endocrineReadouts,
+  initial as endocrineInitial, advance as endocrineAdvance, readouts as endocrineReadouts, P as ENDO,
 } from './sim-body-endocrine.mjs';
 import {
   initial as neuralInitial, advance as neuralAdvance, readouts as neuralReadouts,
@@ -129,18 +129,18 @@ function ingest(snap, fact) {
 
 // ---------------------------------------------------------------------------
 // 第 12 步：七个系统在同一份快照里按各自粒度推进（只读验证，不制造新事实）。
-// 循环/呼吸/体温按秒推 60 步/分钟；睡眠相位按分钟；免疫按小时；适应按天；
-// 外观每 15 分钟投影一次。读数进快照，但下游尚未被这些读数驱动。
+// 循环与呼吸按秒；体温与睡眠相位按分钟；免疫按小时；适应按天。
+// 外观每 15 分钟读取热、神经和睡眠读数。
 // ---------------------------------------------------------------------------
 const THERM_PHASES = [
-  { from: at(DAY1, '00:00'), to: at(DAY1, '08:00') - 1, env: 22, effort: 0 },
-  { from: at(DAY1, '08:00'), to: at(DAY1, '08:30') - 1, env: 18, effort: THERM.CLIMB },
-  { from: at(DAY1, '08:30'), to: at(DAY1, '08:45') - 1, env: 22, effort: 0 },
-  { from: at(DAY1, '08:45'), to: at(DAY1, '09:15') - 1, env: 18, effort: THERM.CLIMB },
-  { from: at(DAY1, '09:15'), to: at(DAY1, '14:30') - 1, env: 22, effort: 0 },
-  { from: at(DAY1, '14:30'), to: at(DAY1, '15:30') - 1, env: 20, effort: THERM.WALK },
-  { from: at(DAY1, '15:30'), to: at(DAY1, '23:00') - 1, env: 22, effort: 0 },
-  { from: at(DAY1, '23:00'), to: END, env: 22, effort: 0, clothing: true },
+  { from: at(DAY1, '00:00'), to: at(DAY1, '08:00') - 1, env: 22 },
+  { from: at(DAY1, '08:00'), to: at(DAY1, '08:30') - 1, env: 18 },
+  { from: at(DAY1, '08:30'), to: at(DAY1, '08:45') - 1, env: 22 },
+  { from: at(DAY1, '08:45'), to: at(DAY1, '09:15') - 1, env: 18 },
+  { from: at(DAY1, '09:15'), to: at(DAY1, '14:30') - 1, env: 22 },
+  { from: at(DAY1, '14:30'), to: at(DAY1, '15:30') - 1, env: 20 },
+  { from: at(DAY1, '15:30'), to: at(DAY1, '23:00') - 1, env: 22 },
+  { from: at(DAY1, '23:00'), to: END, env: 22, clothing: true },
 ];
 
 function initialBody() {
@@ -151,7 +151,7 @@ function initialBody() {
       t: 0,
       core: THERM.T_CORE0 * THERM.C_CORE,
       skin: THERM.T_SKIN0 * THERM.C_SKIN,
-      waterBody: THERM.WATER0,
+      waterBody: 0,
       waterSkin: 0,
       fuel: THERM.FUEL0,
       shivering: false,
@@ -164,6 +164,7 @@ function initialBody() {
     },
     sleepPhase: { S: 0.8, phaseOffset: 0, fatigue: 0.3, at: null },
     immune: { course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] },
+    lastTrainingDose: 0,
     adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
     sensory: { appearance: null },
     endocrine: endocrineInitial(),
@@ -173,11 +174,12 @@ function initialBody() {
   };
 }
 
-function stepBody(snap, t) {
+function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
   const b = snap.body;
-  const intensity = snap.activity.intensity;
+  const intensity = movement.dose;
   const act = Math.min(1, intensity / 2);
-  const posture = intensity > 0 ? '走动' : (snap.pose.standing ? '站' : '静坐');
+  const restingPosture = snap.pose.standing ? '站' : '静坐';
+  const effortAt = (sec) => movement.perSecond[sec - (t - 1) * 60 - 1];
   // 本分钟内的起身：姿势事实的秒级时刻落在本分钟，只在这一分钟触发一次等量转移。
   const rising = snap.pose.changed && snap.pose.changed.at === t && snap.pose.changed.phase === '起身';
   const standAt = rising ? (t - 1) * 60 + 1 : 0;
@@ -185,7 +187,8 @@ function stepBody(snap, t) {
   // 循环：本分钟 60 秒，姿势与活动由已结算的实际量决定
   const circ = circSim({
     from: b.circulation, until: t * 60, standAt, dayMode: true,
-    activityOf: () => act, postureOf: () => posture,
+    activityOf: (sec) => clamp(effortAt(sec) / 2, 0, 1),
+    postureOf: (sec) => effortAt(sec) > 0 ? '走动' : restingPosture,
   });
   b.circulation = circ.state;
 
@@ -193,7 +196,7 @@ function stepBody(snap, t) {
   const circMap = new Map(circ.rows.map((r) => [r.t, r]));
   const resp = respSim({
     from: b.respiration, duration: t * 60, circulationOf: (sec) => circMap.get(sec),
-    walkingOf: () => intensity > 0,
+    walkingOf: (sec) => effortAt(sec) > 0,
   });
   b.respiration = resp.state;
   b.lastResp = resp.rows[resp.rows.length - 1];
@@ -202,15 +205,24 @@ function stepBody(snap, t) {
   const ph = THERM_PHASES.find((p) => t >= p.from && t <= p.to);
   const therm = thermSim({
     from: b.thermal, dayMode: true,
-    phases: [{ from: t, to: t, env: ph.env, effort: ph.effort ?? 0, clothing: ph.clothing ?? false }],
+    phases: [{ from: t, to: t, env: ph.env, effort: act, clothing: ph.clothing ?? false,
+      coreTarget: (immune?.tempTarget ?? THERM.T_CORE0) + (cycle?.bbtShift ?? 0),
+      sweatWaterAvailable: snap.fluid.available.water }],
   });
   b.thermal = therm.state;
+  const thermalRow = therm.rows.at(-1);
 
-  // 睡眠相位：按清醒/睡眠确认状态推进 1 分钟
-  b.sleepPhase.S = advanceS(b.sleepPhase.S, [{
+  // 睡眠相位：按清醒/睡眠确认状态推进 1 分钟。
+  // 黄体期 sleepQualityPenalty 只减慢已确认入睡期间的债恢复，不触碰睡/醒事实本身。
+  const prevS = b.sleepPhase.S;
+  let nextS = advanceS(prevS, [{
     from: (t - 1) / 60, to: t / 60,
     state: snap.sleep.state === 'asleep' ? 'sleep' : 'awake',
   }]);
+  const qPenalty = cycle && snap.sleep.state === 'asleep'
+    ? clamp(cycle.sleepQualityPenalty ?? 0, 0, 1) : 0;
+  if (qPenalty > 0) nextS = prevS + (nextS - prevS) * (1 - qPenalty);
+  b.sleepPhase.S = nextS;
 
   // 免疫：每小时推进 1 小时；病程事实按 onset 进入 course，缺席时保持健康读数
   if (t % 60 === 0) {
@@ -219,12 +231,21 @@ function stepBody(snap, t) {
       .map((f) => ({ id: f.id, onset: f.onset }));
     b.immune = runIllness(1, ill, b.immune);
   }
-  // 适应：入睡时刻推进 1 天长期适应
-  if (t === at(DAY1, '23:00')) b.adaptation = adaptRun(b.adaptation, [{ type: 'tick', days: 1 }]);
+  // 日界结算本日已完成剂量的增量，随后窗口才消费新能力。
+  if (t % 1440 === 0) {
+    const events = [];
+    if (connectAdaptation) {
+      const dailyDose = snap.activity.minutes - b.lastTrainingDose;
+      events.push({ type: 'train', id: `train-${t}`, dose: dailyDose / 60 });
+    }
+    events.push({ type: 'tick', days: 1 });
+    b.adaptation = adaptRun(b.adaptation, events);
+    b.lastTrainingDose = snap.activity.minutes;
+  }
   // 外观：每 15 分钟投影一次，读体温/交感/汗余额
   if (t % 15 === 0) {
     const app = appearanceRun({
-      sympathetic_tone: 0.5 + 0.5 * act,
+      sympathetic_tone: b.neural.sym,
       core_temperature: b.thermal.core / THERM.C_CORE,
       skin_sweat: b.thermal.waterSkin, // 读真实皮肤水余额
       eye_redness: Math.max(0, Math.min(100, 30 + 70 * b.sleepPhase.S)), // 读睡眠债
@@ -241,11 +262,11 @@ function stepBody(snap, t) {
 
   // 内分泌与神经：每 5 分钟推 5 步（全天运行超过 30 s，按任务书降频）。
   // 输入全取当天已有的读数/事实，不新增事实类型。血糖用能量模块的 glucosePool
-  // （本联合模拟里 1 g≈1 mmol/L 的合成映射，非临床换算）；渗透压用现有体液可用水
-  // 相对初值的偏离合成；应激用活动强度与疲劳合成；小时由 t 换算。
+  // （合成映射）；渗透压用可用池水盐浓度代理，应激来自活动强度与疲劳。
   if (t % 5 === 0) {
     const glucose = snap.energy.circulation.glucosePool;
-    const osmolality = clamp(290 + (RENAL_START.water - snap.fluid.available.water) / 100, 280, 320);
+    const concentration = snap.fluid.available.salt / Math.max(1, snap.fluid.available.water);
+    const osmolality = clamp(290 * concentration / (RENAL_START.salt / RENAL_START.water), 280, 320);
     const stress = clamp(act * 0.6 + snap.fatigue * 0.4, 0, 1);
     const hour = (t / 60) % 24;
     const input = {
@@ -255,7 +276,10 @@ function stepBody(snap, t) {
     };
     b.endocrine = endocrineAdvance(b.endocrine, input, 5);
     b.neural = neuralAdvance(b.neural, {
-      stress, hr: lastCirc.hr, spo2: lastResp.spo2,
+      stress, hr: lastCirc.hr, spo2: lastResp.spo2, glucose,
+      brainSupply: lastCirc.brainFlow / 735 * (lastResp.spo2 / 98),
+      osmolality, bladderWater: snap.fluid.bladder.water,
+      hunger: b.gut?.hunger,
       coreTemp: b.thermal.core / THERM.C_CORE,
       asleep: snap.sleep.state === 'asleep', motorCommand: act,
       gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
@@ -287,12 +311,16 @@ function stepBody(snap, t) {
     cortisol: er.cortisol,
     arousal: nr.arousal,
     sleepDebtNeural: nr.sleepDebt,
+    perceivedThirst: b.neural.interoception?.thirst ?? null,
+    perceivedVoidUrge: b.neural.interoception?.voidUrge ?? null,
+    perceivedHunger: b.neural.interoception?.hunger ?? null,
     cycleDay: rp.cycleDay,
     cyclePhase: rp.phase,
     dysmenorrheaPain: rp.dysmenorrheaPain,
     serotoninDip: rp.serotoninDip,
     bbtShift: rp.bbtShift,
   };
+  return thermalRow.sec;
 }
 
 function initialSnapshot() {
@@ -345,22 +373,26 @@ function digestionEvents(snap) {
   }).sort((a, b) => a.t - b.t);
 }
 
-function settleActivity(activity, due) {
+function settleActivity(activity, due, staminaCap, longTermCap) {
   const changes = due.filter((fact) => fact.kind === K.ACT)
     .sort((a, b) => (a.second ?? 0) - (b.second ?? 0));
   let previous = 0;
   let doseSeconds = 0;
   let activeSeconds = 0;
+  const perSecond = Array(60).fill(0);
   for (const fact of [...changes, { second: 60 }]) {
     const second = fact.second ?? 0;
     assert.ok(Number.isInteger(second) && second >= 0 && (fact.kind ? second < 60 : second === 60));
     const elapsed = second - previous;
-    doseSeconds += elapsed * activity.intensity;
-    if (elapsed > 0 && activity.intensity > 0) {
+    // 免疫耐力上限与长时能力上限是两本独立的账，分开相乘，不与当天疲劳混淆。
+    const actual = activity.intensity * staminaCap * clamp(longTermCap, 0, 1);
+    perSecond.fill(actual, previous, second);
+    doseSeconds += elapsed * actual;
+    if (elapsed > 0 && actual > 0) {
       activeSeconds += elapsed;
       const action = activity.action;
       activity.byAction[action] = (activity.byAction[action] ?? 0) + elapsed / 60;
-      if (action === '爬楼') activity.climbed += elapsed * activity.intensity / 4;
+      if (action === '爬楼') activity.climbed += elapsed * actual / 4;
     }
     if (fact.kind && fact.phase === '开始') {
       activity.action = fact.action;
@@ -374,7 +406,7 @@ function settleActivity(activity, due) {
   }
   const dose = doseSeconds / 60;
   activity.minutes += dose;
-  return { dose, activeFraction: activeSeconds / 60 };
+  return { dose, activeFraction: activeSeconds / 60, perSecond };
 }
 
 // 分钟步进：先发生序取事实，再走各子系统流量，每一步守恒由各子系统自身断言。
@@ -383,6 +415,9 @@ function settleTo(snap, target, opts = {}) {
     if (opts.shouldAbort && opts.shouldAbort(snap, snap.t + 1)) return false;
     const t = snap.t + 1;
     const due = snap.facts.filter((f) => f.at === t).sort((a, b) => a.seq - b.seq);
+    const immune = opts.connectIllness === false ? null : snap.body.immune;
+    const cycle = opts.connectCycle === false ? null : snap.body.reproductive;
+    const connectAdaptation = opts.connectAdaptation !== false;
 
     // 1) 真实逐分钟消化吸收（复用 sim-body-digestion.run）
     const devents = digestionEvents(snap);
@@ -392,7 +427,7 @@ function settleTo(snap, target, opts = {}) {
       events: devents, from: snap.digestion, until: t,
       drive: () => ({
         sympathetic: Math.max(0, Math.min(1, snap.body.neural.sym)),
-        vagal: snap.activity.intensity > 0 ? 0.55 : 0.35,
+        vagal: snap.body.neural.par,
       }),
     });
     snap.digestion = digest.state;
@@ -403,6 +438,7 @@ function settleTo(snap, target, opts = {}) {
         proteinInflux: drow.proteinInflux,
         fatInflux: drow.fatInflux,
         vagalAfferent: drow.vagalAfferent,
+        hunger: drow.hunger * (immune?.appetite ?? 1),
       };
     }
     assert.ok(flow && flow.t === t, `t=${t} 消化流水缺失`);
@@ -443,7 +479,14 @@ function settleTo(snap, target, opts = {}) {
         `t=${t} 排便${ledgerKey}只按消化流水外排`);
     }
     // 活动事实可在分钟内切段，各分钟账本接收时间加权后的实际剂量。
-    const { dose: intensity, activeFraction } = settleActivity(snap.activity, due);
+    const adaptCap = connectAdaptation ? intensityCap(snap.body.adaptation) : 1;
+    const priorResp = snap.body.lastResp;
+    // 下一分钟只消费已完成的供需读数。严重短缺才限制动作，避免把静息供氧当运动上限。
+    const oxygenCap = opts.connectMuscleOxygen === false || (priorResp?.muscleDemand ?? 0) <= 75
+      ? 1 : clamp(priorResp.muscleDelivery / (0.65 * priorResp.muscleDemand), 0, 1);
+    const movement = settleActivity(snap.activity, due,
+      Math.min(oxygenCap, clamp(immune?.staminaCap ?? 1, 0, 1)), adaptCap);
+    const { dose: intensity, activeFraction } = movement;
     // 肝碳分流使用真实吸收；氮入账只写同一份肾账。
     const split = liverAdvance(snap.liver.state, flow, t, () => activeFraction, true, snap.liver.totals, { exportGlucose: true });
     if (split.nIn > 1e-12) {
@@ -467,12 +510,16 @@ function settleTo(snap, target, opts = {}) {
       const fw = Math.min(snap.fluid.available.water * 0.0008, 2);
       const fs = Math.min(snap.fluid.available.salt * 0.0008, 0.2);
       const fn = Math.min(snap.fluid.available.ureaNitrogen * 0.0004, 0.01);
+      const hormones = snap.body.endocrine;
+      const waterRatio = clamp(0.5 + (hormones.adh - ENDO.BASE.adh) * 0.006, 0.4, 0.9);
+      const saltRatio = clamp(0.8 + (hormones.aldosterone - ENDO.BASE.aldosterone) * 0.001, 0.65, 0.97);
+      const waterReabsorbed = fw * waterRatio;
       snap.fluid = renalApply(snap.fluid, {
         id: `kidney-${t}`, kind: 'kidney',
         filter: { water: fw, salt: fs, nitrogen: fn },
-        reabsorb: { water: fw * 0.5, salt: fs * 0.8, nitrogen: fn * 0.5 },
+        reabsorb: { water: waterReabsorbed, salt: fs * saltRatio, nitrogen: fn * 0.5 },
       });
-      snap.totals.urine += fw * 0.5;
+      snap.totals.urine += fw - waterReabsorbed;
     }
 
     // 4) 糖/能量：复用 glucose.advance，活动实际量进 utilization。
@@ -518,14 +565,13 @@ function settleTo(snap, target, opts = {}) {
       }
     }
     // 7) 身体读数：循环/呼吸/体温/睡眠相位/免疫/适应/外观（分钟级投影）
-    stepBody(snap, t);
+    const secreted = stepBody(snap, t, movement, immune, cycle, connectAdaptation);
 
-    // 7b) 出汗：dayMode 下体温账只报温度、不结算水，汗水量由活动实际量给出（单一来源）。
-    if (intensity > 0 && snap.fluid.available.water > 2 && snap.fluid.available.salt > 0.02) {
-      const sw = Math.min(intensity * 1.5, snap.fluid.available.water);
-      const ss = Math.min(intensity * 0.1, snap.fluid.available.salt);
-      snap.fluid = renalApply(snap.fluid, { id: `sweat-${t}`, kind: 'sweat', water: sw, salt: ss });
-      snap.totals.sweat += sw;
+    // 汗由热模型定量，体液账只扣一次。蒸发和滴落只消耗体表余额。
+    if (secreted > 0) {
+      const salt = Math.min(secreted / 15, snap.fluid.available.salt);
+      snap.fluid = renalApply(snap.fluid, { id: `sweat-${t}`, kind: 'sweat', water: secreted, salt });
+      snap.totals.sweat += secreted;
     }
 
     // 7c) 呼吸不显性失水：从可用体液出体，与体温账蒸发分开记。
@@ -883,6 +929,68 @@ console.log('[秒级回放] 08:01、08:05、08:06、08:07 同版校正，迟到�
 console.log('[测试8] 联合覆盖与未接入系统区分、不伪称全身联通：通过');
 
 // ---- 测试 9：读数随昼夜变化（睡眠债夜间下降） ----
+// 相同滤过底盘，比较激素作用后的真实库存与产尿。
+const renalComparison = [false, true].map((high) => {
+  const snap = initialSnapshot();
+  if (high) Object.assign(snap.body.endocrine, { adh: 40, aldosterone: 240 });
+  settleTo(snap, 1);
+  renalValidate(snap.fluid);
+  return snap.fluid;
+});
+const [renalLow, renalHigh] = renalComparison;
+assert.ok(renalHigh.bladder.water < renalLow.bladder.water);
+assert.ok(renalHigh.bladder.salt < renalLow.bladder.salt);
+assert.ok(renalHigh.available.water > renalLow.available.water);
+assert.ok(renalHigh.available.salt > renalLow.available.salt);
+assert.ok(Math.abs(baseSnap.body.thermal.secTotal - baseSnap.fluid.external.sweat.water) < 1e-9);
+assert.ok(Math.abs(baseSnap.body.thermal.secTotal - baseSnap.body.thermal.waterSkin
+  - baseSnap.body.thermal.evapTotal - baseSnap.body.thermal.dripTotal) < 1e-9);
+console.log(`[肾激素下游] 低/高输入的产尿 ${renalLow.bladder.water.toFixed(2)} / ${renalHigh.bladder.water.toFixed(2)} mL，尿盐 ${renalLow.bladder.salt.toFixed(3)} / ${renalHigh.bladder.salt.toFixed(3)}；热分泌与体液汗账一致。`);
+// 黄体期供应生殖模型的模拟相位，比较睡眠恢复和核心目标。
+// 必须逐天经过第 14 日的 LH 峰确认排卵，黄体期才有 bbtShift；一次性跳到 d21 会丢失排卵确认。
+const lutealFixture = () => {
+  let s = reproductiveInitial(0, 0);
+  for (let d = 0; d <= 20; d++) s = reproductiveAdvance(s, d * 86400000, {});
+  assert.ok(s.bbtShift > 0 && s.sleepQualityPenalty > 0, '逐天推进后黄体期才有升温与睡眠惩罚');
+  return s;
+};
+const cycleComparison = [false, true].map((connected) => {
+  const snap = initialSnapshot();
+  snap.body.reproductive = lutealFixture();
+  ingest(snap, F('sleep-cycle', K.SLEEP, 1));
+  settleTo(snap, 60, { connectCycle: connected });
+  return snap;
+});
+const [cycleOpen, cycleLinked] = cycleComparison;
+assert.ok(cycleLinked.body.sleepPhase.S > cycleOpen.body.sleepPhase.S);
+assert.ok(cycleLinked.body.readouts.coreTemp > cycleOpen.body.readouts.coreTemp);
+assert.deepEqual(cycleLinked.sleep, cycleOpen.sleep);
+// 缺 genital_blood_flow 输入的痛经估算（按 0 供血偏重）只作读数，不得驱动动作。
+const painFixture = (connected) => {
+  const snap = initialSnapshot();
+  for (const f of FACTS) ingest(snap, f); // 含爬楼/走路，检验动作不被痛经改写
+  snap.body.reproductive = reproductiveAdvance(reproductiveInitial(0, 0), 86400000, {});
+  settleTo(snap, 930, { connectCycle: connected });
+  return snap;
+};
+const painOpen = painFixture(false), painLinked = painFixture(true);
+assert.ok(painLinked.body.reproductive.dysmenorrheaPain > 50, '缺供血时痛经估算确实偏高');
+assert.equal(painLinked.activity.minutes, painOpen.activity.minutes, '痛经估算不得驱动动作');
+assert.equal(painLinked.body.immune.staminaCap, painOpen.body.immune.staminaCap, '痛经估算不写免疫耐力上限');
+console.log(`[周期下游] 核心温 ${cycleOpen.body.readouts.coreTemp.toFixed(3)} → ${cycleLinked.body.readouts.coreTemp.toFixed(3)} °C，`
+  + `睡眠债 S 不接入 ${cycleOpen.body.sleepPhase.S.toFixed(5)} / 接入 ${cycleLinked.body.sleepPhase.S.toFixed(5)}；`
+  + `痛经 ${painLinked.body.reproductive.dysmenorrheaPain}/100 时动作量 ${painLinked.activity.minutes.toFixed(1)} 与不接入相同。`);
+const oxygenComparison = [false, true].map((connected) => {
+  const snap = initialSnapshot();
+  snap.body.lastResp = { muscleDemand: 500, muscleDelivery: 130 };
+  ingest(snap, F('oxygen-walk', K.ACT, 1, { phase: '开始', action: '走路', intensity: 1 }));
+  settleTo(snap, 1, { connectMuscleOxygen: connected });
+  return snap;
+});
+assert.equal(oxygenComparison[0].activity.minutes, 1);
+assert.ok(Math.abs(oxygenComparison[1].activity.minutes - 0.4) < 1e-12);
+assert.ok(oxygenComparison[1].energy.totals.utilization < oxygenComparison[0].energy.totals.utilization);
+console.log(`[肌肉供氧下游] 前一拍供氧短缺时，实际活动剂量 ${oxygenComparison[0].activity.minutes.toFixed(2)}→${oxygenComparison[1].activity.minutes.toFixed(2)}。`);
 const roSnap = initialSnapshot();
 for (const f of FACTS) ingest(roSnap, f);
 let debtAtBed = null;
@@ -921,6 +1029,29 @@ assert.equal(baseSnap.body.immune.course, 0, '健康日无病程读数');
 assert.ok(illSnap.body.immune.course > 0.5, `病程读数须进入 course：${illSnap.body.immune.course.toFixed(3)}`);
 assert.ok(illSnap.body.immune.tempTarget > 37.5, `设定点须上调：${illSnap.body.immune.tempTarget.toFixed(2)}`);
 assert.ok(illSnap.body.immune.appetite < 0.9, `食欲须下降：${illSnap.body.immune.appetite.toFixed(2)}`);
+const eveningStart = F('evening-start', K.ACT, 1205, { phase: '开始', action: '走路', intensity: 1 });
+const eveningStop = F('evening-stop', K.ACT, 1225, { phase: '停止', action: '走路', intensity: 0 });
+const illnessComparison = [true, false].map((connectIllness) => {
+  const snap = initialSnapshot();
+  for (const fact of [...FACTS, eveningStart, eveningStop]) ingest(snap, fact);
+  ingest(snap, F('fever-onset', K.ILL, 1080, { onset: 0.9 }));
+  settleTo(snap, 1230, { connectIllness });
+  return snap;
+});
+const [illConnected, illDisconnected] = illnessComparison;
+assert.deepEqual(illConnected.body.immune, illDisconnected.body.immune);
+assert.ok(illConnected.body.readouts.coreTemp > illDisconnected.body.readouts.coreTemp + 0.3);
+assert.ok(illConnected.activity.minutes < illDisconnected.activity.minutes);
+assert.ok(illConnected.body.gut.hunger < illDisconnected.body.gut.hunger);
+assert.deepEqual(illConnected.digestion.totalMeal, illDisconnected.digestion.totalMeal);
+assert.ok(illConnected.energy.totals.utilization < illDisconnected.energy.totals.utilization);
+assert.equal(baseSnap.body.neural.interoception.glucose, baseSnap.energy.circulation.glucosePool);
+assert.equal(illConnected.body.readouts.perceivedHunger, illConnected.body.gut.hunger);
+assert.ok(illConnected.body.readouts.perceivedHunger < illDisconnected.body.readouts.perceivedHunger);
+assert.ok(baseSnap.body.readouts.perceivedVoidUrge > 0, '膀胱库存进入尿意投影');
+assert.ok(baseSnap.body.readouts.perceivedThirst != null, '水盐代理进入口渴投影');
+assert.ok(baseSnap.morningResults[481].climbed > secondRestarted.morningResults[481].climbed);
+console.log(`[免疫下游] 核心温 ${illConnected.body.readouts.coreTemp.toFixed(2)} / ${illDisconnected.body.readouts.coreTemp.toFixed(2)}，活动剂量 ${illConnected.activity.minutes.toFixed(2)} / ${illDisconnected.activity.minutes.toFixed(2)}，饥饿 ${illConnected.body.gut.hunger.toFixed(2)} / ${illDisconnected.body.gut.hunger.toFixed(2)}。`);
 console.log('[测试11] 病程事实驱动免疫读数：通过');
 
 // ---- 测试 12：餐盐随消化吸收交接（胃肠盐下降、外部进项如实、肾账守恒） ----
@@ -963,6 +1094,36 @@ assert.ok(!('estrogen_level' in repro), '生殖不写雌激素真值');
 assert.ok(!('progesterone_level' in repro), '生殖不写孕酮真值');
 assert.equal(repro.flags.pendingSignals.length, 4, '四条暂挂信号都在');
 console.log('[测试15] 生殖系统按天进快照（周期第 2 天、痛经 >50、无激素真值、四条暂挂）：通过');
+
+// ---- 测试 16（新增）：长期适应按已完成剂量一次结算，次日能力独立限幅 ----
+// 纯合成开/关对照：同一份事实、同一低储备（长时能力弱）初始态，只切 connectAdaptation。
+function adaptationFixture(connect) {
+  const snap = initialSnapshot();
+  for (const f of FACTS) ingest(snap, f);
+  Object.assign(snap.body.adaptation, {
+    age: 1, adaptation: 0, fatigue: 0.3, reserve: 0.4,
+    trainedToday: false, seen: [], log: [],
+  });
+  settleTo(snap, END, { connectAdaptation: connect });
+  return snap;
+}
+const adaptOn = adaptationFixture(true);
+const adaptOff = adaptationFixture(false);
+assert.ok(adaptOn.activity.minutes < adaptOff.activity.minutes,
+  `长时能力上限须压低实际强度：接入 ${adaptOn.activity.minutes.toFixed(1)} < 不接入 ${adaptOff.activity.minutes.toFixed(1)}`);
+assert.ok(adaptOn.energy.totals.utilization < adaptOff.energy.totals.utilization,
+  '长时能力限幅经实际剂量传到糖利用');
+assert.ok(adaptOn.body.adaptation.adaptation > 0, '当天已完成剂量计入适应');
+assert.equal(adaptOff.body.adaptation.adaptation, 0, '关掉反馈时不结算训练剂量');
+assert.ok(Math.abs(adaptOn.body.adaptation.adaptation - 0.05 * adaptOn.activity.minutes / 60) < 1e-9,
+  '计入的适应严格来自限幅后已完成的剂量，且只结算一次');
+assert.equal(adaptOn.body.adaptation.reserve, 0.4, '结算训练剂量不重做耗能');
+assert.equal(adaptOn.body.adaptation.fatigue, 0.3, '结算训练剂量不重做当天疲劳');
+assert.equal(adaptOn.body.immune.staminaCap, adaptOff.body.immune.staminaCap, '长时能力与免疫耐力上限分账');
+console.log(`[长期适应] 能力上限开/关：实际强度 ${adaptOn.activity.minutes.toFixed(1)} / ${adaptOff.activity.minutes.toFixed(1)}，`
+  + `糖利用 ${adaptOn.energy.totals.utilization.toFixed(1)} / ${adaptOff.energy.totals.utilization.toFixed(1)} g，`
+  + `适应 ${adaptOn.body.adaptation.adaptation.toFixed(3)} / ${adaptOff.body.adaptation.adaptation.toFixed(3)}；`
+  + `储备/疲劳/免疫耐力均不被重做。`);
 
 // ---------------------------------------------------------------------------
 // 输出

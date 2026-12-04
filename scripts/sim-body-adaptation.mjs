@@ -12,6 +12,7 @@ const P = Object.freeze({
   ADAPT_GAIN: 0.05,     // 每单位实际完工输出累积的适应剂量
   FATIGUE_GAIN: 0.5,    // 每单位实际完工输出累积的当天疲劳
   RESERVE_COST: 0.1,    // 每单位实际完工输出消耗的储备
+  CAP_REF: 0.8,         // 长时能力上限的参照容量（初始 age=1,adaptation=0,reserve=0.8），使基线封顶为 1
   MEAL_RESERVE: 0.2,    // 一次进食入账的储备
   SAT_TAU: 1,           // 短时饱食恢复时间常数（天，最快）
   RES_TAU: 14,          // 储备恢复时间常数（天）
@@ -34,6 +35,12 @@ const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}
 export function capacity(s) {
   return s.age * (1 + s.adaptation) * s.reserve;
 }
+// 下一天的最大实际强度上限：仅由年龄/训练适应/储备决定，0–1。
+// 基线（初始状态）恰为 1，故接入全天不会改动原断言；储备不足或去适应才会压低。
+// 与当天疲劳（fatigue）与免疫 staminaCap 是两本独立的账，不在此相乘。
+export function intensityCap(s) {
+  return clamp(capacity(s) / P.CAP_REF, 0, 1);
+}
 export function adaptRun(init, events) {
   let s = { ...init, seen: [...init.seen], log: [...init.log] };
   for (const ev of events) {
@@ -52,6 +59,16 @@ export function adaptRun(init, events) {
       s.reserve = clamp(s.reserve - P.RESERVE_COST * out, 0, 1);
       s.trainedToday = true;
       s.log.push(out);
+      continue;
+    }
+    // 已完成剂量只结算一次：直接按实际完工量计适应，不重算能力（capacity）、
+    // 不重复扣储备、不动当天疲劳。与 activity（请求→封顶→三本账）分开，避免重做动作能力或耗能。
+    if (ev.type === 'train') {
+      if (s.seen.includes(ev.id)) continue;
+      s.seen.push(ev.id);
+      assert.ok(Number.isFinite(ev.dose) && ev.dose >= 0, '实际训练剂量须为有限非负数');
+      s.adaptation += P.ADAPT_GAIN * ev.dose;
+      s.trainedToday ||= ev.dose > 0;
       continue;
     }
     if (ev.type === 'rest') {
@@ -196,6 +213,21 @@ assert.ok(lowReserveOut < fitOut, '可用储备单独压低同路段输出');
 const tiredOut = adaptRun({ ...fitClean, fatigue: 0.5 }, [{ type: 'activity', id: 'z', requested: 1 }]).log.at(-1);
 assert.ok(tiredOut < fitOut, '当天疲劳单独压低同路段输出');
 console.log('[A] 年龄漂移+实际完工计剂量+封顶+疲劳/休息+停练去适应+四因素分解释：通过');
+
+// A2. 已完成剂量只结算一次：不重算能力、不重扣储备、不动当天疲劳；长时能力独立限幅。
+const D0 = Object.freeze({ ...A0, reserve: 0.4, fatigue: 0.3 });
+const trainEv = { type: 'train', id: 'dose-day1', dose: 1 };
+const trainedOnce = adaptRun(D0, [trainEv]);
+const trainedTwice = adaptRun(D0, [trainEv, { ...trainEv }]);
+near(trainedOnce.adaptation, 0.05, '已完成剂量计入适应');
+assert.equal(trainedTwice.adaptation, trainedOnce.adaptation, '同一剂量 id 只结算一次');
+near(trainedOnce.fatigue, 0.3, '结算剂量不重做当天疲劳');
+near(trainedOnce.reserve, 0.4, '结算剂量不重做耗能（储备不变）');
+const weakCap = intensityCap(D0);
+const strongCap = intensityCap({ ...A0, adaptation: 2, reserve: 1 });
+assert.ok(weakCap < 1 && strongCap === 1, '年龄/训练/储备决定长时能力上限，基线封顶为 1');
+console.log(`[A2] 已完成剂量一次结算（适应 ${D0.adaptation}→${trainedOnce.adaptation}，储备/疲劳不变）`
+  + ` + 长时能力独立限幅（${weakCap.toFixed(4)} / ${strongCap.toFixed(4)}）：通过`);
 
 // B. 低摄入数周后恢复，短时饱食、储备、周期预测三条按不同速率各自恢复。
 const B0 = Object.freeze({ day: 0, satiation: 1, reserve: 1, cyclePredict: 1 });

@@ -19,6 +19,7 @@ export const P = Object.freeze({
   WALK: 0.5, CLIMB: 1, STEP: 1, ACT_HEAT: 4, FUEL_ACT: 0.2,
   FATIGUE_UP: 0.015, FATIGUE_DOWN: 0.006,
   HEAT_LIMIT: 39.5, HEAT_MARGIN: 0.8,
+  DAY_EVAP_COOL_PER_ML: 0.015, // 合成日尺度蒸发降温 °C/mL
   DAY_TAU: 30, DAY_EFFORT_HEAT: 0.6, // 日尺度（dayMode）稳态趋近的时间常数（分钟）与活动升温幅度
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -72,7 +73,7 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
       const effort = ph.effort ?? 0;
       const env = ph.env;
       const clothing = ph.clothing ?? false;
-      const target = P.T_CORE0 + P.DAY_EFFORT_HEAT * effort
+      const target = (ph.coreTarget ?? P.T_CORE0) + P.DAY_EFFORT_HEAT * effort
         + (clothing ? 0.15 : 0) + (env > 28 ? 0.25 : 0) + (env < 15 ? -0.25 : 0);
       coreT += (target - coreT) * (1 - Math.exp(-1 / P.DAY_TAU));
       skinT += (coreT - 3 + 0.1 * (env - 22) - skinT) * 0.25;
@@ -84,13 +85,18 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
       } else {
         fatigue = clamp(fatigue - P.FATIGUE_DOWN, 0, 1);
       }
-      const sweat = Math.max(0, coreT - P.SWEAT_CORE0) * P.SWEAT_GAIN * 60
-        + P.SWEAT_EFFORT * effort * 60;
-      const sec = Math.min(waterBody, sweat);
-      waterBody -= sec; waterSkin += sec; secTotal += sec;
+      const externalSweat = ph.sweatWaterAvailable != null;
+      const sweat = externalSweat
+        ? 3 * effort + 0.5 * Math.max(0, coreT - 37.5)
+        : Math.max(0, coreT - P.SWEAT_CORE0) * P.SWEAT_GAIN * 60 + P.SWEAT_EFFORT * effort * 60;
+      const sec = Math.min(externalSweat ? ph.sweatWaterAvailable : waterBody, sweat);
+      if (!externalSweat) waterBody -= sec;
+      waterSkin += sec;
+      secTotal += sec;
       const evap = Math.min(waterSkin, P.EVAP_BASE * 60 * (clothing ? P.EVAP_CLOTH_MULT : 1));
       waterSkin -= evap; evapTotal += evap;
       evapHeatTotal += P.LATENT * evap;
+      if (externalSweat) coreT -= P.DAY_EVAP_COOL_PER_ML * evap;
       const drip = Math.max(0, waterSkin - P.SKIN_WATER_CAP);
       waterSkin -= drip; dripTotal += drip;
       if (effort > 0) {
@@ -197,6 +203,12 @@ const HOT = [
 const COOL = HOT.map((p) => ({ ...p, env: 18 }));
 
 if (import.meta.main) {
+const dayPhase = { from: 1, to: 10, effort: 0.7, env: 30 };
+const sweating = simulate({ dayMode: true, phases: [{ ...dayPhase, sweatWaterAvailable: 100 }] });
+const noSweat = simulate({ dayMode: true, phases: [{ ...dayPhase, sweatWaterAvailable: 0 }] });
+assert.ok(sweating.state.evapTotal > 0 && noSweat.state.evapTotal === 0);
+assert.ok(sweating.rows.at(-1).Tcore < noSweat.rows.at(-1).Tcore, '日尺度蒸发使核心降温');
+
 // ===========================================================================
 // 红灯：先写断言（simulate / applyMove / emptyLedger 为函数声明，可提前调用）
 // ===========================================================================

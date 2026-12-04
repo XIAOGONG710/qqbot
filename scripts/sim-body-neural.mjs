@@ -48,6 +48,7 @@ export function initial() {
 export function step(s, {
   stress = null, hr = null, spo2 = null, coreTemp = null, glucose = null,
   asleep = null, motorCommand = null, session = null, gutAfferent = null,
+  brainSupply = null, osmolality = null, bladderWater = null, hunger = null,
 } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (asleep != null) next.asleep = !!asleep;
@@ -69,7 +70,11 @@ export function step(s, {
   // 觉醒度 = 清醒基线 + 交感-副交感差 + 急性项。没有基线时静息算出来是负数被截成 0，
   // 白天（sym≈0.3、par≈0.5）就恒为 0——醒着的人不该是 0。
   const awakeBase = next.asleep ? 0.1 : 0.45;
-  next.arousal = clamp(awakeBase + (next.sym - next.par) + next.fast, 0, 1);
+  // Independent design proxies: low substrate and low perfusion limit alertness.
+  const glucoseLimit = glucose == null ? 0 : clamp((4 - glucose) / 4, 0, 1) * 0.3;
+  const perfusionLimit = brainSupply == null ? 0 : clamp((0.8 - brainSupply) / 0.8, 0, 1) * 0.4;
+  next.arousal = clamp(awakeBase + (next.sym - next.par) + next.fast
+    - Math.max(glucoseLimit, perfusionLimit), 0, 1);
 
   // ---- 睡眠债：醒着累积、睡着消解；认知残留只缓慢回落 ----
   if (next.asleep) {
@@ -84,7 +89,12 @@ export function step(s, {
   if (hr != null) {
     const gain = 1 + stressIn * P.FEAR_GAIN;
     const est = hr * gain * (1 + P.NOISE * noiseOf(next.t, 1));
-    next.interoception = { hr: est, glucose: glucose ?? null, coreTemp: coreIn };
+    next.interoception = {
+      hr: est, glucose, coreTemp: coreIn,
+      thirst: osmolality == null ? null : clamp((osmolality - 290) / 25, 0, 1),
+      voidUrge: bladderWater == null ? null : clamp((bladderWater - 180) / 320, 0, 1),
+      hunger,
+    };
   }
 
   next.t = s.t + DT;
@@ -149,6 +159,18 @@ if (import.meta.main) {
   assert.ok(afterHr.interoception.hr > 100, '读数进了估计');
   assert.ok(Number.isFinite(afterHr.sym) && afterHr.sym >= 0 && afterHr.sym <= 1, '张力仍在 0–1');
 
+  const adequate = advance(initial(), {
+    glucose: 5, brainSupply: 1, osmolality: 290, bladderWater: 150, hr: 70,
+  });
+  const lowSupply = advance(initial(), {
+    glucose: 2, brainSupply: 0.5, osmolality: 310, bladderWater: 450, hr: 70,
+  });
+  assert.ok(lowSupply.arousal < adequate.arousal);
+  assert.ok(advance(initial(), { glucose: 2, brainSupply: 1 }).arousal < adequate.arousal);
+  assert.ok(advance(initial(), { glucose: 5, brainSupply: 0.5 }).arousal < adequate.arousal);
+  assert.ok(lowSupply.interoception.thirst > adequate.interoception.thirst);
+  assert.ok(lowSupply.interoception.voidUrge > adequate.interoception.voidUrge);
+  assert.equal(advance(initial(), { hr: 70 }).interoception.thirst, null);
   console.log('[测试1] 自主两套独立：通过');
   console.log('[测试2] 睡眠债累积与消解：通过');
   console.log('[测试3] 偿还不对称：通过');
