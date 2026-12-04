@@ -15,18 +15,18 @@ export const P = {
   },
   // 基线（合成单位，只用于演示方向，不宣称是临床值）
   BASE: {
-    insulin: 8, glucagon: 60, epinephrine: 30, adh: 2.0, aldosterone: 150,
+    insulin: 8, glucagon: 80, epinephrine: 30, adh: 2.0, aldosterone: 150,
     cortisol: 300, crh: 0.5, acth: 25, melatonin: 10, t3: 4.0, t4: 15,
   },
   // 餐后与应激的增益
-  K_INSULIN: 22, // mU/L per mmol/L above 5.0
+  K_INSULIN: 4.2, // mU/L per mmol/L above 5.0（照 01-概览 十一节 k_i≈4.2，PMID 1916054）
   K_GLUCAGON: 40, // pg/mL per mmol/L below 5.0
   K_EPI: 90, // pg/mL at stress 1
   K_CRH: 1.2, // CRH 在 stress 1 时抬到 1.2
   K_ADH: 1.6, // pmol/L per mOsm/kg above 285
   K_ALDO: 60,
   // 清醒/睡眠时皮质醇的昼夜幅度（相对基线倍数）
-  CIRCADIAN: 1.6,
+  CIRCADIAN: 1.4,
   // 甲状腺慢性底色：冷暴露抬 T3 的幅度
   K_T3_COLD: 0.25,
 };
@@ -34,9 +34,20 @@ export const P = {
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const rateFor = (halfLife) => Math.log(2) / halfLife;
 
-// 昼夜相位：hour 0–24，清晨 6–8 点最高、午夜最低（余弦峰在 7 点）
+// 昼夜相位：hour 0–24，清晨 6–8 点最高、午夜最低。对称余弦的谷会落到 19 点，
+// 与「午夜最低」不符，所以用一张非对称的 24 小时相位表线性插值：7 点 1、0 点 −0.8。
+const PHASE_TABLE = [
+  [0, -0.8], [2, -0.6], [4, 0.1], [6, 0.75], [7, 1], [9, 0.85],
+  [12, 0.4], [15, -0.1], [18, -0.45], [21, -0.7], [24, -0.8],
+];
 export function circadian(hour) {
-  return Math.cos(((hour - 7) / 24) * 2 * Math.PI);
+  const h = ((hour % 24) + 24) % 24;
+  for (let i = 0; i < PHASE_TABLE.length - 1; i++) {
+    const [h0, v0] = PHASE_TABLE[i];
+    const [h1, v1] = PHASE_TABLE[i + 1];
+    if (h >= h0 && h <= h1) return v0 + ((h - h0) / (h1 - h0)) * (v1 - v0);
+  }
+  return -0.8;
 }
 
 export function initial() {
@@ -162,10 +173,12 @@ if (import.meta.main) {
   assert.ok(gHigh > gLow, `胰岛素高时胰高血糖素须被刺激抬升：${gLow.toFixed(1)} vs ${gHigh.toFixed(1)}`);
   assert.ok(gHigh > 0, '胰高血糖素不得归零');
 
-  // ---- 测试 4：皮质醇昼夜相位（7 点高、1 点低） ----
+  // ---- 测试 4：皮质醇昼夜相位（7 点高、0 点最低，午夜量级贴近文档约 155） ----
   const morning = advance(initial(), { hour: 7, glucose: 5 }, 240);
-  const night = advance(initial(), { hour: 1, glucose: 5 }, 240);
+  const night = advance(initial(), { hour: 0, glucose: 5 }, 240);
   assert.ok(morning.cortisol > night.cortisol, `清晨皮质醇须高于午夜：${morning.cortisol.toFixed(1)} vs ${night.cortisol.toFixed(1)}`);
+  assert.ok(night.cortisol < 220, `午夜皮质醇须压到文档量级附近（约 155）：${night.cortisol.toFixed(1)}`);
+  assert.ok(circadian(0) < circadian(19), `谷须在午夜而不是 19 点：${circadian(0).toFixed(2)} vs ${circadian(19).toFixed(2)}`);
 
   // ---- 测试 5：边界（非负、ADH 不因低渗转负、读数齐全） ----
   const weird = advance(initial(), { osmolality: 260, glucose: 2, stress: 0 }, 120);

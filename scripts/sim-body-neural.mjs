@@ -8,9 +8,10 @@ import assert from 'node:assert/strict';
 const DT = 1; // 分钟
 
 export const P = {
-  // 睡眠债：醒着累积、睡着消解，消解快于累积（Borbély 两过程模型的常见量级）
-  TAU_AWAKE: 18.2 * 60, // 醒着升 S 的时间常数（分钟）
-  TAU_ASLEEP: 4.2 * 60, // 睡着降 S 的时间常数（分钟）
+  // 睡眠债：醒着累积、睡着消解。规格要求「消解慢于累积」——熬夜一小时要多睡
+  // 不止一小时才还清（01-概览 事实4）。τ_down(18h) > τ_up(12h)。
+  TAU_AWAKE: 12 * 60, // 醒着升 S 的时间常数（分钟）
+  TAU_ASLEEP: 18 * 60, // 睡着降 S 的时间常数（分钟）
   TAU_RESIDUE: 3 * 1440, // 认知残留只缓慢回落
   // 自主张力
   TAU_SYM: 2, TAU_PAR: 3,
@@ -76,7 +77,7 @@ export function step(s, {
     next.sleepDebt = clamp(next.sleepDebt + (1 - next.sleepDebt) * (1 - Math.exp(-DT / P.TAU_AWAKE)), 0, 2);
   }
   next.cognitiveResidue *= Math.exp(-DT / P.TAU_RESIDUE);
-  if (!next.asleep && next.sleepDebt > 0.8) next.cognitiveResidue = clamp(next.cognitiveResidue + DT / P.TAU_AWAKE, 0, 0.5);
+  if (!next.asleep && next.sleepDebt > 0.75) next.cognitiveResidue = clamp(next.cognitiveResidue + DT / P.TAU_AWAKE, 0, 0.5);
 
   // ---- 内感受：对读数的估计带误差，且压力会放大（不是真实值） ----
   if (hr != null) {
@@ -121,8 +122,12 @@ if (import.meta.main) {
   s = advance(s, { asleep: true }, 120);
   assert.ok(s.sleepDebt < awakeDebt, `睡着两小时睡眠债须下降：${awakeDebt.toFixed(3)} → ${s.sleepDebt.toFixed(3)}`);
 
-  // ---- 测试 3：偿还不对称（消解快于累积，熬夜的债睡得更快还） ----
-  assert.ok(P.TAU_ASLEEP < P.TAU_AWAKE, '消解时间常数须小于累积');
+  // ---- 测试 3：偿还不对称（消解慢于累积，熬夜的债要多睡才还得清） ----
+  assert.ok(P.TAU_ASLEEP > P.TAU_AWAKE, '消解时间常数须大于累积');
+  let owed = advance(initial(), { asleep: false }, 120);
+  const debtAfterStayingUp = owed.sleepDebt;
+  owed = advance(owed, { asleep: true }, 120);
+  assert.ok(owed.sleepDebt > 0.3, `熬夜两小时补睡两小时，债仍高于熬夜前的 0.300：${debtAfterStayingUp.toFixed(3)} → ${owed.sleepDebt.toFixed(3)}`);
 
   // ---- 测试 4：内感受带误差（估计值与真实值不同，但在压力下被放大） ----
   const calm = advance(initial(), { hr: 70, stress: 0 }, 2);
