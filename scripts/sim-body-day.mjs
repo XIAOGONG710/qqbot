@@ -213,8 +213,8 @@ function stepBody(snap, t) {
     const app = appearanceRun({
       sympathetic_tone: 0.5 + 0.5 * act,
       core_temperature: b.thermal.core / THERM.C_CORE,
-      skin_sweat: 6,
-      eye_redness: 60,
+      skin_sweat: b.thermal.waterSkin, // 读真实皮肤水余额
+      eye_redness: Math.max(0, Math.min(100, 30 + 70 * b.sleepPhase.S)), // 读睡眠债
     }, { minutes: 15 });
     b.sensory.appearance = app.rows[app.rows.length - 1];
   }
