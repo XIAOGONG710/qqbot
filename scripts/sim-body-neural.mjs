@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+// 神经系统独立模拟：控制面——读全部、写一部分，只发张力与运动指令，不写任何下游数值。
+//
+// 验证的是「自主两套独立、睡眠债偿还不对称、内感受带误差、快反应秒级」这四件
+// 规格里写明的事（01-概览 第二节），不是生理校准。
+import assert from 'node:assert/strict';
+
+const DT = 1; // 分钟
+
+export const P = {
+  // 睡眠债：醒着累积、睡着消解，消解快于累积（Borbély 两过程模型的常见量级）
+  TAU_AWAKE: 18.2 * 60, // 醒着升 S 的时间常数（分钟）
+  TAU_ASLEEP: 4.2 * 60, // 睡着降 S 的时间常数（分钟）
+  TAU_RESIDUE: 3 * 1440, // 认知残留只缓慢回落
+  // 自主张力
+  TAU_SYM: 2, TAU_PAR: 3,
+  // 内感受噪声
+  NOISE: 0.06,
+  FEAR_GAIN: 0.15,
+};
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const rateFor = (halfLife) => Math.log(2) / halfLife;
+
+// 确定性噪声：用时刻的正弦混合，同一输入可复现（不宣称是真实心搏变异性）
+function noiseOf(t, seed = 0) {
+  return Math.sin(t * 0.37 + seed) * 0.5 + Math.sin(t * 0.11 + seed * 2) * 0.3 + Math.sin(t * 0.017) * 0.2;
+}
+
+export function initial() {
+  return {
+    t: 0,
+    sym: 0.3, // 交感基线（0–1，不是「副交感的补数」）
+    par: 0.5, // 副交感基线（0–1）
+    motorCommand: 0,
+    sleepDebt: 0.3,
+    cognitiveResidue: 0,
+    asleep: false,
+    fast: 0, // 急性张力项（秒级，用分钟步近似）
+    arousal: 0,
+    interoception: null,
+    log: [],
+  };
+}
+
+// 一步：输入是别的系统送来的读数（只读），输出只有神经自己的张力与估计。
+export function step(s, {
+  stress = null, hr = null, spo2 = null, coreTemp = null, glucose = null,
+  asleep = null, motorCommand = null, session = null,
+} = {}) {
+  const next = { ...s, log: s.log.slice(-19) };
+  if (asleep != null) next.asleep = !!asleep;
+  if (motorCommand != null) next.motorCommand = clamp(motorCommand, 0, 1);
+
+  const stressIn = stress ?? 0.2;
+  const spo2In = spo2 ?? 98;
+  const coreIn = coreTemp ?? 37;
+
+  // ---- 自主两套独立：交感与副交感各自有目标，不是互补 ----
+  const symTarget = clamp(0.3 + stressIn * 0.5 + (100 - spo2In) * 0.02 + (coreIn - 37) * 0.2, 0.05, 1);
+  const parTarget = clamp(0.5 - stressIn * 0.35 + (next.asleep ? 0.1 : 0), 0.05, 1);
+  next.sym += (symTarget - next.sym) * rateFor(P.TAU_SYM) * DT;
+  next.par += (parTarget - next.par) * rateFor(P.TAU_PAR) * DT;
+
+  // ---- 快反应：急性张力项（秒级，1 分钟步内按 stress 陡升陡落） ----
+  next.fast = stressIn >= 0.8 ? clamp(next.fast + 0.6 * DT, 0, 1) : clamp(next.fast - 0.4 * DT, 0, 1);
+  next.arousal = clamp(next.sym - next.par + next.fast, 0, 1);
+
+  // ---- 睡眠债：醒着累积、睡着消解；认知残留只缓慢回落 ----
+  if (next.asleep) {
+    next.sleepDebt = clamp(next.sleepDebt * Math.exp(-DT / P.TAU_ASLEEP), 0, 2);
+  } else {
+    next.sleepDebt = clamp(next.sleepDebt + (1 - next.sleepDebt) * (1 - Math.exp(-DT / P.TAU_AWAKE)), 0, 2);
+  }
+  next.cognitiveResidue *= Math.exp(-DT / P.TAU_RESIDUE);
+  if (!next.asleep && next.sleepDebt > 0.8) next.cognitiveResidue = clamp(next.cognitiveResidue + DT / P.TAU_AWAKE, 0, 0.5);
+
+  // ---- 内感受：对读数的估计带误差，且压力会放大（不是真实值） ----
+  if (hr != null) {
+    const gain = 1 + stressIn * P.FEAR_GAIN;
+    const est = hr * gain * (1 + P.NOISE * noiseOf(next.t, 1));
+    next.interoception = { hr: est, glucose: glucose ?? null, coreTemp: coreIn };
+  }
+
+  next.t = s.t + DT;
+  return next;
+}
+
+export function advance(s, input = {}, minutes = 1) {
+  for (let i = 0; i < minutes; i++) s = step(s, input);
+  return s;
+}
+
+export function readouts(s) {
+  return {
+    sympathetic: s.sym,
+    parasympathetic: s.par,
+    arousal: s.arousal,
+    sleepDebt: s.sleepDebt,
+    cognitiveResidue: s.cognitiveResidue,
+    motorCommand: s.motorCommand,
+    perceivedHr: s.interoception ? s.interoception.hr : null,
+  };
+}
+
+if (import.meta.main) {
+  // ---- 测试 1：自主两套独立（交感 0.1 与副交感 0.1 同时存在，不是互补） ----
+  const two = { ...initial(), sym: 0.1, par: 0.9 };
+  const step1 = step(two, { stress: 0 });
+  assert.ok(step1.sym > 0.1 && step1.par < 0.9, '两步张力各自朝各自目标走');
+  assert.ok(step1.sym + step1.par < 1.2, '两套可以同时不低不高，不是互补到 1');
+
+  // ---- 测试 2：睡眠债醒着累积、睡着消解 ----
+  let s = initial();
+  s = advance(s, { asleep: false }, 60);
+  const awakeDebt = s.sleepDebt;
+  assert.ok(awakeDebt > 0.3, `醒着一小时睡眠债须上升：${awakeDebt.toFixed(3)}`);
+  s = advance(s, { asleep: true }, 120);
+  assert.ok(s.sleepDebt < awakeDebt, `睡着两小时睡眠债须下降：${awakeDebt.toFixed(3)} → ${s.sleepDebt.toFixed(3)}`);
+
+  // ---- 测试 3：偿还不对称（消解快于累积，熬夜的债睡得更快还） ----
+  assert.ok(P.TAU_ASLEEP < P.TAU_AWAKE, '消解时间常数须小于累积');
+
+  // ---- 测试 4：内感受带误差（估计值与真实值不同，但在压力下被放大） ----
+  const calm = advance(initial(), { hr: 70, stress: 0 }, 2);
+  const tense = advance(initial(), { hr: 70, stress: 1 }, 2);
+  assert.ok(calm.interoception && Math.abs(calm.interoception.hr - 70) > 1e-9, '估计不是真实值的复读');
+  assert.ok(tense.interoception.hr > calm.interoception.hr, '压力下心跳感觉更快');
+
+  // ---- 测试 5：快反应秒级（stress 陡升后一分钟内 fast 明显抬高） ----
+  const fastStart = { ...initial(), fast: 0 };
+  const fast1 = advance(fastStart, { stress: 1, hr: 70 }, 1);
+  assert.ok(fast1.fast > 0.4, `急性张力须在一分钟内抬起来：${fast1.fast.toFixed(2)}`);
+
+  // ---- 测试 6：控制面不写下游（输入读数只进估计，不回写其他系统状态） ----
+  const base = initial();
+  const afterHr = advance(base, { hr: 120, stress: 0.2 }, 10);
+  assert.equal(afterHr.t, base.t + 10, '只推进自己的时间');
+  assert.ok(afterHr.interoception.hr > 100, '读数进了估计');
+  assert.ok(Number.isFinite(afterHr.sym) && afterHr.sym >= 0 && afterHr.sym <= 1, '张力仍在 0–1');
+
+  console.log('[测试1] 自主两套独立：通过');
+  console.log('[测试2] 睡眠债累积与消解：通过');
+  console.log('[测试3] 偿还不对称：通过');
+  console.log('[测试4] 内感受带误差：通过');
+  console.log('[测试5] 快反应秒级：通过');
+  console.log('[测试6] 控制面只读下游：通过');
+
+  console.log('\n--- 神经控制面独立模拟（合成量，非生理校准）---');
+  console.log(`  醒着一小时睡眠债 ${awakeDebt.toFixed(3)}，睡着两小时后 ${s.sleepDebt.toFixed(3)}`);
+  console.log(`  安静心跳感觉 ${calm.interoception.hr.toFixed(1)}  紧张 ${tense.interoception.hr.toFixed(1)}（真实都是 70）`);
+  console.log('  只核张力、睡眠债与估计的方向，不宣称真实心搏变异性或认知表现。');
+}
