@@ -18,6 +18,7 @@ const P = Object.freeze({
   K_ERR: 0.02, TAU_REFLEX: 4, HR_GAIN: 40, TONE_GAIN: 0.6,
   DRIVE_MAX: 0.6, TONE_MIN: 0.3, TONE_MAX: 2,
   ACTIVITY_HR: 25, ACTIVITY_VASODIL: 0.35,
+  MUSCLE_REST: 900,
   MUSCLE_DEMAND: 6000,
   MAP_AUTOREG: 85, AUTOREG_MIN: 0.4, BRAIN_PCT0: 0.15,
   HEART_PCT: 0.05, OTHER_MIN: 600,
@@ -165,7 +166,7 @@ function simulate({ compensation = true, tinyDip = false } = {}) {
     const total = co * 1000;
     const heartFlow = P.HEART_PCT * total;
     const remaining = total - brainFlow - heartFlow;
-    const muscleDemand = P.MUSCLE_DEMAND * activity;
+    const muscleDemand = P.MUSCLE_REST + (P.MUSCLE_DEMAND - P.MUSCLE_REST) * activity;
     const muscleFlow = clamp(Math.min(muscleDemand, remaining - P.OTHER_MIN), 0, remaining);
     const otherFlow = remaining - muscleFlow;
 
