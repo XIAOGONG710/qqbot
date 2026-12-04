@@ -1,0 +1,241 @@
+// 独立内分泌血糖/肝糖原反馈：循环拥有血葡萄糖池，内分泌只滞后输出胰岛素/胰高血糖素，储备只搬肝糖原。
+// 复用 sim-body-digestion 已 export 的 run() 取每分钟吸收碳水；四路分账、每步守恒、不双扣、不接运行时。
+// TDD：断言先于实现写好。合同见 docs/ai拟人化/身体框架/能量储备/02-运作规格.md 第十节。
+// 肝乳酸/尿素氮/全身储备不在此脚本范围（后续任务）。
+// 跑法：node scripts/sim-body-glucose.mjs
+import assert from 'node:assert/strict';
+import { run as runDigestion, BASE_EVENTS, near } from './sim-body-digestion.mjs';
+
+const DURATION = 600; // 覆盖餐糖吸收尾段之后的休息回落
+const DT = 1;
+const CARB_TO_GLUCOSE = 1; // 显式 toy：1 g 吸收碳水 -> 1 g 葡萄糖当量
+const P = {
+  B0: 5,            // g，血池初值【设计】量纲：浓度×血容量
+  G0: 60,           // g，肝糖原起点，对齐规格第八节
+  G_MAX: 100,       // g
+  REST_USE: 0.05,   // g/min【设计】约 72 g/天，非临床值
+  ACT_EXTRA: 2,     // 活动时利用倍数增量，只进 utilization
+  INS_BASE: 10, GLU_BASE: 50, // mU/L、pg/mL，设计基线
+  INS_K: 2, GLU_K: 30,        // 每 g 血糖偏差对应的激素目标增量
+  INS_MAX: 60, GLU_MAX: 200,
+  LAG: 0.12,        // 内分泌滞后系数（时间常数约 8 min）
+  K_STORE: 0.02,    // g/min 每 mU/L 胰岛素超出基线
+  K_OUTPUT: 0.0025, // g/min 每 pg/mL 胰高血糖素超出基线
+};
+const ACTIVITY_WINDOWS = [[80, 110]]; // 餐后活动分钟，其余为休息
+const NO_ACTIVITY = () => 0;
+const activityAt = (t) => (ACTIVITY_WINDOWS.some(([a, b]) => t >= a && t < b) ? 1 : 0);
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+const peakT = (arr) => arr.reduce((bi, v, i, a) => (v > a[bi] ? i : bi), 0) + 1;
+
+// ===========================================================================
+// 红灯：断言先于实现写好。
+// ===========================================================================
+const digest = runDigestion({ events: BASE_EVENTS, until: DURATION });
+const main = simulate({ flows: digest.flows });
+
+// ---- 测试 1：真实流水逐分钟守恒、四路分账、无双扣 ----
+assert.equal(main.rows.length, DURATION, `须产出 t=1..${DURATION}`);
+for (let t = 1; t <= DURATION; t++) {
+  const r = main.rows[t - 1];
+  near(r.mealIn, digest.flows[t - 1].absorb.carb * CARB_TO_GLUCOSE, `t=${t} 餐糖逐分钟等于消化吸收碳水`);
+  near(r.glucosePool + r.liverGlycogen,
+    P.B0 + P.G0 + r.cum.mealIn - r.cum.utilization, `t=${t} 血池+肝糖原守恒`);
+  assert.ok(r.storage <= r.poolBefore + 1e-9, `t=${t} 储存不得超出血糖池`);
+  assert.ok(r.liverOut <= r.glyBefore + 1e-9, `t=${t} 肝输出不得超过肝糖原`);
+  assert.ok(r.utilization <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
+    `t=${t} 利用不得超过可用血糖`);
+  assert.ok(!(r.storage > 0 && r.liverOut > 0), `t=${t} 不得同分钟储存与肝输出双扣`);
+  assert.ok(r.glucosePool >= -1e-9 && r.liverGlycogen >= -1e-9, `t=${t} 库存不得为负`);
+}
+near(main.totals.mealIn, digest.state.absorbed.carb, '餐糖合计=消化累计吸收碳水');
+near(main.totals.mealIn,
+  main.totals.utilization + (main.state.circulation.glucosePool - P.B0)
+  + (main.state.reserve.liverGlycogen - P.G0), '总餐糖进项=组织利用+血池与肝糖原增量');
+assert.ok(main.rows.some((r) => r.storage > 0), '餐后应出现储存');
+console.log('[测试1] 真实流水逐分钟守恒、四路分账、无双扣：通过');
+
+// ---- 测试 2：空腹按实际持续分钟与静息消耗，肝糖原支撑 ----
+const emptyDigest = runDigestion({ events: [], until: DURATION });
+const fast = simulate({ flows: emptyDigest.flows });
+near(fast.totals.mealIn, 0, '空腹餐糖为零');
+assert.ok(fast.totals.liverOut > 0, '空腹须有肝净输出支撑');
+near(fast.totals.liverOut, P.G0 - fast.state.reserve.liverGlycogen, '空腹肝输出=肝糖原净下降');
+near(fast.state.circulation.glucosePool + fast.state.reserve.liverGlycogen,
+  P.B0 + P.G0 - P.REST_USE * DURATION, '空腹血池+肝糖原=初值−实际时长×静息消耗（非假冒临床值）');
+assert.ok(fast.state.circulation.glucosePool > 0, '空腹血池不得归零');
+console.log('[测试2] 空腹实际时长×静息消耗、肝输出支撑：通过');
+
+// ---- 测试 3：进餐吸收 + 胰岛素升高 + 储存 ----
+assert.ok(main.totals.mealIn > 0, '主场须有餐糖');
+const peakInsulin = Math.max(...main.rows.map((r) => r.insulin));
+assert.ok(peakInsulin > P.INS_BASE + 1, `餐后胰岛素应高于基线：${peakInsulin.toFixed(2)}`);
+assert.ok(main.totals.storage > 0, '餐后须有储存');
+const peakGly = Math.max(...main.rows.map((r) => r.liverGlycogen));
+assert.ok(peakGly > P.G0 + 1, `餐后肝糖原应自 60 g 上升：${peakGly.toFixed(2)}`);
+const storeRow = main.rows.find((r) => r.storage > 0);
+assert.ok(storeRow.insulin > P.INS_BASE, '储存须发生在胰岛素高于基线时');
+console.log('[测试3] 进餐吸收+胰岛素升高+肝糖原储存：通过');
+
+// ---- 测试 4：饭后活动增加利用；同时刻不运动对照 ----
+const active = simulate({ flows: digest.flows, activity: activityAt });
+const rest = simulate({ flows: digest.flows, activity: NO_ACTIVITY });
+const [aw, ae] = ACTIVITY_WINDOWS[0];
+for (let t = 1; t <= DURATION; t++) {
+  near(active.rows[t - 1].mealIn, rest.rows[t - 1].mealIn, `t=${t} 活动不改餐糖`);
+}
+for (let t = aw; t < ae; t++) {
+  near(active.rows[t - 1].utilization, P.REST_USE * (1 + P.ACT_EXTRA), `t=${t} 活动利用率`);
+  near(rest.rows[t - 1].utilization, P.REST_USE, `t=${t} 休息利用率`);
+  assert.ok(active.rows[t - 1].utilization > rest.rows[t - 1].utilization, `t=${t} 活动利用更高`);
+}
+assert.ok(active.totals.utilization > rest.totals.utilization, '活动累计利用更高');
+assert.ok(active.rows[ae - 1].glucosePool < rest.rows[ae - 1].glucosePool, '活动结束时血池更低');
+// 断肝输出后两路完全相同，活动差异只能落在利用上
+const aNoLiver = simulate({ flows: digest.flows, activity: activityAt, connectLiver: false });
+const rNoLiver = simulate({ flows: digest.flows, activity: NO_ACTIVITY, connectLiver: false });
+for (let t = 1; t <= DURATION; t++) {
+  near(aNoLiver.rows[t - 1].mealIn, rNoLiver.rows[t - 1].mealIn, `t=${t} 断肝对照餐糖相同`);
+  near(aNoLiver.rows[t - 1].liverOut, 0, `t=${t} 断肝对照肝输出为零`);
+  if (t >= aw && t < ae) {
+    assert.ok(aNoLiver.rows[t - 1].utilization > rNoLiver.rows[t - 1].utilization, `t=${t} 断肝对照活动利用更高`);
+    assert.ok(aNoLiver.rows[t - 1].glucosePool <= rNoLiver.rows[t - 1].glucosePool + 1e-9,
+      `t=${t} 断肝对照活动血池不高于休息`);
+  }
+}
+console.log('[测试4] 饭后活动增加利用、同时刻不运动对照（含断肝隔离）：通过');
+
+// ---- 测试 5：吸收峰后休息逐步回落 ----
+const peakIdx = peakT(main.rows.map((r) => r.glucosePool)) - 1;
+assert.ok(peakIdx < DURATION - 80, `血池峰值应早于末尾：t=${peakIdx + 1}`);
+const b1 = main.rows[peakIdx + 10].glucosePool;
+const b2 = main.rows[peakIdx + 40].glucosePool;
+const b3 = main.rows[peakIdx + 80].glucosePool;
+assert.ok(b2 < b1 && b3 < b2, `休息后应逐步回落：${b1.toFixed(2)} → ${b2.toFixed(2)} → ${b3.toFixed(2)}`);
+const afterActivityPeak = peakT(active.rows.map((r) => r.glucosePool));
+assert.ok(afterActivityPeak >= ae && afterActivityPeak < DURATION - 80, '活动主线也须覆盖吸收峰后的休息');
+assert.ok(active.rows[afterActivityPeak + 79].glucosePool < active.rows[afterActivityPeak + 9].glucosePool,
+  '活动后休息期间血池应从餐后峰值回落');
+console.log('[测试5] 吸收峰后休息逐步回落：通过');
+
+// ---- 测试 6：断餐糖/断肝输出对照，证明不是写死曲线 ----
+const noMeal = simulate({ flows: digest.flows, connectMeal: false });
+near(noMeal.totals.mealIn, 0, '断餐糖：餐糖为零');
+assert.ok(noMeal.totals.liverOut > 0, '断餐糖：肝输出补位');
+assert.ok(Math.max(...noMeal.rows.map((r) => r.glucosePool))
+  < Math.max(...main.rows.map((r) => r.glucosePool)), '断餐糖：血池峰值更低');
+const noLiver = simulate({ flows: emptyDigest.flows, connectLiver: false }); // 空腹主场才调用肝输出
+near(noLiver.totals.liverOut, 0, '断肝输出：肝净输出为零');
+near(noLiver.state.reserve.liverGlycogen, P.G0 + noLiver.totals.storage, '断肝输出：肝糖原只进不出');
+assert.ok(noLiver.rows.some((r, i) => r.glucosePool < fast.rows[i].glucosePool - 1e-3),
+  '断肝输出：空腹血池轨迹与有肝输出时不同');
+console.log('[测试6] 断餐糖/断肝输出对照，轨迹由流量算出：通过');
+
+// ---- 测试 7：极端餐糖护栏，不超库存、不双扣 ----
+const hugeFlows = Array.from({ length: DURATION }, (_, i) => ({
+  t: i + 1, absorb: { carb: i === 0 ? 1e6 : 0 },
+}));
+const stress = simulate({ flows: hugeFlows });
+for (const r of stress.rows) {
+  assert.ok(r.storage <= r.poolBefore + 1e-9, '极端餐糖：储存不超血糖池');
+  assert.ok(r.liverGlycogen <= P.G_MAX + 1e-9, '极端餐糖：肝糖原不超上限');
+  assert.ok(r.glucosePool >= -1e-9, '极端餐糖：血池非负');
+  assert.ok(!(r.storage > 0 && r.liverOut > 0), '极端餐糖：不双扣');
+}
+console.log('[测试7] 极端餐糖护栏（库存/上限/双扣）：通过');
+
+// ---- 输出 ----
+const range = (key) => {
+  const xs = main.rows.map((r) => r[key]);
+  return `${Math.min(...xs).toFixed(2)}~${Math.max(...xs).toFixed(2)}`;
+};
+console.log('\n--- 真实运行（消化 → 血糖/肝糖原，%d min）---', DURATION);
+console.log(`  餐糖进项 ${main.totals.mealIn.toFixed(2)} g（=消化吸收碳水），肝净输出 ${main.totals.liverOut.toFixed(2)} g，储存 ${main.totals.storage.toFixed(2)} g，组织利用 ${main.totals.utilization.toFixed(2)} g`);
+console.log(`  血池 ${range('glucosePool')} g（初值 ${P.B0}），肝糖原 ${range('liverGlycogen')} g（初值 ${P.G0}，上限 ${P.G_MAX}）`);
+console.log(`  胰岛素 ${range('insulin')} mU/L（基线 ${P.INS_BASE}），胰高血糖素 ${range('glucagon')} pg/mL（基线 ${P.GLU_BASE}）`);
+console.log(`  活动分钟 ${aw}..${ae - 1}：利用 ${(P.REST_USE * (1 + P.ACT_EXTRA)).toFixed(3)} vs 休息 ${P.REST_USE.toFixed(3)} g/min；活动累计利用 ${active.totals.utilization.toFixed(2)} > 休息 ${rest.totals.utilization.toFixed(2)} g`);
+console.log(`  断餐糖峰值 ${Math.max(...noMeal.rows.map((r) => r.glucosePool)).toFixed(2)} g < 主场 ${Math.max(...main.rows.map((r) => r.glucosePool)).toFixed(2)} g；断肝输出（空腹）肝糖原 ${noLiver.state.reserve.liverGlycogen.toFixed(2)} g（只进不出）`);
+console.log(`  空腹 ${DURATION} min：肝输出 ${fast.totals.liverOut.toFixed(2)} g = G0−G ${(P.G0 - fast.state.reserve.liverGlycogen).toFixed(2)} g；静息利用 ${(P.REST_USE * DURATION).toFixed(2)} g`);
+
+// ===========================================================================
+// 实现（函数声明提升，红灯段可先行调用）
+// ===========================================================================
+function newState() {
+  return {
+    circulation: { glucosePool: P.B0 },   // 循环拥有血池
+    endocrine: { insulin: P.INS_BASE, glucagon: P.GLU_BASE }, // 只输出控制
+    reserve: { liverGlycogen: P.G0 },     // 本模块唯一写者
+  };
+}
+
+function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true } = {}) {
+  assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
+  const st = newState();
+  const rows = [];
+  const totals = { mealIn: 0, liverOut: 0, storage: 0, utilization: 0 };
+  for (let t = 1; t <= flows.length; t++) {
+    const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals);
+    rows.push(row);
+  }
+  return { state: st, rows, totals };
+}
+
+function advance(st, flow, t, activity, connectMeal, connectLiver, totals) {
+  assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
+  const poolBefore = st.circulation.glucosePool;
+  const glyBefore = st.reserve.liverGlycogen;
+
+  // 餐糖进血：与肝输出分列，断开时置 0
+  const mealIn = connectMeal ? flow.absorb.carb * CARB_TO_GLUCOSE : 0;
+  assert.ok(Number.isFinite(mealIn) && mealIn >= 0, `t=${t} 餐糖须为有限非负数`);
+
+  // 内分泌只按血糖偏差滞后输出控制，不直接搬糖
+  const insTarget = clamp(P.INS_BASE + P.INS_K * (poolBefore - P.B0), 0, P.INS_MAX);
+  const gluTarget = clamp(P.GLU_BASE + P.GLU_K * (P.B0 - poolBefore), 0, P.GLU_MAX);
+  st.endocrine.insulin += (insTarget - st.endocrine.insulin) * P.LAG;
+  st.endocrine.glucagon += (gluTarget - st.endocrine.glucagon) * P.LAG;
+  const insulin = st.endocrine.insulin;
+  const glucagon = st.endocrine.glucagon;
+  const insDrive = Math.max(0, insulin - P.INS_BASE);
+  const gluDrive = Math.max(0, glucagon - P.GLU_BASE);
+
+  // 互补：同一步只允许储存或肝输出之一（防双扣）
+  let storage = 0;
+  let liverOut = 0;
+  if (insDrive > 0) {
+    storage = Math.min(poolBefore, P.K_STORE * insDrive, P.G_MAX - glyBefore);
+  } else if (gluDrive > 0) {
+    liverOut = Math.min(glyBefore, P.K_OUTPUT * gluDrive);
+  }
+  if (!connectLiver) liverOut = 0;
+  storage = Math.max(0, storage);
+  liverOut = Math.max(0, liverOut);
+  assert.ok(storage <= poolBefore + 1e-9, `t=${t} 储存超出血糖池`);
+  assert.ok(liverOut <= glyBefore + 1e-9, `t=${t} 肝输出超出肝糖原`);
+  assert.ok(!(storage > 0 && liverOut > 0), `t=${t} 储存与肝输出双扣`);
+
+  // 活动只进组织实际利用；断肝/断餐都不动这一路
+  const available = poolBefore + mealIn + liverOut - storage;
+  assert.ok(available >= -1e-9, `t=${t} 可用血糖为负`);
+  const useRate = P.REST_USE * (1 + P.ACT_EXTRA * activity(t)) * DT;
+  const utilization = Math.min(Math.max(available, 0), useRate);
+
+  const newPool = available - utilization;
+  const newGly = glyBefore + storage - liverOut;
+  assert.ok(newPool >= -1e-9, `t=${t} 血池为负`);
+  assert.ok(newGly >= -1e-9 && newGly <= P.G_MAX + 1e-9, `t=${t} 肝糖原越界：${newGly}`);
+  near(newPool + newGly, poolBefore + glyBefore + mealIn - utilization, `t=${t} 单步守恒`);
+
+  st.circulation.glucosePool = newPool;
+  st.reserve.liverGlycogen = newGly;
+  totals.mealIn += mealIn;
+  totals.liverOut += liverOut;
+  totals.storage += storage;
+  totals.utilization += utilization;
+
+  const cum = { ...totals };
+  return {
+    t, mealIn, liverOut, storage, utilization, insulin, glucagon,
+    poolBefore, glyBefore, glucosePool: newPool, liverGlycogen: newGly, cum,
+  };
+}
