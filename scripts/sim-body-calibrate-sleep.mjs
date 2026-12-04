@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { INITIAL, night, runDays, simulateMeta } from './sim-body-sleep-phase.mjs';
+import { stagesOfNight, summarizeStages, thirdsOf } from './sim-body-sleep-stages.mjs';
 
 export const SOURCES = Object.freeze({
   dataset: 'PhysioNet Sleep-EDF Database Expanded v1.0.0 / sleep-cassette (SC*)',
@@ -136,10 +137,11 @@ export function observationWindow(annotations) {
   assert.ok(endSec > startSec, '零长度窗口');
   const epochs = annotations
     .filter((a) => a.onsetSec < endSec && a.onsetSec + a.durationSec > startSec)
-    .map((a) => ({
-      stage: a.stage,
-      sec: Math.min(a.onsetSec + a.durationSec, endSec) - Math.max(a.onsetSec, startSec),
-    }));
+    .map((a) => {
+      const from = Math.max(a.onsetSec, startSec) - startSec;
+      const to = Math.min(a.onsetSec + a.durationSec, endSec) - startSec;
+      return { stage: a.stage, from, to, sec: to - from };
+    });
   const covered = epochs.reduce((sum, e) => sum + e.sec, 0);
   assert.ok(Math.abs(covered - (endSec - startSec)) < 1, '窗口未被分期连续覆盖');
   return { startSec, endSec, epochs };
@@ -169,6 +171,33 @@ export function empiricalStageMinutes(window) {
 
 // 从既有模型的 staging 派生「阶段分钟数 + S」：当前脚本导出 staging 段而非 stagesMinutes，
 // 这里不修改它，只在其输出上求和；分期不回写 S（既有测试 3 已保证这一点）。
+// 经验窗口按时间三等分，算每段里深睡、REM、睡眠的分钟数——用来对照「前半夜深睡、后半夜 REM」。
+export function empiricalThirds(window) {
+  const windowSec = window.endSec - window.startSec;
+  const cuts = [0, windowSec / 3, (2 * windowSec) / 3, windowSec];
+  return [0, 1, 2].map((i) => {
+    const b = { sleep: 0, deep: 0, rem: 0, wake: 0 };
+    for (const e of window.epochs) {
+      const overlap = Math.min(e.to, cuts[i + 1]) - Math.max(e.from, cuts[i]);
+      if (overlap <= 0) continue;
+      const min = overlap / 60;
+      if (SLEEP_STAGES.has(e.stage)) {
+        b.sleep += min;
+        if (e.stage === 'N3' || e.stage === 'N4') b.deep += min;
+        if (e.stage === 'R') b.rem += min;
+      } else if (e.stage === 'W') b.wake += min;
+    }
+    return { sleep: round(b.sleep, 1), deep: round(b.deep, 1), rem: round(b.rem, 1), wake: round(b.wake, 1) };
+  });
+}
+
+// 模型分期：用同一窗口起止构造夜，再把 sleep/awake 段展开成 N1/N2/N3/REM。
+// 参数是通用睡眠结构假设，没有用这批数据拟合；S 不被分期改写。
+export function modelStagesFromWindow(window, day = 0) {
+  const n = runDays([modelNightFromWindow(window, day)], INITIAL).days[0];
+  const stages = stagesOfNight(n.staging);
+  return { night: n, stages, summary: summarizeStages(stages) };
+}
 export function modelStageMinutes(day) {
   let sleepMin = 0, awakeMin = 0;
   for (const seg of day.staging) {
@@ -337,6 +366,17 @@ export function selfCheck() {
   assert.ok(Math.abs(mm.sleepMin - 6.5) < 1e-9, '模型阶段分钟数来自 staging');
   assert.equal(mm.awakeMin, 0);
   assert.ok(mm.S < INITIAL.S, '模型 S 自行衰减，未被分期改写');
+  const stages0 = modelStagesFromWindow(window);
+  assert.equal(stages0.summary.wakeMin, 0, '模型全睡夜没有 W');
+  assert.equal(stages0.summary.unscoredMin, 0, '模型不产未分期');
+  // 6.5 分钟的合成窗口太短，REM 在 90 分钟周期末尾；用一整夜检查通用区间。
+  const fullNight = runDays([night(0, 23, 7)], INITIAL).days[0];
+  const fs_ = summarizeStages(stagesOfNight(fullNight.staging));
+  assert.ok(fs_.remOfSleep > 0.1 && fs_.remOfSleep < 0.3, '模型 REM 占比在通用区间');
+  assert.ok(fs_.deepOfSleep > 0.08 && fs_.deepOfSleep < 0.25, '模型深睡占比在通用区间');
+  const et = empiricalThirds(window);
+  assert.equal(et.length, 3, '经验三段');
+  assert.ok(Math.abs(et.reduce((a, b) => a + b.sleep, 0) - emp.sleepSec / 60) < 0.5, '三段睡眠合计等于整窗睡眠');
   const cmp = compareNight(emp, mm);
   assert.ok(Math.abs(cmp.sleepFracGap + 30 / 390) < 1e-12, '睡眠占比差 = 窗口内清醒占比');
 
@@ -405,6 +445,44 @@ function report(dir) {
     }
   }
 
+  console.log('\n--- 模型分期 vs 经验分期（模型参数是通用睡眠结构，不用这批数据拟合）---');
+  console.log('  受试者  模型轻/深/REM（占已分睡眠）    经验轻/深/REM');
+  let modelLightSum = 0, modelDeepSum = 0, modelRemSum = 0, modelSleepSum2 = 0;
+  const modelErr = { light: [], deep: [], rem: [] };
+  for (const person of people) {
+    const agg = { light: 0, deep: 0, rem: 0, sleep: 0 };
+    for (const n of person.nights) {
+      const s3 = modelStagesFromWindow(n.window).summary;
+      agg.light += s3.lightMin; agg.deep += s3.deepMin; agg.rem += s3.remMin; agg.sleep += s3.sleepMin;
+    }
+    modelLightSum += agg.light; modelDeepSum += agg.deep; modelRemSum += agg.rem; modelSleepSum2 += agg.sleep;
+    const p = person.summary;
+    modelErr.light.push(Math.abs(agg.light / agg.sleep - p.lightOfSleep));
+    modelErr.deep.push(Math.abs(agg.deep / agg.sleep - p.deepOfSleep));
+    modelErr.rem.push(Math.abs(agg.rem / agg.sleep - p.remOfSleep));
+    console.log(`  ${person.id}       ${pct(agg.light / agg.sleep)} / ${pct(agg.deep / agg.sleep)} / ${pct(agg.rem / agg.sleep)}`
+      + `          ${pct(p.lightOfSleep)} / ${pct(p.deepOfSleep)} / ${pct(p.remOfSleep)}`);
+  }
+  console.log(`  全体模型：轻 ${pct(modelLightSum / modelSleepSum2)} / 深 ${pct(modelDeepSum / modelSleepSum2)} / REM ${pct(modelRemSum / modelSleepSum2)}`);
+  const maeOf = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+  console.log(`  模型 vs 经验（按人，不拟合）：轻 ${(maeOf(modelErr.light) * 100).toFixed(1)} / 深 ${(maeOf(modelErr.deep) * 100).toFixed(1)} / REM ${(maeOf(modelErr.rem) * 100).toFixed(1)} 个百分点；`
+    + `人群均值留出 MAE：${pct(loo.mae.lightOfSleep).replace('%', '')} / ${pct(loo.mae.deepOfSleep).replace('%', '')} / ${pct(loo.mae.remOfSleep).replace('%', '')}（看模型是否比「拿人群均值」更差）`);
+  console.log('\n--- 三段分布（窗口按时间三等分，深睡/REM 分钟）---');
+  console.log('  受试者  经验深睡 前/中/后    模型深睡 前/中/后    经验REM 前/中/后   模型REM 前/中/后');
+  for (const person of people) {
+    const e = { deep: [0, 0, 0], rem: [0, 0, 0] };
+    const m = { deep: [0, 0, 0], rem: [0, 0, 0] };
+    for (const n of person.nights) {
+      const et = empiricalThirds(n.window);
+      const mt = thirdsOf(modelStagesFromWindow(n.window).stages);
+      for (let i = 0; i < 3; i++) {
+        e.deep[i] += et[i].deep; e.rem[i] += et[i].rem;
+        m.deep[i] += mt[i].deep; m.rem[i] += mt[i].rem;
+      }
+    }
+    const fmt = (arr) => arr.map((v) => Math.round(v)).join('/');
+    console.log(`  ${person.id}       ${fmt(e.deep).padEnd(14)} ${fmt(m.deep).padEnd(16)} ${fmt(e.rem).padEnd(15)} ${fmt(m.rem)}`);
+  }
   console.log('\n--- 按人聚合（两夜合计，留出验证仅作用于经验描述量）---');
   console.log('  受试者  睡眠占比  轻/深/REM 占已分睡眠');
   for (const person of people) {
@@ -424,7 +502,7 @@ function report(dir) {
     + `平均睡眠占比差 ${(gapSum / nightCount * 100).toFixed(1)} 个百分点。`);
   console.log('\n--- 界限与缺口 ---');
   console.log('  1. 分期只能读时长/比例：S（睡眠债）、恢复量、昼夜相位无法由分期反推；模型 S 是自身读数，未被经验验证。');
-  console.log('  2. 模型只分睡/醒，不产 N1/N2/N3/N4/R；轻/深/REM 仅作经验描述，未写成模型参数（禁止硬凑）。');
+  console.log('  2. 模型现在按通用睡眠结构（90 分钟周期、前半夜深睡、后半夜 REM 变长）展开 N1/N2/N3/REM，参数未用这批数据拟合；模型仍不产未分期（?），也不把分期反写 S。');
   console.log('  3. 经验窗口为 SPT，模型窗口按其起止构造；钟点不同只比双方都有定义的占比，不比绝对起止时刻。');
   console.log('  4. M（体动）与 ?（未分期）单列、不计入「已分睡眠」，窗口外长醒排除；跨研究/跨药物数据未混入。');
   console.log('  5. 未接线上、未改默认拟人参数、未用真实角色资料；原始数据留在 .tmp（不提交）。');
