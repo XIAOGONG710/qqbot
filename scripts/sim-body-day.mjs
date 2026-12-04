@@ -598,6 +598,19 @@ assert.ok(baseSnap.body.readouts.hr > 40 && baseSnap.body.readouts.hr < 120, '�
 assert.ok(Math.abs(baseSnap.body.readouts.coreTemp - 37) < 1, '核心温度读数在 37 附近');
 console.log('[测试8] 联合覆盖与未接入系统区分、不伪称全身联通：通过');
 
+// ---- 测试 9：读数随昼夜变化（睡眠债夜间下降） ----
+const roSnap = initialSnapshot();
+for (const f of FACTS) ingest(roSnap, f);
+let debtAtBed = null;
+settleTo(roSnap, END, {
+  onMinute: (s, t) => {
+    if (t === at(DAY1, '23:00')) debtAtBed = s.body.sleepPhase.S;
+  },
+});
+assert.ok(debtAtBed > roSnap.body.sleepPhase.S,
+  `夜间睡眠债须下降：入睡 ${debtAtBed.toFixed(4)} → 醒来后 ${roSnap.body.sleepPhase.S.toFixed(4)}`);
+console.log('[测试9] 夜间睡眠债下降：通过');
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
