@@ -19,7 +19,22 @@ const vec = (o = {}) => ({
   nitrogen: o.nitrogen ?? 0,
   acid: o.acid ?? 0,
 });
-const clone = (x) => JSON.parse(JSON.stringify(x));
+const cloneVec = (v) => ({ ...v });
+// 浅拷贝：逐层拷数值与子账，seen/applied 只拷引用层（事件已是字符串摘要），
+// 避免 JSON 全量深拷贝在全天循环里平方级增长。
+const clone = (s) => ({
+  ...s,
+  gi: cloneVec(s.gi), tissue: cloneVec(s.tissue), available: cloneVec(s.available),
+  bladder: cloneVec(s.bladder), toBladder: cloneVec(s.toBladder),
+  external: {
+    drink: cloneVec(s.external.drink), meal: cloneVec(s.external.meal),
+    sweat: cloneVec(s.external.sweat), void: cloneVec(s.external.void),
+    defecate: cloneVec(s.external.defecate), insensible: cloneVec(s.external.insensible),
+  },
+  sources: { ...s.sources },
+  seen: { ...s.seen },
+  applied: [...s.applied],
+});
 const stable = (x) => {
   if (x === null || typeof x !== 'object') return JSON.stringify(x);
   if (Array.isArray(x)) return `[${x.map(stable).join(',')}]`;
