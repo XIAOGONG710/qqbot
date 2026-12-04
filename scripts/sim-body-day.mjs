@@ -25,6 +25,12 @@ import { advanceS } from './sim-body-sleep-phase.mjs';
 import { runIllness } from './sim-body-recovery.mjs';
 import { adaptRun } from './sim-body-adaptation.mjs';
 import { appearanceRun } from './sim-body-sensory.mjs';
+import {
+  initial as endocrineInitial, advance as endocrineAdvance, readouts as endocrineReadouts,
+} from './sim-body-endocrine.mjs';
+import {
+  initial as neuralInitial, advance as neuralAdvance, readouts as neuralReadouts,
+} from './sim-body-neural.mjs';
 
 // ---------------------------------------------------------------------------
 // 时间：发生时刻等译为分钟序。非整秒细节另记缺口，不假装精度。
@@ -77,6 +83,7 @@ const lateWake = F('wake-late', K.WAKE, at(DAY2, '07:00'));
 // ---------------------------------------------------------------------------
 // 基础工具
 // ---------------------------------------------------------------------------
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const stable = (x) => {
   if (x === null || typeof x !== 'object') return JSON.stringify(x);
@@ -148,6 +155,8 @@ function initialBody() {
     immune: { course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] },
     adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
     sensory: { appearance: null },
+    endocrine: endocrineInitial(),
+    neural: neuralInitial(),
     readouts: {},
   };
 }
@@ -216,6 +225,27 @@ function stepBody(snap, t) {
     // 循环→泌尿：动脉血 pH 读数（慢变量），每小时喂给肾账
     snap.fluid = renalApply(snap.fluid, { id: `bloodph-${t}`, kind: 'bloodPh', ph: lastResp.pH });
   }
+
+  // 内分泌与神经：每 5 分钟推 5 步（全天运行超过 30 s，按任务书降频）。
+  // 输入全取当天已有的读数/事实，不新增事实类型。血糖用能量模块的 glucosePool
+  // （本联合模拟里 1 g≈1 mmol/L 的合成映射，非临床换算）；渗透压用现有体液可用水
+  // 相对初值的偏离合成；应激用活动强度与疲劳合成；小时由 t 换算。
+  if (t % 5 === 0) {
+    const glucose = snap.energy.circulation.glucosePool;
+    const osmolality = clamp(290 + (RENAL_START.water - snap.fluid.available.water) / 100, 280, 320);
+    const stress = clamp(act * 0.6 + snap.fatigue * 0.4, 0, 1);
+    const hour = (t / 60) % 24;
+    const input = { glucose, stress, osmolality, asleep: snap.sleep.state === 'asleep', hour };
+    b.endocrine = endocrineAdvance(b.endocrine, input, 5);
+    b.neural = neuralAdvance(b.neural, {
+      stress, hr: lastCirc.hr, spo2: lastResp.spo2,
+      coreTemp: b.thermal.core / THERM.C_CORE,
+      asleep: snap.sleep.state === 'asleep', motorCommand: act,
+    }, 5);
+  }
+  const er = endocrineReadouts(b.endocrine);
+  const nr = neuralReadouts(b.neural);
+
   b.readouts = {
     hr: lastCirc.hr,
     map: lastCirc.map,
@@ -230,6 +260,10 @@ function stepBody(snap, t) {
     adaptation: b.adaptation.adaptation,
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
+    insulin: er.insulin,
+    cortisol: er.cortisol,
+    arousal: nr.arousal,
+    sleepDebtNeural: nr.sleepDebt,
   };
 }
 
@@ -469,10 +503,20 @@ for (const f of FACTS) {
   if (ingest(baseSnap, f)) deliveryOrder.push(f.id);
 }
 const history = [];
+const erAt = new Map(); // 测试 14 的采样点，直接挂在基线这一趟上，不额外全跑一天
 let fatigueAtWalkEnd = 0;
 settleTo(baseSnap, END, {
   onMinute: (s, t) => {
     if (t === 960) fatigueAtWalkEnd = s.fatigue;
+    if ([440, 510, 570, 1380, 1920].includes(t)) {
+      erAt.set(t, {
+        insulin: s.body.readouts.insulin,
+        cortisol: s.body.readouts.cortisol,
+        arousal: s.body.readouts.arousal,
+        sleepDebtNeural: s.body.readouts.sleepDebtNeural,
+        sleepPhaseS: s.body.sleepPhase.S,
+      });
+    }
     if (MILESTONES.includes(t)) {
       const cp = clone(s);
       cp.facts = cp.facts.filter((f) => f.at <= t);
@@ -683,6 +727,22 @@ assert.ok(
 assert.equal(baseSnap.body.readouts.bloodPh, baseSnap.fluid.compensationPh, '读数与肾账一致');
 console.log('[测试13] 血 pH 慢变量进入肾账：通过');
 
+// ---- 测试 14（新增）：内分泌与神经接入全天（采样来自基线这一趟，不额外全跑） ----
+const fastingInsulin = erAt.get(440).insulin; // 07:20，早餐前
+const postInsulin = Math.max(erAt.get(510).insulin, erAt.get(570).insulin); // 早餐后 60–120 分钟
+assert.ok(postInsulin > fastingInsulin + 1,
+  `餐后胰岛素须高于空腹：空腹 ${fastingInsulin.toFixed(1)} → 餐后 ${postInsulin.toFixed(1)} mU/L`);
+assert.ok(erAt.get(1380).cortisol < erAt.get(510).cortisol,
+  `夜间皮质醇须低于清晨：夜间 ${erAt.get(1380).cortisol.toFixed(1)} < 清晨 ${erAt.get(510).cortisol.toFixed(1)} nmol/L`);
+for (const [t, r] of erAt) {
+  assert.ok(r.arousal >= 0 && r.arousal <= 1, `t=${t} 觉醒度须在 0–1：${r.arousal}`);
+}
+assert.ok(erAt.get(1920).sleepDebtNeural < erAt.get(1380).sleepDebtNeural,
+  `神经睡眠债夜间须下降：${erAt.get(1380).sleepDebtNeural.toFixed(4)} → ${erAt.get(1920).sleepDebtNeural.toFixed(4)}`);
+assert.ok(erAt.get(1920).sleepPhaseS < erAt.get(1380).sleepPhaseS,
+  `睡眠相位 S 同期同向下降：${erAt.get(1380).sleepPhaseS.toFixed(4)} → ${erAt.get(1920).sleepPhaseS.toFixed(4)}`);
+console.log('[测试14] 内分泌/神经接入全天（餐后胰岛素、夜间皮质醇、觉醒度区间、睡眠债同向）：通过');
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -694,6 +754,7 @@ console.log(`  活动 ${baseSnap.activity.minutes.toFixed(0)} 强度·分钟（�
 console.log(`  睡眠：确认入睡 t=${at(DAY1, '23:00')} → 消息不改状态 → 确认醒来 t=${baseSnap.sleep.confirmedAt}；睡眠债 ${baseSnap.sleep.debt.toFixed(6)}`);
 const ro = baseSnap.body.readouts;
 console.log(`  身体读数：心率 ${ro.hr.toFixed(1)} bpm，平均动脉压 ${ro.map.toFixed(1)} mmHg，血氧 ${ro.spo2.toFixed(1)}%，核心温 ${ro.coreTemp.toFixed(2)} °C，睡眠债 ${ro.sleepDebt.toFixed(4)}，免疫病程 ${ro.immuneCourse}，适应 ${ro.adaptation.toFixed(4)}`);
+console.log(`  内分泌/神经读数：胰岛素 ${ro.insulin.toFixed(1)} mU/L，皮质醇 ${ro.cortisol.toFixed(1)} nmol/L，觉醒度 ${ro.arousal.toFixed(3)}，神经睡眠债 ${ro.sleepDebtNeural.toFixed(4)}（合成量）`);
 console.log(`  公开快照：基线 v${state.public.version} → 迟到更正 v${lateState.public.version}；回放中草稿作废后旧版始终可读`);
 console.log(`  缺口 ${baseSnap.gaps.length} 条：${baseSnap.gaps.map((g) => g.note).join('；')}`);
 console.log(`  覆盖：${state.public.coverage.integrated.join('、')}；未接入：${state.public.coverage.notIntegrated.join('、')}`);
