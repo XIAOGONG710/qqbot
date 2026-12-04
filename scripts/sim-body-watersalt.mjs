@@ -50,13 +50,26 @@ const near = (a, b, msg) =>
 // 最小分钟模型：各流量按发生时刻处理，水盐逐笔守恒。
 // ---------------------------------------------------------------------------
 export function simulate({
-  mealSalt = EVENTS.meal.salt,
+  duration = STEPS,
+  drinks = [EVENTS.drink1, EVENTS.drink2],
+  meal = EVENTS.meal,
+  sweat = EVENTS.sweat,
+  mealSalt = meal?.salt ?? 0,
+  urineScale = 1,
   voids = VOIDS,
   voidFraction = 1,
   fixedKidney = false,
   absorbStream = null, // opt-in：数组，索引 t-1 为该分钟上游消化已吸收的水(mL)；null 保持原路径
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
+  assert.ok(Number.isInteger(duration) && duration >= 0, '结算窗须为非负整数分钟');
+  assert.ok(Number.isFinite(urineScale) && urineScale > 0, '产尿响应倍率须为有限正数');
+  for (const event of [...drinks, meal, sweat].filter(Boolean)) {
+    assert.ok(Number.isInteger(event.t) && event.t >= 1, '进出事件须有正整数分钟');
+    assert.ok(Number.isFinite(event.water) && event.water >= 0, '事件水量须为有限非负数');
+  }
+  assert.ok(Number.isFinite(mealSalt) && mealSalt >= 0, '餐盐须为有限非负数');
+  assert.ok(sweat === null || (Number.isFinite(sweat.salt) && sweat.salt >= 0), '汗盐须为有限非负数');
   const streamMode = absorbStream !== null;
   let streamWaterTotal = 0; // 外部标记：本子系统从上游吸收流直接收到的水
 
@@ -107,15 +120,15 @@ export function simulate({
   putRow(
     0,
     OSM_BASE,
-    fixedKidney ? FIXED_WATER_RATE : GFR * (1 - reabsAt(adhNorm)),
+    fixedKidney ? FIXED_WATER_RATE : urineScale * GFR * (1 - reabsAt(adhNorm)),
     fixedKidney ? FIXED_SALT_RATE : K_SALT_EXC * Math.max(0, availableSalt - SALT_CONC_BASE * availableWater)
   );
 
-  for (let t = 1; t <= STEPS; t += DT) {
+  for (let t = 1; t <= duration; t += DT) {
     // 1) 各流量随发生时刻处理：汗（始终）→ 饮/餐（仅原路径）
-    if (t === EVENTS.sweat.t) {
-      const sw = Math.min(EVENTS.sweat.water, availableWater);
-      const ss = Math.min(EVENTS.sweat.salt, availableSalt);
+    if (t === sweat?.t) {
+      const sw = Math.min(sweat.water, availableWater);
+      const ss = Math.min(sweat.salt, availableSalt);
       centralWater -= sw * K_SHARE;
       peripheralWater -= sw * (1 - K_SHARE);
       centralSalt -= ss * K_SHARE;
@@ -137,26 +150,23 @@ export function simulate({
         streamWaterTotal += w;
       }
       // 盐不由消化流提供，餐盐仍按时刻直接入可用盐（不经胃肠）
-      if (t === EVENTS.meal.t) {
+      if (t === meal?.t) {
         availableSalt += mealSalt;
         centralSalt += mealSalt * K_SHARE;
         peripheralSalt += mealSalt * (1 - K_SHARE);
         mealSaltTotal += mealSalt;
       }
     } else {
-      if (t === EVENTS.drink1.t) {
-        giWater += EVENTS.drink1.water;
-        drinkWater += EVENTS.drink1.water;
+      for (const drink of drinks) {
+        if (drink.t !== t) continue;
+        giWater += drink.water;
+        drinkWater += drink.water;
       }
-      if (t === EVENTS.meal.t) {
-        giWater += EVENTS.meal.water;
+      if (t === meal?.t) {
+        giWater += meal.water;
         giSalt += mealSalt;
-        mealWater += EVENTS.meal.water;
+        mealWater += meal.water;
         mealSaltTotal += mealSalt;
-      }
-      if (t === EVENTS.drink2.t) {
-        giWater += EVENTS.drink2.water;
-        drinkWater += EVENTS.drink2.water;
       }
     }
 
@@ -189,7 +199,7 @@ export function simulate({
     const adhTarget =
       adhOsmAt(osm) * clamp01(1 - W_VOLUME * volumeExpansion) * (1 - W_GUT * gutDistension);
     adhNorm += (adhTarget - adhNorm) * (DT / ADH_TAU);
-    const urineRate = fixedKidney ? FIXED_WATER_RATE : GFR * (1 - reabsAt(adhNorm));
+    const urineRate = fixedKidney ? FIXED_WATER_RATE : urineScale * GFR * (1 - reabsAt(adhNorm));
     // 排盐独立：钠库存相对「当前可用容量在基线浓度下应有的钠」的超出量
     const saltRate =
       fixedKidney
