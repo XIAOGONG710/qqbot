@@ -25,6 +25,114 @@ const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}
 // 红灯：断言先于实现（下列函数为函数声明，可提前调用）
 // ===========================================================================
 
+// ===========================================================================
+// 实现：三组各自推进，不互相冒充；无生理拟合、无线上写入
+// ===========================================================================
+
+// A：能力 = 年龄基线 ×(1+适应)× 储备；输出 = min(请求, 能力×(1−疲劳))。
+// 只有实际输出计适应/疲劳/储备；meal/activity 按 id 去重；tick 漂移年龄并在无训练日去适应；rest 清当天疲劳。
+export function capacity(s) {
+  return s.age * (1 + s.adaptation) * s.reserve;
+}
+export function adaptRun(init, events) {
+  let s = { ...init, seen: [...init.seen], log: [...init.log] };
+  for (const ev of events) {
+    if (ev.type === 'meal') {
+      if (s.seen.includes(ev.id)) continue;
+      s.seen.push(ev.id);
+      s.reserve = clamp(s.reserve + (ev.gain ?? P.MEAL_RESERVE), 0, 1);
+      continue;
+    }
+    if (ev.type === 'activity') {
+      if (s.seen.includes(ev.id)) continue;
+      s.seen.push(ev.id);
+      const out = Math.min(ev.requested, capacity(s) * (1 - s.fatigue));
+      s.adaptation += P.ADAPT_GAIN * out;
+      s.fatigue = clamp(s.fatigue + P.FATIGUE_GAIN * out, 0, 1);
+      s.reserve = clamp(s.reserve - P.RESERVE_COST * out, 0, 1);
+      s.trainedToday = true;
+      s.log.push(out);
+      continue;
+    }
+    if (ev.type === 'rest') {
+      s.fatigue = 0;
+      continue;
+    }
+    if (ev.type === 'tick') {
+      const n = ev.days ?? 1;
+      s.age = clamp(s.age - P.AGE_DRIFT * n, 0, 1);
+      if (!s.trainedToday) s.adaptation *= Math.pow(P.DETRAIN, n);
+      s.trainedToday = false;
+      continue;
+    }
+  }
+  return s;
+}
+
+// B：短时饱食/储备/周期预测各用一个时间常数；target 为恢复目标（低摄入期是低目标）。
+export function recoveryRun(init, days, target = 1) {
+  let s = { ...init };
+  for (let i = 0; i < days; i++) {
+    s = {
+      day: s.day + 1,
+      satiation: s.satiation + (target - s.satiation) * (1 - Math.exp(-1 / P.SAT_TAU)),
+      reserve: s.reserve + (target - s.reserve) * (1 - Math.exp(-1 / P.RES_TAU)),
+      cyclePredict: s.cyclePredict + (target - s.cyclePredict) * (1 - Math.exp(-1 / P.CYC_TAU)),
+    };
+  }
+  return s;
+}
+
+// 接口对照：运动只读同一份可用储备；周期读取慢供给，写预计日，不写事实。
+export function compareSupply(supply, activityState, cycleState) {
+  const walk = adaptRun({ ...activityState, log: [], reserve: supply.reserve }, [
+    { type: 'activity', id: 'supply-walk', requested: 2 },
+  ]);
+  const anchor = cycleState.periodFacts.at(-1);
+  const estimatedLength = Math.round(28 + 10 * (1 - supply.cyclePredict));
+  const cycle = anchor
+    ? cycleLedger(cycleState, [{ type: 'predict', day: anchor.day, cycleLength: estimatedLength }])
+    : cycleState;
+  return { walk, cycle };
+}
+
+// C：确认事件与预测分账。confirmPeriod 只记事实+经期负担；walk 只记活动疲劳；predict 只写估算，不写事实。
+export function cycleLedger(init, events) {
+  let s = { ...init, seenC: [...init.seenC], seenW: [...init.seenW], periodFacts: [...init.periodFacts] };
+  for (const ev of events) {
+    if (ev.type === 'confirmPeriod') {
+      if (s.seenC.includes(ev.id)) continue;
+      s.seenC.push(ev.id);
+      s.periodFacts.push({ id: ev.id, day: ev.day });
+      s.periodBurden += P.PERIOD_BURDEN;
+      continue;
+    }
+    if (ev.type === 'walk') {
+      if (s.seenW.includes(ev.id)) continue;
+      s.seenW.push(ev.id);
+      s.activityFatigue += ev.amount;
+      continue;
+    }
+    if (ev.type === 'predict') {
+      s.prediction = { nextDay: ev.day + ev.cycleLength, cycleLength: ev.cycleLength };
+      continue;
+    }
+  }
+  return s;
+}
+export function totalBurden(s) {
+  return s.activityFatigue + s.periodBurden;
+}
+
+export function simulateMeta() {
+  return {
+    integration: '待联验', production: false, fitted: false, online: false,
+    regression: 'scripts/sim-body-recovery.mjs',
+  };
+}
+
+if (import.meta.main) {
+
 const A0 = Object.freeze({ age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] });
 
 // A. 年龄按日缓慢漂移；实际完工才计适应剂量；封顶未完工不算；当天疲劳压低输出、休息清理；停练去适应；四因素分别解释同路段。
@@ -137,112 +245,6 @@ assert.equal(meta.online, false);
 console.log('[C] 确认去重+经期/走路分账+预测不添加事实+纯示意标注：通过');
 
 // ===========================================================================
-// 实现：三组各自推进，不互相冒充；无生理拟合、无线上写入
-// ===========================================================================
-
-// A：能力 = 年龄基线 ×(1+适应)× 储备；输出 = min(请求, 能力×(1−疲劳))。
-// 只有实际输出计适应/疲劳/储备；meal/activity 按 id 去重；tick 漂移年龄并在无训练日去适应；rest 清当天疲劳。
-function capacity(s) {
-  return s.age * (1 + s.adaptation) * s.reserve;
-}
-function adaptRun(init, events) {
-  let s = { ...init, seen: [...init.seen], log: [...init.log] };
-  for (const ev of events) {
-    if (ev.type === 'meal') {
-      if (s.seen.includes(ev.id)) continue;
-      s.seen.push(ev.id);
-      s.reserve = clamp(s.reserve + (ev.gain ?? P.MEAL_RESERVE), 0, 1);
-      continue;
-    }
-    if (ev.type === 'activity') {
-      if (s.seen.includes(ev.id)) continue;
-      s.seen.push(ev.id);
-      const out = Math.min(ev.requested, capacity(s) * (1 - s.fatigue));
-      s.adaptation += P.ADAPT_GAIN * out;
-      s.fatigue = clamp(s.fatigue + P.FATIGUE_GAIN * out, 0, 1);
-      s.reserve = clamp(s.reserve - P.RESERVE_COST * out, 0, 1);
-      s.trainedToday = true;
-      s.log.push(out);
-      continue;
-    }
-    if (ev.type === 'rest') {
-      s.fatigue = 0;
-      continue;
-    }
-    if (ev.type === 'tick') {
-      const n = ev.days ?? 1;
-      s.age = clamp(s.age - P.AGE_DRIFT * n, 0, 1);
-      if (!s.trainedToday) s.adaptation *= Math.pow(P.DETRAIN, n);
-      s.trainedToday = false;
-      continue;
-    }
-  }
-  return s;
-}
-
-// B：短时饱食/储备/周期预测各用一个时间常数；target 为恢复目标（低摄入期是低目标）。
-function recoveryRun(init, days, target = 1) {
-  let s = { ...init };
-  for (let i = 0; i < days; i++) {
-    s = {
-      day: s.day + 1,
-      satiation: s.satiation + (target - s.satiation) * (1 - Math.exp(-1 / P.SAT_TAU)),
-      reserve: s.reserve + (target - s.reserve) * (1 - Math.exp(-1 / P.RES_TAU)),
-      cyclePredict: s.cyclePredict + (target - s.cyclePredict) * (1 - Math.exp(-1 / P.CYC_TAU)),
-    };
-  }
-  return s;
-}
-
-// 接口对照：运动只读同一份可用储备；周期读取慢供给，写预计日，不写事实。
-function compareSupply(supply, activityState, cycleState) {
-  const walk = adaptRun({ ...activityState, log: [], reserve: supply.reserve }, [
-    { type: 'activity', id: 'supply-walk', requested: 2 },
-  ]);
-  const anchor = cycleState.periodFacts.at(-1);
-  const estimatedLength = Math.round(28 + 10 * (1 - supply.cyclePredict));
-  const cycle = anchor
-    ? cycleLedger(cycleState, [{ type: 'predict', day: anchor.day, cycleLength: estimatedLength }])
-    : cycleState;
-  return { walk, cycle };
-}
-
-// C：确认事件与预测分账。confirmPeriod 只记事实+经期负担；walk 只记活动疲劳；predict 只写估算，不写事实。
-function cycleLedger(init, events) {
-  let s = { ...init, seenC: [...init.seenC], seenW: [...init.seenW], periodFacts: [...init.periodFacts] };
-  for (const ev of events) {
-    if (ev.type === 'confirmPeriod') {
-      if (s.seenC.includes(ev.id)) continue;
-      s.seenC.push(ev.id);
-      s.periodFacts.push({ id: ev.id, day: ev.day });
-      s.periodBurden += P.PERIOD_BURDEN;
-      continue;
-    }
-    if (ev.type === 'walk') {
-      if (s.seenW.includes(ev.id)) continue;
-      s.seenW.push(ev.id);
-      s.activityFatigue += ev.amount;
-      continue;
-    }
-    if (ev.type === 'predict') {
-      s.prediction = { nextDay: ev.day + ev.cycleLength, cycleLength: ev.cycleLength };
-      continue;
-    }
-  }
-  return s;
-}
-function totalBurden(s) {
-  return s.activityFatigue + s.periodBurden;
-}
-
-function simulateMeta() {
-  return {
-    integration: '待联验', production: false, fitted: false, online: false,
-    regression: 'scripts/sim-body-recovery.mjs',
-  };
-}
-
-// ===========================================================================
 // 输出：真运行读数（由模型算出，非写死曲线）
 // ===========================================================================
 const f = (x, n = 4) => x.toFixed(n);
@@ -274,3 +276,4 @@ assert.ok(restoredSupply.cycle.prediction.nextDay < lowSupply.cycle.prediction.n
 assert.deepEqual(restoredSupply.cycle.periodFacts, c1.periodFacts, '接入慢供给仍保留同一份确认事实');
 near(restoredSupply.walk.reserve, r14.reserve - P.RESERVE_COST * restoredSupply.walk.log[0], '实际走路只扣一次');
 console.log(`  联动：实际步行 ${f(lowSupply.walk.log[0])} → ${f(restoredSupply.walk.log[0])}，预计周期日 ${lowSupply.cycle.prediction.nextDay} → ${restoredSupply.cycle.prediction.nextDay}，确认事实仍 ${restoredSupply.cycle.periodFacts.length} 条。`);
+}

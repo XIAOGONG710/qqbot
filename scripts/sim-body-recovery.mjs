@@ -23,6 +23,93 @@ const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}
 // 红灯：断言先于实现（下列函数为函数声明，可提前调用）
 // ===========================================================================
 
+// ===========================================================================
+// 实现：三组各自推进，不互相冒充；无病程控制、无生理拟合
+// ===========================================================================
+
+// A：course 固定衰减（开环，忽略任何 cure 输入）；三个读数各自滞后；能量只按事件、按 id 去重。
+export function runIllness(hours, events, init) {
+  let s = { ...init, seen: [...init.seen] };
+  for (const e of events) {
+    if (s.seen.includes(e.id)) continue;
+    s.seen.push(e.id);
+    s.energy = clamp(s.energy + (e.gain ?? 0) - (e.cost ?? 0), 0, 1);
+  }
+  for (let h = 0; h < hours; h++) {
+    const course = s.course * Math.exp(-1 / P.COURSE_TAU);
+    const tempTarget = 37 + P.TEMP_BIAS * course;
+    const appetite = s.appetite + ((1 - P.APP_SUPP * course) - s.appetite) * (1 - Math.exp(-1 / P.APP_TAU));
+    const staminaCap = s.staminaCap + ((1 - P.CAP_SUPP * course) - s.staminaCap) * (1 - Math.exp(-1 / P.CAP_TAU));
+    s = { ...s, course, tempTarget, appetite, staminaCap };
+  }
+  return s;
+}
+
+// B：单部位单写。injure 按 id 幂等；load 按 id 去重；tick 只让疼痛/承重衰减并累积修复。
+export function applyAll(init, events) {
+  return events.reduce((s, ev) => {
+    if (ev.type === 'injure') {
+      if (s.log.includes(ev.id)) return s;
+      return { ...s, injuryId: ev.id, pain: 0.8, load: 0, repairSpeed: 0.5, repair: 0,
+        bearingCap: 0.25, log: [...s.log, ev.id] };
+    }
+    if (ev.type === 'load' || ev.type === 'walk') {
+      if (s.charged.includes(ev.id)) return s;
+      const distance = ev.type === 'walk' ? ev.requested * s.bearingCap : 0;
+      const dose = ev.amount ?? distance / 100;
+      return { ...s, charged: [...s.charged, ev.id],
+        distance: s.distance + distance, spent: s.spent + distance * 0.001,
+        load: clamp(s.load + dose, 0, 1),
+        pain: clamp(s.pain + P.PAIN_GAIN * dose, 0, 1) };
+    }
+    if (ev.type === 'tick') {
+      const dt = ev.dt;
+      const load = s.load * Math.exp(-dt / P.LOAD_TAU);
+      const repairSpeed = clamp(P.BASE_REPAIR - P.OVERLOAD_PENALTY * load, 0.05, 1);
+      const loadHours = s.load * P.LOAD_TAU * -Math.expm1(-dt / P.LOAD_TAU);
+      const repair = clamp(s.repair + P.REPAIR_RATE * (P.BASE_REPAIR * dt - P.OVERLOAD_PENALTY * loadHours), 0, 1);
+      return { ...s,
+        pain: s.pain * Math.exp(-dt / P.PAIN_TAU),
+        load,
+        repairSpeed,
+        repair, bearingCap: 0.25 + 0.75 * repair };
+    }
+    return s;
+  }, init);
+}
+
+// C：急性（小时）与长期背景（天）各用一个时间常数；压力水平为 0 即自然回落。
+export function stressRun(s, hours, level) {
+  for (let h = 0; h < hours; h++) {
+    s = {
+      acute: s.acute + (P.ACUTE_GAIN * level - s.acute) * (1 - Math.exp(-1 / P.ACUTE_TAU)),
+      base: s.base + (P.BASE_GAIN * level - s.base) * (1 - Math.exp(-1 / P.SLOW_TAU_H)),
+    };
+  }
+  return { ...s, hr: P.HR_BASE + s.acute + s.base };
+}
+
+// 睡眠债：合成确认历史按 id 去重求和，重算一致、不二次累加。
+export function sleepDebt(history) {
+  const seen = new Set();
+  let debt = 0;
+  for (const e of history) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    debt += e.h;
+  }
+  return debt;
+}
+
+export function simulateMeta() {
+  return {
+    integration: '待联验', production: false, fitted: false, online: false,
+    regression: 'scripts/sim-body-sleep-phase.mjs',
+  };
+}
+
+if (import.meta.main) {
+
 // A. 病程下降 → 体温目标回落、食欲/体力各自滞后；退热不清零；只按实际摄入/活动出入账；无病程控制。
 const ILL_INIT = Object.freeze({
   course: 0.9, tempTarget: 37 + 1.2 * 0.9,
@@ -98,94 +185,6 @@ assert.equal(meta.fitted, false);
 assert.equal(meta.online, false);
 console.log('[C] 急性日内回落+长期按日衰减+睡眠债不二次加+纯示意标注：通过');
 
-// ===========================================================================
-// 实现：三组各自推进，不互相冒充；无病程控制、无生理拟合
-// ===========================================================================
-
-// A：course 固定衰减（开环，忽略任何 cure 输入）；三个读数各自滞后；能量只按事件、按 id 去重。
-function runIllness(hours, events, init) {
-  let s = { ...init, seen: [...init.seen] };
-  for (const e of events) {
-    if (s.seen.includes(e.id)) continue;
-    s.seen.push(e.id);
-    s.energy = clamp(s.energy + (e.gain ?? 0) - (e.cost ?? 0), 0, 1);
-  }
-  for (let h = 0; h < hours; h++) {
-    const course = s.course * Math.exp(-1 / P.COURSE_TAU);
-    const tempTarget = 37 + P.TEMP_BIAS * course;
-    const appetite = s.appetite + ((1 - P.APP_SUPP * course) - s.appetite) * (1 - Math.exp(-1 / P.APP_TAU));
-    const staminaCap = s.staminaCap + ((1 - P.CAP_SUPP * course) - s.staminaCap) * (1 - Math.exp(-1 / P.CAP_TAU));
-    s = { ...s, course, tempTarget, appetite, staminaCap };
-  }
-  return s;
-}
-
-// B：单部位单写。injure 按 id 幂等；load 按 id 去重；tick 只让疼痛/承重衰减并累积修复。
-function applyAll(init, events) {
-  return events.reduce((s, ev) => {
-    if (ev.type === 'injure') {
-      if (s.log.includes(ev.id)) return s;
-      return { ...s, injuryId: ev.id, pain: 0.8, load: 0, repairSpeed: 0.5, repair: 0,
-        bearingCap: 0.25, log: [...s.log, ev.id] };
-    }
-    if (ev.type === 'load' || ev.type === 'walk') {
-      if (s.charged.includes(ev.id)) return s;
-      const distance = ev.type === 'walk' ? ev.requested * s.bearingCap : 0;
-      const dose = ev.amount ?? distance / 100;
-      return { ...s, charged: [...s.charged, ev.id],
-        distance: s.distance + distance, spent: s.spent + distance * 0.001,
-        load: clamp(s.load + dose, 0, 1),
-        pain: clamp(s.pain + P.PAIN_GAIN * dose, 0, 1) };
-    }
-    if (ev.type === 'tick') {
-      const dt = ev.dt;
-      const load = s.load * Math.exp(-dt / P.LOAD_TAU);
-      const repairSpeed = clamp(P.BASE_REPAIR - P.OVERLOAD_PENALTY * load, 0.05, 1);
-      const loadHours = s.load * P.LOAD_TAU * -Math.expm1(-dt / P.LOAD_TAU);
-      const repair = clamp(s.repair + P.REPAIR_RATE * (P.BASE_REPAIR * dt - P.OVERLOAD_PENALTY * loadHours), 0, 1);
-      return { ...s,
-        pain: s.pain * Math.exp(-dt / P.PAIN_TAU),
-        load,
-        repairSpeed,
-        repair, bearingCap: 0.25 + 0.75 * repair };
-    }
-    return s;
-  }, init);
-}
-
-// C：急性（小时）与长期背景（天）各用一个时间常数；压力水平为 0 即自然回落。
-function stressRun(s, hours, level) {
-  for (let h = 0; h < hours; h++) {
-    s = {
-      acute: s.acute + (P.ACUTE_GAIN * level - s.acute) * (1 - Math.exp(-1 / P.ACUTE_TAU)),
-      base: s.base + (P.BASE_GAIN * level - s.base) * (1 - Math.exp(-1 / P.SLOW_TAU_H)),
-    };
-  }
-  return { ...s, hr: P.HR_BASE + s.acute + s.base };
-}
-
-// 睡眠债：合成确认历史按 id 去重求和，重算一致、不二次累加。
-function sleepDebt(history) {
-  const seen = new Set();
-  let debt = 0;
-  for (const e of history) {
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    debt += e.h;
-  }
-  return debt;
-}
-
-function simulateMeta() {
-  return {
-    integration: '待联验', production: false, fitted: false, online: false,
-    regression: 'scripts/sim-body-sleep-phase.mjs',
-  };
-}
-
-// ===========================================================================
-// 输出：真运行读数（由模型算出，非写死曲线）
-// ===========================================================================
 const f = (x, n = 4) => x.toFixed(n);
 console.log('\n--- A 病程：72 h 后体温/食欲/体力 ---');
 console.log(`  course ${f(ILL_INIT.course, 2)}→${f(illEnd.course)}`
@@ -207,3 +206,4 @@ console.log(`  压力中急性 ${f(stressed.acute, 2)}，停压 1 天后 ${f(aft
 console.log(`  睡眠债确认历史 ${f(sleepDebt(h1), 1)} h，重复 id 后 ${f(sleepDebt([...h1, { id: 'a', h: 3 }]), 1)} h`);
 console.log(`  状态 ${meta.integration}/生产=${meta.production}/拟合=${meta.fitted}/线上=${meta.online}；回归 ${meta.regression}`);
 console.log('所有系数与读数均为合成设计假设（纯示意），无运行时/临床含义；未做生理拟合，未接线上。');
+}

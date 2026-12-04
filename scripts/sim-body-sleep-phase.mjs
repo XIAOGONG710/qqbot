@@ -17,11 +17,147 @@ const MEAL_ADVANCE = 0.1;                  // 醒后 2 h 内用餐的弱校时
 const FREERUN_DRIFT = 0.2;                 // 无晨光的自由运转慢漂
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
-const INITIAL = Object.freeze({ phaseOffset: 0, S: 0.8, fatigue: 0.3, factLog: [] });
+export const INITIAL = Object.freeze({ phaseOffset: 0, S: 0.8, fatigue: 0.3, factLog: [] });
 
 // ===========================================================================
 // 红灯：断言先于实现（下列函数为函数声明，可提前调用）
 // ===========================================================================
+
+// ===========================================================================
+// 实现：合成模型，各路只按自己规则推进，不互相冒充
+// ===========================================================================
+
+function nightHour(h) { return h >= 12 ? h - 24 : h; } // 23:00→−1，02:00→2
+
+// 一条夜间事件：bedAt/wakeAt 为绝对小时（跨零点用次日 >24 表示）。
+export function night(day, bedHour, wakeHour, opts = {}) {
+  const bedAt = day * 24 + bedHour;
+  const wakeAt = day * 24 + wakeHour + (wakeHour < bedHour ? 24 : 0);
+  const { mealAfterWakeMin = null, nightWakes = [], ...rest } = opts;
+  return {
+    bedAt, wakeAt, nightWakes,
+    lightMin: 0,
+    mealHours: mealAfterWakeMin == null ? [] : [wakeAt + mealAfterWakeMin / 60],
+    coreTemp: 37.0, appetite: 50, wakeFeel: '一般',
+    ...rest,
+  };
+}
+
+function delayedSchedule() {
+  return Array.from({ length: 4 }, (_, d) => night(d, 2, 10)); // 02:00→10:00，无晨光
+}
+function recoverySchedule() {
+  return [
+    night(4, 2, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
+    night(5, 1, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
+    night(6, 0, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
+    night(6, 23, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
+  ];
+}
+function sameBedSchedule(lightMin) {
+  return Array.from({ length: 4 }, (_, d) => night(d, 23, 7, {
+    lightMin, mealAfterWakeMin: lightMin ? 30 : null,
+  }));
+}
+
+// 按确认短醒时刻分段：睡眠/清醒交替。
+function segmentsOf(ep) {
+  const segs = [];
+  let cursor = ep.bedAt;
+  for (const w of [...ep.nightWakes].sort((a, b) => a.at - b.at)) {
+    segs.push({ from: cursor, to: w.at, state: 'sleep' });
+    const end = w.at + w.durationMin / 60;
+    segs.push({ from: w.at, to: end, state: 'awake' });
+    cursor = end;
+  }
+  segs.push({ from: cursor, to: ep.wakeAt, state: 'sleep' });
+  return segs;
+}
+
+// S 按清醒/睡眠总时长推进（与第四节同式，逐分钟）。分期不改 S。
+function advanceS(S, segs) {
+  let s = S;
+  for (const seg of segs) {
+    const minutes = Math.round((seg.to - seg.from) * 60);
+    for (let m = 0; m < minutes; m++) {
+      if (seg.state === 'sleep') s *= Math.exp(-1 / (TAU_DOWN_H * 60));
+      else s += (1 - s) / (TAU_UP_H * 60);
+    }
+  }
+  return s;
+}
+
+// 疲劳恢复按分期合成轨迹：首段权重 1，每次短醒后下一段 ×0.6。
+function recoveryOf(segs) {
+  let weight = 1, recovered = 0;
+  for (const seg of segs) {
+    if (seg.state === 'awake') { weight *= POST_WAKE_WEIGHT; continue; }
+    recovered += (seg.to - seg.from) * RECOVER_PER_HOUR * weight;
+  }
+  return recovered;
+}
+
+// 相位按当日输入在醒来时结算；入睡钟点折算成夜间钟点。
+function phaseStep(offset, ep) {
+  const bedClock = ((ep.bedAt % 24) + 24) % 24;
+  const delay = DELAY_PER_HOUR * Math.max(0, nightHour(bedClock) - 1);
+  const light = LIGHT_ADVANCE * (ep.lightMin / 60);
+  const meal = ep.mealHours.some((h) => h - ep.wakeAt <= 2) ? MEAL_ADVANCE : 0;
+  const drift = ep.lightMin === 0 ? FREERUN_DRIFT : 0;
+  return clamp(offset + delay - light - meal + drift, -3, 6);
+}
+
+export function runDays(schedule, initial = INITIAL) {
+  let state = { ...initial, factLog: [...initial.factLog] };
+  const days = [];
+  for (const ep of schedule) {
+    const segs = segmentsOf(ep);
+    const nightWakeH = ep.nightWakes.reduce((s, w) => s + w.durationMin / 60, 0);
+    const spanH = ep.wakeAt - ep.bedAt;
+    const sleepH = spanH - nightWakeH;
+    const awakeFrom = state.at ?? ep.bedAt;
+    assert.ok(ep.bedAt >= awakeFrom, '入睡不能早于上一次结算时刻');
+    const gap = { from: awakeFrom, to: ep.bedAt, state: 'awake' };
+    const S = advanceS(state.S, [gap, ...segs]);
+    const recovered = recoveryOf(segs);
+    const beforeSleep = Math.max(0, state.fatigue - AWAKE_DRAIN_PER_HOUR * (ep.bedAt - awakeFrom));
+    const fatigue = clamp(beforeSleep + recovered - AWAKE_DRAIN_PER_HOUR * nightWakeH, 0, 1);
+    const morningOffset = state.phaseOffset;
+    const phaseOffset = phaseStep(morningOffset, ep);
+    const wakeHour = ep.wakeAt % 24;
+    const thermalMinimumAt = (4.5 + morningOffset + 24) % 24;
+    const appetiteWindowAt = (8 + morningOffset + 24) % 24;
+    const clearance = 70 - 40 * S
+      - 10 * Math.cos((wakeHour - thermalMinimumAt) * 2 * Math.PI / 24);
+    const factLog = [
+      ...state.factLog,
+      { kind: '入睡', at: ep.bedAt },
+      ...ep.nightWakes.map((w) => ({ kind: '短醒', at: w.at })),
+      { kind: '醒来', at: ep.wakeAt },
+    ];
+    state = { S, fatigue, phaseOffset, factLog, at: ep.wakeAt };
+    days.push({
+      bedAt: ep.bedAt, wakeAt: ep.wakeAt, sleepH,
+      S, fatigue, phaseOffset, recovered,
+      readings: {
+        coreTemperature: ep.coreTemp, appetite: ep.appetite, wakeFeel: ep.wakeFeel,
+        thermalMinimumAt, appetiteWindowAt, wakeClearance: clamp(clearance, 0, 100),
+      },
+      staging: segs.map(({ from, to, state: st }) => ({ from, to, state: st })),
+    });
+  }
+  return { days, state };
+}
+
+export function simulateMeta() {
+  return {
+    integration: '待联验', production: false, closedLoop: false, allDayCrossSystem: false,
+    regression: 'scripts/sim-body-overnight.mjs',
+  };
+}
+
+if (import.meta.main) {
+
 
 // 1. 晚睡晚起 8 h 仍使相位后移；恢复早起第一天有额外债，持续晨光/用餐分几天对齐。
 const delayed = runDays(delayedSchedule());
@@ -117,139 +253,6 @@ assert.ok(meta.regression.includes('sim-body-overnight'), '指向既有回归脚
 console.log('[测试5] 复算一致 + 待联验/非生产/非闭环/非全天跨系统标注：通过');
 
 // ===========================================================================
-// 实现：合成模型，各路只按自己规则推进，不互相冒充
-// ===========================================================================
-
-function nightHour(h) { return h >= 12 ? h - 24 : h; } // 23:00→−1，02:00→2
-
-// 一条夜间事件：bedAt/wakeAt 为绝对小时（跨零点用次日 >24 表示）。
-function night(day, bedHour, wakeHour, opts = {}) {
-  const bedAt = day * 24 + bedHour;
-  const wakeAt = day * 24 + wakeHour + (wakeHour < bedHour ? 24 : 0);
-  const { mealAfterWakeMin = null, nightWakes = [], ...rest } = opts;
-  return {
-    bedAt, wakeAt, nightWakes,
-    lightMin: 0,
-    mealHours: mealAfterWakeMin == null ? [] : [wakeAt + mealAfterWakeMin / 60],
-    coreTemp: 37.0, appetite: 50, wakeFeel: '一般',
-    ...rest,
-  };
-}
-
-function delayedSchedule() {
-  return Array.from({ length: 4 }, (_, d) => night(d, 2, 10)); // 02:00→10:00，无晨光
-}
-function recoverySchedule() {
-  return [
-    night(4, 2, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
-    night(5, 1, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
-    night(6, 0, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
-    night(6, 23, 7, { lightMin: 60, mealAfterWakeMin: 30 }),
-  ];
-}
-function sameBedSchedule(lightMin) {
-  return Array.from({ length: 4 }, (_, d) => night(d, 23, 7, {
-    lightMin, mealAfterWakeMin: lightMin ? 30 : null,
-  }));
-}
-
-// 按确认短醒时刻分段：睡眠/清醒交替。
-function segmentsOf(ep) {
-  const segs = [];
-  let cursor = ep.bedAt;
-  for (const w of [...ep.nightWakes].sort((a, b) => a.at - b.at)) {
-    segs.push({ from: cursor, to: w.at, state: 'sleep' });
-    const end = w.at + w.durationMin / 60;
-    segs.push({ from: w.at, to: end, state: 'awake' });
-    cursor = end;
-  }
-  segs.push({ from: cursor, to: ep.wakeAt, state: 'sleep' });
-  return segs;
-}
-
-// S 按清醒/睡眠总时长推进（与第四节同式，逐分钟）。分期不改 S。
-function advanceS(S, segs) {
-  let s = S;
-  for (const seg of segs) {
-    const minutes = Math.round((seg.to - seg.from) * 60);
-    for (let m = 0; m < minutes; m++) {
-      if (seg.state === 'sleep') s *= Math.exp(-1 / (TAU_DOWN_H * 60));
-      else s += (1 - s) / (TAU_UP_H * 60);
-    }
-  }
-  return s;
-}
-
-// 疲劳恢复按分期合成轨迹：首段权重 1，每次短醒后下一段 ×0.6。
-function recoveryOf(segs) {
-  let weight = 1, recovered = 0;
-  for (const seg of segs) {
-    if (seg.state === 'awake') { weight *= POST_WAKE_WEIGHT; continue; }
-    recovered += (seg.to - seg.from) * RECOVER_PER_HOUR * weight;
-  }
-  return recovered;
-}
-
-// 相位按当日输入在醒来时结算；入睡钟点折算成夜间钟点。
-function phaseStep(offset, ep) {
-  const bedClock = ((ep.bedAt % 24) + 24) % 24;
-  const delay = DELAY_PER_HOUR * Math.max(0, nightHour(bedClock) - 1);
-  const light = LIGHT_ADVANCE * (ep.lightMin / 60);
-  const meal = ep.mealHours.some((h) => h - ep.wakeAt <= 2) ? MEAL_ADVANCE : 0;
-  const drift = ep.lightMin === 0 ? FREERUN_DRIFT : 0;
-  return clamp(offset + delay - light - meal + drift, -3, 6);
-}
-
-function runDays(schedule, initial = INITIAL) {
-  let state = { ...initial, factLog: [...initial.factLog] };
-  const days = [];
-  for (const ep of schedule) {
-    const segs = segmentsOf(ep);
-    const nightWakeH = ep.nightWakes.reduce((s, w) => s + w.durationMin / 60, 0);
-    const spanH = ep.wakeAt - ep.bedAt;
-    const sleepH = spanH - nightWakeH;
-    const awakeFrom = state.at ?? ep.bedAt;
-    assert.ok(ep.bedAt >= awakeFrom, '入睡不能早于上一次结算时刻');
-    const gap = { from: awakeFrom, to: ep.bedAt, state: 'awake' };
-    const S = advanceS(state.S, [gap, ...segs]);
-    const recovered = recoveryOf(segs);
-    const beforeSleep = Math.max(0, state.fatigue - AWAKE_DRAIN_PER_HOUR * (ep.bedAt - awakeFrom));
-    const fatigue = clamp(beforeSleep + recovered - AWAKE_DRAIN_PER_HOUR * nightWakeH, 0, 1);
-    const morningOffset = state.phaseOffset;
-    const phaseOffset = phaseStep(morningOffset, ep);
-    const wakeHour = ep.wakeAt % 24;
-    const thermalMinimumAt = (4.5 + morningOffset + 24) % 24;
-    const appetiteWindowAt = (8 + morningOffset + 24) % 24;
-    const clearance = 70 - 40 * S
-      - 10 * Math.cos((wakeHour - thermalMinimumAt) * 2 * Math.PI / 24);
-    const factLog = [
-      ...state.factLog,
-      { kind: '入睡', at: ep.bedAt },
-      ...ep.nightWakes.map((w) => ({ kind: '短醒', at: w.at })),
-      { kind: '醒来', at: ep.wakeAt },
-    ];
-    state = { S, fatigue, phaseOffset, factLog, at: ep.wakeAt };
-    days.push({
-      bedAt: ep.bedAt, wakeAt: ep.wakeAt, sleepH,
-      S, fatigue, phaseOffset, recovered,
-      readings: {
-        coreTemperature: ep.coreTemp, appetite: ep.appetite, wakeFeel: ep.wakeFeel,
-        thermalMinimumAt, appetiteWindowAt, wakeClearance: clamp(clearance, 0, 100),
-      },
-      staging: segs.map(({ from, to, state: st }) => ({ from, to, state: st })),
-    });
-  }
-  return { days, state };
-}
-
-function simulateMeta() {
-  return {
-    integration: '待联验', production: false, closedLoop: false, allDayCrossSystem: false,
-    regression: 'scripts/sim-body-overnight.mjs',
-  };
-}
-
-// ===========================================================================
 // 输出：真运行读数（由逐段状态算出，非写死曲线）
 // ===========================================================================
 const hhmm = (absHour) => {
@@ -287,3 +290,4 @@ console.log(`  体温 ${base.readings.coreTemperature}→${tempChanged.readings.
 console.log(`  状态 ${meta.integration}/生产=${meta.production}/闭环=${meta.closedLoop}`
   + `/全天跨系统=${meta.allDayCrossSystem}；回归 ${meta.regression}`);
 console.log('所有系数与读数均为合成设计假设，无运行时/临床含义；未接线上，未做全天联验。');
+}
