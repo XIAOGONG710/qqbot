@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 
 const TOL = 1e-9;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const START = { water: 10000, salt: 1000, nitrogen: 1, ureaNitrogen: 0.5, acid: 0.5, buffer: 20 };
 const KEYS = ['water', 'salt', 'nitrogen', 'acid'];
 const ABSORBABLE = ['water', 'salt', 'nitrogen'];
@@ -291,6 +292,21 @@ export function applyEvent(state, event) {
 
 export const run = (events) => events.reduce(applyEvent, initial());
 
+// ---- 纯驱动接口：循环肾灌注 → 肾素（滞后）→ 内分泌醛固酮 ----
+// 与账本分离：只返回 0–1 的滞后驱动数，不收发事件、不碰任何水盐氮酸碱盆。
+// 日整合把 circulation 每行的 renalPerfusion 依次喂进来，再把结果作为 renin 交给内分泌。
+const RENIN_TAU_UP = 12;   // min：低灌注抬升滞后
+const RENIN_TAU_DOWN = 24; // min：恢复回落更慢，与 91 的 30 min 量级同档
+const RENIN_DROP_FULL = 0.3; // 灌注掉到基线 70% 时驱动封顶 1（泌尿 02 第九节 F 的落点）
+export function advanceRenin(previous = 0, renalPerfusion = 1, minutes = 1) {
+  const p0 = Number.isFinite(previous) ? clamp(previous, 0, 1) : 0; // 启始 0
+  const perf = Number.isFinite(renalPerfusion) ? clamp(renalPerfusion, 0, 1.2) : 1;
+  const target = clamp((1 - perf) / RENIN_DROP_FULL, 0, 1); // 低灌注升、正常/偏高回 0
+  const tau = target > p0 ? RENIN_TAU_UP : RENIN_TAU_DOWN;
+  const dt = Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
+  return clamp(p0 + (target - p0) * (1 - Math.exp(-dt / tau)), 0, 1);
+}
+
 // ---- 最小固定事件流 ----
 
 const EV = {
@@ -436,6 +452,24 @@ assert.deepEqual(conflictState, before, '失败事务后状态逐字未变');
 console.log('[测试6] 去重冲突 + 原子性：通过（冲突拒绝、失败不留半笔）');
 assert.throws(() => applyEvent(main, { ...EV.netacid1, id: 'netacid-extra' }), /不得超过模型内待处理酸/);
 assert.throws(() => applyEvent(main, { ...EV.kidney1, id: 'kidney-extra' }), /滤过尿素氮不得超过现存/);
+
+// ---- 测试 7：肾素纯驱动接口（启始0、低灌注升、正常回落、基线、不创造水盐流）----
+
+near(advanceRenin(0, 1, 1), 0, '基线灌注下驱动启始 0');
+near(advanceRenin(0, 1.2, 60), 0, '高灌注不凭空升肾素');
+const lowR = advanceRenin(0, 0.5, 30);
+assert.ok(lowR > 0.3 && lowR <= 1, `低灌注抬升肾素驱动：${lowR.toFixed(3)}`);
+const mildR = advanceRenin(0, 0.85, 30);
+assert.ok(mildR > 0 && mildR < lowR, `灌注越低驱动越高：${mildR.toFixed(3)} < ${lowR.toFixed(3)}`);
+const backR = advanceRenin(lowR, 1, 120);
+assert.ok(backR < lowR && backR < 0.05, `灌注回基线后肾素回落：${lowR.toFixed(3)} → ${backR.toFixed(3)}`);
+const ledgerBefore = run(MAIN);
+advanceRenin(0, 0.2, 60); // 只算驱动，不投递事件
+assert.deepEqual(run(MAIN), ledgerBefore, '推进肾素驱动不改水盐账');
+near(ledgerBefore.available.water, 10050, '驱动推进后可用水锚点未变');
+near(ledgerBefore.available.salt, 1010, '驱动推进后可用盐锚点未变');
+validate(ledgerBefore);
+console.log('[测试7] 肾素纯驱动接口：通过（启始0、低灌注升、超时回落、不动水盐）');
 
 // ---- 输出：事件流、盆余额、四本账 ----
 

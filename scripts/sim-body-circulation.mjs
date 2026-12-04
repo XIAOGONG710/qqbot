@@ -26,8 +26,16 @@ const P = Object.freeze({
   BRAIN_FLOW0: 735, BRAIN_THRESHOLD: 588,
   DIZZY_ON: 3, DIZZY_OFF: 3,
   TINY_TRANSFER: 20,
+  // 体液库存代理 → 循环：总血量按基线倍数缩放（只改供应能力，不改反射系数）
+  VOL_SCALE_MIN: 0.3, VOL_SCALE_MAX: 1.6,
+  // 循环 → 泌尿：肾拿「脑心肌之外」供血的份额，静息约 1.1 L/min（占心输出量约 22%）
+  RENAL_OTHER_SHARE: 0.36, RENAL_PERF_MAX: 1.2, // 与 GFR 的 clamp(...,0,1.2) 同口径
 });
 const CAO2 = 1.34 * P.HB * P.SPO2 / 100 + 0.003 * P.PAO2; // mL O2/L ≈171，全程固定
+// 静息基线肾供血：由既有静息量推导，不另立一套真相。
+const REST_CO = P.HR0 * P.SV_PER_ML * P.CENTRAL0; // 4900 mL/min
+const REST_OTHER = REST_CO - P.BRAIN_FLOW0 - P.HEART_PCT * REST_CO - P.MUSCLE_REST; // 3020 mL/min
+const RENAL_FLOW0 = REST_OTHER * P.RENAL_OTHER_SHARE; // ≈1087 mL/min
 const DURATION = 100, STAND_AT = 21, WALK_END = 70, SIT_AT = 71;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
@@ -52,8 +60,13 @@ export function simulate({
   from = null, until = DURATION,
   activityOf = activityAt, postureOf = postureAt,
   standAt = STAND_AT, sitAt = SIT_AT, dayMode = false,
+  volumeScale = from?.volumeScale ?? 1,
 } = {}) {
-  let central = from ? from.central : P.CENTRAL0;
+  // 体积代理：只缩放两池总量与回流目标，反射/分区系数一律不动。
+  const vs = clamp(Number.isFinite(volumeScale) ? volumeScale : 1, P.VOL_SCALE_MIN, P.VOL_SCALE_MAX);
+  const totalVolume = P.TOTAL * vs;
+  const c0 = P.CENTRAL0 * vs;
+  let central = from ? from.central : c0;
   let drive = from ? from.drive : 0;
   let lowSec = from ? from.lowSec : 0;
   let goodSec = from ? from.goodSec : 0;
@@ -64,20 +77,20 @@ export function simulate({
   for (let t = t0 + 1; t <= until; t++) {
     const activity = activityOf(t);
     const posture = postureOf(t);
-    let peripheral = P.TOTAL - central;
+    let peripheral = totalVolume - central;
 
     // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
     if (t === standAt) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
     if (t > standAt) {
       const sitting = dayMode ? posture === '静坐' : t >= sitAt;
-      const target = tinyDip || sitting ? P.CENTRAL0
-        : P.CENTRAL0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);
+      const target = tinyDip || sitting ? c0
+        : c0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);
       const tau = tinyDip ? P.TAU_TINY : sitting ? P.TAU_SIT : P.TAU_STAND;
       let d = (target - central) / tau;
       if (!tinyDip && activity > 0) d += P.MUSCLE_PUMP * activity;
       central += d;
     }
-    peripheral = P.TOTAL - central;
+    peripheral = totalVolume - central;
 
     // 2–3. 泵与血管（当秒用上一秒的 drive，滞后就在这里）
     const sv = clamp(P.SV_PER_ML * central, 0, P.SV_MAX);
@@ -104,6 +117,10 @@ export function simulate({
     const muscleFlow = clamp(Math.min(muscleDemand, remaining - P.OTHER_MIN), 0, remaining);
     const otherFlow = remaining - muscleFlow;
 
+    // 6b. 肾灌注：只报数，不改循环任何状态。实际区段供血 × 压力，无量纲相对基线并限幅。
+    const renalFlow = otherFlow * P.RENAL_OTHER_SHARE;
+    const renalPerfusion = clamp((renalFlow / RENAL_FLOW0) * (map / P.MAP_SET), 0, P.RENAL_PERF_MAX);
+
     // 7. 头晕看脑流量持续不足，不看血氧
     const low = brainFlow < P.BRAIN_THRESHOLD;
     lowSec = low ? lowSec + 1 : 0;
@@ -114,10 +131,11 @@ export function simulate({
     rows.push({
       t, posture, activity, central, peripheral, sv, hr, tone, co, tpr, map, drive,
       brainFlow, brainO2, total, heartFlow, muscleDemand, muscleFlow, remaining, otherFlow,
+      renalFlow, renalPerfusion,
       spo2: P.SPO2, low, dizzy,
     });
   }
-  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy } };
+  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs } };
 }
 
 
@@ -195,6 +213,47 @@ assert.ok(Math.abs(last.hr - P.HR0) <= 3 && Math.abs(last.map - P.MAP_SET) <= 4,
 console.log('[测试7] 走动需求/回流 + 坐下逐步回落：通过');
 
 // ===========================================================================
+// 新增白盒：体液库存代理 → 循环 → 肾灌注纯读数（不改既有断言）
+// ===========================================================================
+
+// 8. 肾灌注基线≈1、起身/走动掉、坐下回、全程限幅；只报数不改分区合计
+near(main.rows[0].renalPerfusion, 1, '静息肾灌注≈1（无量纲相对基线）', 0.02);
+near(main.rows[0].renalFlow, main.rows[0].otherFlow * P.RENAL_OTHER_SHARE, '肾供血=实际区段供血×份额');
+const standPerf = Math.min(...main.rows.slice(STAND_AT - 1, 40).map((r) => r.renalPerfusion));
+assert.ok(standPerf < 0.7, `起身站稳期肾灌注须明显低于基线：${standPerf.toFixed(3)}`);
+assert.ok(walk.renalPerfusion < standPerf, '走动时肌肉拿走供血，肾灌注比站稳更低');
+assert.ok(last.renalPerfusion > 0.95, `坐下后肾灌注回到基线附近：${last.renalPerfusion.toFixed(3)}`);
+assert.ok(main.rows.every((r) => r.renalPerfusion >= 0 && r.renalPerfusion <= P.RENAL_PERF_MAX),
+  '肾灌注全程限幅 [0,1.2]');
+assert.ok(main.rows.every((r) => Number.isFinite(r.renalFlow)), '肾供血读数须是数');
+console.log('[测试8] 肾灌注基线/起身/走动/恢复/限幅：通过');
+
+// 9. 低有效容积代理：同场景只换 volumeScale，两池按倍数守恒，灌注与压力一起降
+const lowVol = simulate({ volumeScale: 0.8 });
+near(lowVol.rows[0].central + lowVol.rows[0].peripheral, P.TOTAL * 0.8, '低容积两池合计按倍数缩放');
+near(lowVol.rows[0].central, P.CENTRAL0 * 0.8, '低容积中心血量按倍数缩放');
+assert.ok(lowVol.rows[0].map < main.rows[0].map, '低有效容积压低 MAP');
+assert.ok(lowVol.rows[0].renalPerfusion < main.rows[0].renalPerfusion - 0.05,
+  `低有效容积压低肾灌注：${lowVol.rows[0].renalPerfusion.toFixed(3)} vs ${main.rows[0].renalPerfusion.toFixed(3)}`);
+assert.ok(lowVol.rows.every((r) => r.renalPerfusion >= 0 && r.renalPerfusion <= P.RENAL_PERF_MAX),
+  '低容积肾灌注仍限幅');
+const volumeSplit = simulate({ volumeScale: 0.8, until: 50 });
+const volumeResumed = simulate({ from: JSON.parse(JSON.stringify(volumeSplit.state)) });
+const volumeWhole = simulate({ volumeScale: 0.8 });
+assert.deepEqual([...volumeSplit.rows, ...volumeResumed.rows], volumeWhole.rows,
+  '重启不重新传体积时，循环沿用已持久化代理并保持逐秒一致');
+console.log('[测试9] 低有效容积代理压低灌注：通过');
+
+// 10. 串接泌尿纯驱动：低灌注抬肾素、灌注恢复后回落（日整合只搬这四个数，不改流量）
+const { advanceRenin } = await import('./sim-body-renal-ledger.mjs');
+let rin = 0;
+for (let i = 0; i < 30; i++) rin = advanceRenin(rin, standPerf, 1);
+assert.ok(rin > 0.1, `低肾灌注须抬升肾素驱动：${rin.toFixed(3)}`);
+for (let i = 0; i < 180; i++) rin = advanceRenin(rin, 1, 1);
+assert.ok(rin < 0.05, `灌注恢复后肾素须回落：${rin.toFixed(3)}`);
+console.log('[测试10] 低肾灌注抬肾素 + 超时恢复（跨脚本纯接口）：通过');
+
+// ===========================================================================
 // 实现：纯函数，按秒推进；容量两池 + 反射滞后量，其余现算
 // ===========================================================================
 // ===========================================================================
@@ -217,6 +276,12 @@ console.log('\n--- 对照 ---');
 console.log(`  无起身短降：最低脑血流 ${Math.min(...tiny.rows.map((r) => r.brainFlow)).toFixed(0)} mL/min，头晕 ${tiny.rows.filter((r) => r.dizzy).length} s`);
 console.log(`  关代偿：MAP 回 ±10 mmHg 于 t=${recovery(noComp, 10)}（主场 t=${recovery(main, 10)}），`
   + `站稳期 t=40 MAP ${noComp.rows[39].map.toFixed(1)} vs ${main.rows[39].map.toFixed(1)} mmHg`);
+
+console.log('\n--- 肾灌注代理（无量纲相对基线，限幅 0–1.2；只报数不改流量）---');
+console.log(`  静息 ${main.rows[0].renalPerfusion.toFixed(3)} → 起身最低 ${standPerf.toFixed(3)}`
+  + ` → 走动 t=55 ${walk.renalPerfusion.toFixed(3)} → 坐下末 ${last.renalPerfusion.toFixed(3)}`);
+console.log(`  低有效容积 volumeScale=0.8：静息 ${lowVol.rows[0].renalPerfusion.toFixed(3)}`
+  + `（MAP ${lowVol.rows[0].map.toFixed(1)} vs ${main.rows[0].map.toFixed(1)} mmHg）`);
 
 const maxResidual = Math.max(...main.rows.map((r) => Math.abs(
   r.heartFlow + r.brainFlow + r.muscleFlow + r.otherFlow - r.total,

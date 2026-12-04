@@ -3,6 +3,7 @@
 // 禁止伪称全身联通；此处只证明「已验收的流量与状态从检查点接到同一份快照」。
 // 跑法：node scripts/sim-body-day.mjs
 import assert from 'node:assert/strict';
+import { chooseAction, recordOutcome, emptyLedger as emptyChoiceLedger } from './sim-body-choice.mjs';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { run as runDigestion } from './sim-body-digestion.mjs';
 import {
   applyEvent as renalApply, initial as renalInitial,
-  validate as renalValidate, START as RENAL_START,
+  validate as renalValidate, START as RENAL_START, advanceRenin,
 } from './sim-body-renal-ledger.mjs';
 import {
   newState as glucoseNewState, advance as glucoseAdvance, P as GLU,
@@ -26,9 +27,9 @@ import {
 } from './sim-body-reproductive.mjs';
 import { simulate as thermSim, emptyLedger, P as THERM } from './sim-body-thermal-motion.mjs';
 import { advanceS } from './sim-body-sleep-phase.mjs';
-import { runIllness } from './sim-body-recovery.mjs';
+import { runIllness, applyAll as advanceInjury } from './sim-body-recovery.mjs';
 import { adaptRun, intensityCap } from './sim-body-adaptation.mjs';
-import { appearanceRun } from './sim-body-sensory.mjs';
+import { appearanceRun, thermalRun } from './sim-body-sensory.mjs';
 import {
   initial as endocrineInitial, advance as endocrineAdvance, readouts as endocrineReadouts, P as ENDO,
 } from './sim-body-endocrine.mjs';
@@ -56,6 +57,7 @@ const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午�
 // ---------------------------------------------------------------------------
 const K = {
   MEAL: '进餐', DRINK: '饮水', ACT: '活动', POSE: '姿势', ILL: '生病',
+  INJURY: '确认崴脚', REQUEST: '尝试请求', HEAT_CONTACT: '触热观测', HEAT_RELEASE: '确认脱离触热',
   SLEEP: '确认入睡', WAKE: '确认醒来', MSG: '消息', POOP: '排便', VOID: '排尿',
 };
 const F = (id, kind, min, extra = {}) => ({ id, kind, at: min, ...extra });
@@ -147,6 +149,8 @@ function initialBody() {
   return {
     circulation: circSim({ until: 0 }).state,
     respiration: respSim({ duration: 0 }).state,
+    renin: 0,
+    transferredBuffer: 0,
     thermal: {
       t: 0,
       core: THERM.T_CORE0 * THERM.C_CORE,
@@ -165,6 +169,8 @@ function initialBody() {
     sleepPhase: { S: 0.8, phaseOffset: 0, fatigue: 0.3, at: null },
     immune: { course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] },
     lastTrainingDose: 0,
+    ankle: { injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
+      bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] },
     adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
     sensory: { appearance: null },
     endocrine: endocrineInitial(),
@@ -174,7 +180,7 @@ function initialBody() {
   };
 }
 
-function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
+function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
   const b = snap.body;
   const intensity = movement.dose;
   const act = Math.min(1, intensity / 2);
@@ -185,8 +191,10 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
   const standAt = rising ? (t - 1) * 60 + 1 : 0;
 
   // 循环：本分钟 60 秒，姿势与活动由已结算的实际量决定
+  const volumeScale = opts.connectVolume === false ? 1
+    : clamp(1 + 0.30 * (snap.fluid.available.water / RENAL_START.water - 1), 0.72, 1.12);
   const circ = circSim({
-    from: b.circulation, until: t * 60, standAt, dayMode: true,
+    from: b.circulation, until: t * 60, standAt, dayMode: true, volumeScale,
     activityOf: (sec) => clamp(effortAt(sec) / 2, 0, 1),
     postureOf: (sec) => effortAt(sec) > 0 ? '走动' : restingPosture,
   });
@@ -194,11 +202,17 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
 
   // 呼吸：同一分钟的循环流水作联验输入
   const circMap = new Map(circ.rows.map((r) => [r.t, r]));
+  const renalBufferDelta = snap.fluid.sources.buffer - b.transferredBuffer;
+  assert.ok(renalBufferDelta >= -1e-9, '肾补碱移交游标不得回退');
   const resp = respSim({
     from: b.respiration, duration: t * 60, circulationOf: (sec) => circMap.get(sec),
     walkingOf: (sec) => effortAt(sec) > 0,
+    renalBufferDelta: opts.connectAcid === false ? 0 : Math.max(0, renalBufferDelta),
+    renalCursor: opts.connectAcid === false || renalBufferDelta <= 0 ? null : snap.fluid.sources.buffer,
+    renalVentilation: true,
   });
   b.respiration = resp.state;
+  if (opts.connectAcid !== false) b.transferredBuffer = snap.fluid.sources.buffer;
   b.lastResp = resp.rows[resp.rows.length - 1];
 
   // 体温：日尺度分支（1 步 = 1 分钟，稳态趋近），按当前分钟取场景段
@@ -255,9 +269,17 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
 
   const lastCirc = circ.rows[circ.rows.length - 1];
   const lastResp = resp.rows[resp.rows.length - 1];
+  if (opts.connectVolume !== false) {
+    for (const row of circ.rows) b.renin = advanceRenin(b.renin, row.renalPerfusion, 1 / 60);
+  }
   if (t % 60 === 0) {
     // 循环→泌尿：动脉血 pH 读数（慢变量），每小时喂给肾账
     snap.fluid = renalApply(snap.fluid, { id: `bloodph-${t}`, kind: 'bloodPh', ph: lastResp.pH });
+    // 肾账里的待处理固定酸按小时结算。新缓冲在下一分钟交给呼吸一次。
+    const acid = Math.min(snap.fluid.available.acid, 0.05 * clamp((7.45 - snap.fluid.compensationPh) / 0.1, 0, 1));
+    if (acid > 0) {
+      snap.fluid = renalApply(snap.fluid, { id: `netacid-${t}`, kind: 'netAcid', acid, newBuffer: acid });
+    }
   }
 
   // 内分泌与神经：每 5 分钟推 5 步（全天运行超过 30 s，按任务书降频）。
@@ -270,7 +292,7 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
     const stress = clamp(act * 0.6 + snap.fatigue * 0.4, 0, 1);
     const hour = (t / 60) % 24;
     const input = {
-      glucose, stress, osmolality, asleep: snap.sleep.state === 'asleep', hour,
+      glucose, stress, osmolality, renin: b.renin, asleep: snap.sleep.state === 'asleep', hour,
       proteinInflux: b.gut ? b.gut.proteinInflux : 0,
       fatInflux: b.gut ? b.gut.fatInflux : 0,
     };
@@ -294,6 +316,7 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation) {
     cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
     hr: lastCirc.hr,
     map: lastCirc.map,
+    renalPerfusion: lastCirc.renalPerfusion, renin: b.renin, aldosterone: er.aldosterone,
     brainFlow: lastCirc.brainFlow,
     spo2: lastResp.spo2,
     paCO2: lastResp.paco2,
@@ -339,6 +362,7 @@ function initialSnapshot() {
     liver: { state: liverInitial(), totals: liverTotals() },
     activity: { action: null, intensity: 0, minutes: 0, byAction: {}, climbed: 0 },
     morningResults: {},
+    choices: { ledger: emptyChoiceLedger(), results: {}, contact: null },
     fatigue: 0,
     sleep: { state: 'awake', confirmedAt: null, debt: 0.8 },
     pose: { standing: false, changedAt: null, changed: null },
@@ -418,6 +442,8 @@ function settleTo(snap, target, opts = {}) {
     const immune = opts.connectIllness === false ? null : snap.body.immune;
     const cycle = opts.connectCycle === false ? null : snap.body.reproductive;
     const connectAdaptation = opts.connectAdaptation !== false;
+    const injuries = due.filter((fact) => fact.kind === K.INJURY).map((fact) => ({ type: 'injure', id: fact.id }));
+    if (injuries.length) snap.body.ankle = advanceInjury(snap.body.ankle, injuries);
 
     // 1) 真实逐分钟消化吸收（复用 sim-body-digestion.run）
     const devents = digestionEvents(snap);
@@ -484,9 +510,71 @@ function settleTo(snap, target, opts = {}) {
     // 下一分钟只消费已完成的供需读数。严重短缺才限制动作，避免把静息供氧当运动上限。
     const oxygenCap = opts.connectMuscleOxygen === false || (priorResp?.muscleDemand ?? 0) <= 75
       ? 1 : clamp(priorResp.muscleDelivery / (0.65 * priorResp.muscleDemand), 0, 1);
-    const movement = settleActivity(snap.activity, due,
-      Math.min(oxygenCap, clamp(immune?.staminaCap ?? 1, 0, 1)), adaptCap);
+    const bearing = snap.body.ankle.bearingCap;
+    const physicalCap = Math.min(oxygenCap, bearing, clamp(immune?.staminaCap ?? 1, 0, 1));
+    let protection = snap.choices.contact?.unobservedAfterWindow ? snap.choices.contact : null;
+    for (const fact of due) {
+      if (fact.kind === K.HEAT_CONTACT) {
+        assert.ok(Number.isInteger(fact.observedSeconds) && fact.observedSeconds >= 1 && fact.observedSeconds <= 60);
+        const blocked = fact.blocked === true;
+        const last = thermalRun({ blocked, ticks: fact.observedSeconds }).rows.at(-1);
+        protection = { id: fact.id, ...last, blocked, unobservedAfterWindow: last.exposed };
+        snap.choices.contact = protection;
+      } else if (fact.kind === K.HEAT_RELEASE && snap.choices.contact?.id === fact.contactId) {
+        snap.choices.contact = { ...snap.choices.contact, exposed: false, unobservedAfterWindow: false };
+        protection = null;
+      }
+    }
+    const confirmed = due.some((fact) => fact.kind === K.ACT);
+    const decisions = [];
+    let voluntary = null;
+    for (const fact of due.filter((event) => event.kind === K.REQUEST)) {
+      assert.ok(Number.isFinite(fact.intensity) && fact.intensity >= 0 && fact.intensity <= 2);
+      const context = fact.context ?? {};
+      const unsupported = fact.action !== '走路' && fact.action !== '爬楼';
+      const busy = confirmed || snap.activity.intensity > 0 || voluntary !== null || unsupported;
+      const requested = fact.intensity / 2;
+      const decision = chooseAction({
+        request: { id: fact.id, requested },
+        constraints: { intensityCap: busy ? 0 : requested * physicalCap * adaptCap, blocked: protection?.blocked },
+        sensations: {
+          ...(snap.body.ankle.injuryId && {
+            legPain: { level: snap.body.ankle.pain * 100, confidence: 0.8, uncertainty: 0.15 },
+          }),
+          ...(snap.body.readouts.perceivedThirst != null && context.canWait !== false && {
+            thirst: { level: snap.body.readouts.perceivedThirst * 100, confidence: 0.7, uncertainty: 0.1 },
+          }),
+        },
+        context: { protectionTriggered: (protection?.withdrawTriggered || protection?.unobservedAfterWindow) === true, exposed: protection?.exposed },
+      });
+      decisions.push(decision);
+      if (!busy && decision.allowedIntensity > 0) voluntary = { fact, decision };
+    }
+
+    // 请求只借用本分钟的活动结算。确认动作仍使用原入口，体力也只限一次。
+    if (voluntary) {
+      snap.activity.action = voluntary.fact.action;
+      snap.activity.intensity = voluntary.decision.allowedIntensity * 2;
+    }
+    const movement = settleActivity(snap.activity, due, voluntary ? 1 : physicalCap, voluntary ? 1 : adaptCap);
+    if (voluntary) {
+      snap.activity.action = null;
+      snap.activity.intensity = 0;
+    }
+    for (const decision of decisions) {
+      const actual = voluntary?.decision === decision ? movement.dose / 2 : 0;
+      const feedback = recordOutcome({ ...decision, ledger: snap.choices.ledger }, {
+        id: decision.requestId, completed: actual > 0, actualIntensity: actual,
+      }, { accountCost: false });
+      snap.choices.ledger = feedback.ledger;
+      snap.choices.results[decision.requestId] = { ...decision, actualIntensity: actual, status: feedback.lastFeedback.status };
+    }
     const { dose: intensity, activeFraction } = movement;
+    if (snap.body.ankle.injuryId) {
+      // 修复只接实际负重剂量。活动已在统一糖量账计费。
+      const loads = intensity > 0 ? [{ type: 'load', id: `ankle-load-${t}`, amount: intensity / 60 }] : [];
+      snap.body.ankle = advanceInjury(snap.body.ankle, [...loads, { type: 'tick', dt: 1 / 60 }]);
+    }
     // 肝碳分流使用真实吸收；氮入账只写同一份肾账。
     const split = liverAdvance(snap.liver.state, flow, t, () => activeFraction, true, snap.liver.totals, { exportGlucose: true });
     if (split.nIn > 1e-12) {
@@ -565,7 +653,7 @@ function settleTo(snap, target, opts = {}) {
       }
     }
     // 7) 身体读数：循环/呼吸/体温/睡眠相位/免疫/适应/外观（分钟级投影）
-    const secreted = stepBody(snap, t, movement, immune, cycle, connectAdaptation);
+    const secreted = stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts);
 
     // 汗由热模型定量，体液账只扣一次。蒸发和滴落只消耗体表余额。
     if (secreted > 0) {
@@ -991,6 +1079,108 @@ assert.equal(oxygenComparison[0].activity.minutes, 1);
 assert.ok(Math.abs(oxygenComparison[1].activity.minutes - 0.4) < 1e-12);
 assert.ok(oxygenComparison[1].energy.totals.utilization < oxygenComparison[0].energy.totals.utilization);
 console.log(`[肌肉供氧下游] 前一拍供氧短缺时，实际活动剂量 ${oxygenComparison[0].activity.minutes.toFixed(2)}→${oxygenComparison[1].activity.minutes.toFixed(2)}。`);
+// 同一笔出汗事实、不同反馈开关，肾素与醛固酮确实来自灌注。
+const volumeComparison = [false, true].map((connectVolume) => {
+  const snap = initialSnapshot();
+  snap.fluid = renalApply(snap.fluid, { id: 'prior-sweat', kind: 'sweat', water: 2500, salt: 80 });
+  settleTo(snap, 65, { connectVolume });
+  renalValidate(snap.fluid);
+  return snap;
+});
+const [volumeOpen, volumeLinked] = volumeComparison;
+assert.ok(volumeLinked.body.readouts.renalPerfusion < volumeOpen.body.readouts.renalPerfusion);
+assert.ok(volumeLinked.body.renin > volumeOpen.body.renin);
+assert.ok(volumeLinked.body.endocrine.aldosterone > volumeOpen.body.endocrine.aldosterone);
+
+const acidComparison = [false, true].map((connectAcid) => {
+  const snap = initialSnapshot();
+  snap.body.respiration.buffer -= 2; // 同一份合成前置酸负荷，比较肾新增缓冲的闭环。
+  settleTo(snap, 181, { connectAcid });
+  renalValidate(snap.fluid);
+  return snap;
+});
+const [acidOpen, acidLinked] = acidComparison;
+assert.equal(acidOpen.body.transferredBuffer, 0);
+assert.ok(acidLinked.body.transferredBuffer > 0);
+assert.equal(acidLinked.body.transferredBuffer, acidLinked.fluid.sources.buffer);
+assert.ok(acidLinked.body.respiration.buffer > acidOpen.body.respiration.buffer);
+assert.ok(acidLinked.body.respiration.freq < acidOpen.body.respiration.freq);
+console.log(`[循环肾闭环] 相对肾灌注 ${volumeOpen.body.readouts.renalPerfusion.toFixed(3)} → ${volumeLinked.body.readouts.renalPerfusion.toFixed(3)}，醛固酮 ${volumeOpen.body.endocrine.aldosterone.toFixed(2)} → ${volumeLinked.body.endocrine.aldosterone.toFixed(2)}。`);
+console.log(`[酸碱闭环] 已移交补碱 ${acidLinked.body.transferredBuffer.toFixed(4)}，相同活动下通气频次 ${acidOpen.body.respiration.freq.toFixed(4)} → ${acidLinked.body.respiration.freq.toFixed(4)}。`);
+
+const ankleComparison = [false, true].map((injured) => {
+  const snap = initialSnapshot();
+  if (injured) ingest(snap, F('ankle-confirmed', K.INJURY, 1));
+  ingest(snap, F('ankle-walk', K.ACT, 1, { phase: '开始', action: '走路', intensity: 1 }));
+  ingest(snap, F('ankle-stop', K.ACT, 11, { phase: '停止', action: '走路', intensity: 0 }));
+  settleTo(snap, 100);
+  return snap;
+});
+const [healthyWalk, injuredWalk] = ankleComparison;
+assert.ok(injuredWalk.activity.minutes < healthyWalk.activity.minutes);
+assert.ok(injuredWalk.body.ankle.repair > 0 && injuredWalk.body.ankle.bearingCap < 1);
+assert.deepEqual(injuredWalk.body.ankle.log, ['ankle-confirmed']);
+assert.equal(injuredWalk.body.ankle.spent, 0, '损伤系统只消费负重，统一糖账承担活动消耗');
+const lateAnkle = { snapshot: healthyWalk, history: [initialSnapshot()], pendingQueue: [], public: clone(healthyWalk) };
+assert.equal(applyLate(lateAnkle, [F('ankle-confirmed', K.INJURY, 1)]).published, true);
+assert.deepEqual(lateAnkle.public.body.ankle, injuredWalk.body.ankle);
+assert.deepEqual(lateAnkle.public.energy, injuredWalk.energy);
+assert.equal(applyLate(lateAnkle, [F('ankle-confirmed', K.INJURY, 1)]).reason, 'duplicate');
+console.log(`[损伤反馈] 同一走路确认，健康 / 崴脚实际活动 ${healthyWalk.activity.minutes.toFixed(2)} / ${injuredWalk.activity.minutes.toFixed(2)}，迟到伤情重算一致。`);
+const request = F('try-walk', K.REQUEST, 2, { action: '走路', intensity: 1, context: { canWait: false } });
+const requestComparison = [false, true].map((injured) => {
+  const snap = initialSnapshot();
+  if (injured) ingest(snap, F('ankle-confirmed', K.INJURY, 1));
+  ingest(snap, request);
+  assert.equal(ingest(snap, request), false);
+  settleTo(snap, 4);
+  return snap;
+});
+const [requestHealthy, requestInjured] = requestComparison;
+assert.equal(requestHealthy.choices.results[request.id].decision, 'accept');
+assert.equal(requestInjured.choices.results[request.id].decision, 'reduce');
+assert.ok(requestInjured.activity.minutes < requestHealthy.activity.minutes);
+assert.equal(requestHealthy.choices.ledger.log.length, 1);
+assert.equal(requestInjured.choices.ledger.spent, 0, '请求反馈和糖量账不能重复收费');
+assert.equal(requestInjured.facts.filter((fact) => fact.kind === K.ACT).length, 0);
+assert.equal(requestInjured.activity.intensity, 0, '一次尝试不持续到下个结算窗');
+const replayChoice = { snapshot: requestHealthy, history: [initialSnapshot()], pendingQueue: [], public: clone(requestHealthy) };
+assert.equal(applyLate(replayChoice, [F('ankle-confirmed', K.INJURY, 1)]).published, true);
+assert.deepEqual(replayChoice.public.choices, requestInjured.choices);
+assert.deepEqual(replayChoice.public.energy, requestInjured.energy);
+const restartedChoice = restartReplay({
+  snapshot: requestHealthy, history: [initialSnapshot()], pendingQueue: [F('ankle-confirmed', K.INJURY, 1)],
+  public: requestHealthy,
+});
+assert.deepEqual(restartedChoice.choices, requestInjured.choices);
+assert.deepEqual(restartedChoice.energy, requestInjured.energy);
+
+console.log(`[行动选择] 同一走路请求，健康 ${requestHealthy.choices.results[request.id].decision}，崴脚 ${requestInjured.choices.results[request.id].decision}；迟到伤情回放结果一致。`);
+const contactResults = [false, true].map((blocked) => {
+  const snap = initialSnapshot();
+  ingest(snap, F('hot-cup', K.HEAT_CONTACT, 2, { observedSeconds: 10, blocked }));
+  ingest(snap, request);
+  settleTo(snap, 3);
+  assert.equal(snap.choices.results[request.id].decision, 'pause');
+  assert.equal(snap.activity.minutes, 0);
+  return snap.choices.contact;
+});
+assert.equal(contactResults[0].exposed, false);
+assert.equal(contactResults[1].unobservedAfterWindow, true, '受阻末尾仍暴露，之后没有观测');
+assert.ok(contactResults[1].dose > contactResults[0].dose);
+const afterContact = initialSnapshot();
+ingest(afterContact, F('hot-cup', K.HEAT_CONTACT, 2, { observedSeconds: 10, blocked: true }));
+ingest(afterContact, { ...request, id: 'contact-unresolved', at: 3 });
+ingest(afterContact, F('released', K.HEAT_RELEASE, 4, { contactId: 'hot-cup' }));
+ingest(afterContact, { ...request, id: 'after-release', at: 5 });
+settleTo(afterContact, 5);
+assert.equal(afterContact.choices.results['contact-unresolved'].decision, 'pause');
+assert.equal(afterContact.choices.results['after-release'].decision, 'accept');
+assert.equal(afterContact.choices.contact.dose, contactResults[1].dose, '缺观测区间不虚构持续暴露剂量');
+
+console.log(`[保护反射] 触热脱离 / 受阻剂量 ${contactResults[0].dose} / ${contactResults[1].dose}，两条路径都暂停请求。`);
+
+
 const roSnap = initialSnapshot();
 for (const f of FACTS) ingest(roSnap, f);
 let debtAtBed = null;

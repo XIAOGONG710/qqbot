@@ -75,7 +75,7 @@ export function initial() {
 }
 
 // 一步：输入是外部的（血糖、应激、渗透压、冷、睡眠、时钟），输出只落激素水平。
-export function step(s, { glucose = null, stress = null, osmolality = null, cold = null, asleep = null, hour = null, kick = null, proteinInflux = null, fatInflux = null } = {}) {
+export function step(s, { glucose = null, stress = null, osmolality = null, cold = null, asleep = null, hour = null, kick = null, proteinInflux = null, fatInflux = null, renin = null } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (glucose != null) next.glucose = glucose;
   if (stress != null) next.stress = clamp(stress, 0, 1);
@@ -109,7 +109,8 @@ export function step(s, { glucose = null, stress = null, osmolality = null, cold
   // ---- ADH / 醛固酮：水钠 ----
   const adhTarget = P.BASE.adh + Math.max(0, next.osmolality - 285) * P.K_ADH;
   next.adh += (adhTarget - next.adh) * rateFor(P.HL.adh) * DT;
-  const aldoTarget = P.BASE.aldosterone + next.stress * P.K_ALDO;
+  // 肾素是已滞后的肾源驱动，醛固酮仍由内分泌自己趋近。
+  const aldoTarget = P.BASE.aldosterone + next.stress * P.K_ALDO + clamp(renin ?? 0, 0, 1) * 80;
   next.aldosterone += (aldoTarget - next.aldosterone) * rateFor(P.HL.aldosterone) * DT;
 
   // ---- 褪黑素：暗期升起、亮期落 ----
@@ -186,6 +187,9 @@ if (import.meta.main) {
   assert.ok(circadian(0) < circadian(19), `谷须在午夜而不是 19 点：${circadian(0).toFixed(2)} vs ${circadian(19).toFixed(2)}`);
 
   // ---- 测试 5：边界（非负、ADH 不因低渗转负、读数齐全） ----
+  const lowPerfusion = advance(initial(), { renin: 0.8 }, 60);
+  const baselinePerfusion = advance(initial(), { renin: 0 }, 60);
+  assert.ok(lowPerfusion.aldosterone > baselinePerfusion.aldosterone, '肾素驱动通过醛固酮滞后送出');
   const weird = advance(initial(), { osmolality: 260, glucose: 2, stress: 0 }, 120);
   assert.ok(weird.adh >= 0 && weird.insulin >= 0 && weird.glucagon >= 0, '激素水平不得为负');
   const r = readouts(weird);

@@ -4,6 +4,9 @@
 // 净代谢酸后 buffer 先降，呼吸独立排 CO₂ 使 pH 先近常而 buffer 仍低，慢代谢回补 1.5 + 肾净排酸 0.5 才补回。
 // 肾回补复用 sim-body-renal-ledger 的 netAcid 事件，同 id 幂等、确认排尿不重算。
 // TDD：断言先于实现写好。合同见 docs/ai拟人化/身体框架/呼吸系统/02-运作规格.md 第十节。
+// 肾→呼吸闭环：上游唯一肾账本把它「本次新增碱当量」用同一游标(事件 id)移交；
+// renalBufferDelta 只在该游标对应的那一秒入账一次，检查点带游标，重投不二次计入；
+// renalVentilation 打开时有效 pH 反馈调通气目标，碱修复使 pH 回升→通气相对回落。
 // 数字均为合成设定。保留固定供氧对照，另从循环模拟接收实际分区血流。
 // 跑法：node scripts/sim-body-respiration.mjs
 import assert from 'node:assert/strict';
@@ -29,6 +32,7 @@ const P = Object.freeze({
   VA_BASE: 4.2, VA_MAX: 18,
   BUFFER0: 24, ACID_LOAD: 2, MET_TOTAL: 1.5, MET_WINDOW: 30,
   HH_K: 0.03, HH_BASE: 6.1,
+  PH_NORM: 7.40, PH_SPAN: 0.15, VENT_PH_GAIN: 0.5, // 肾碱→通气反馈：pH 偏离 7.40 越多代偿通气越强
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
@@ -49,6 +53,7 @@ export function simulate({
   ambient = 'fresh', profile = 'rest', acidAt = null,
   compensateAcid = false, kidney = false, duration = 90, circulation = null,
   from = null, walkingOf = null, circulationOf = null,
+  renalBufferDelta = 0, renalVentilation = false, renalCursor = null,
 } = {}) {
   const amb = P.AMBIENT[ambient];
   const piO2 = P.PI_O2 * (amb.o2 / P.O2_FRAC_REF);
@@ -63,7 +68,34 @@ export function simulate({
   const rows = [];
   const t0 = from ? from.t : 0;
 
+  // 同一游标移交：游标是上游唯一肾账本的事件 id（见测试 10），随检查点序列化。
+  // 检查点已记同一游标即视为该笔已入账；重投同笔不再加碱。
+  assert.ok(Number.isFinite(renalBufferDelta) && renalBufferDelta >= 0, '新增补碱必须有限非负');
+  const hasCursor = renalCursor !== null;
+  const receiptKey = hasCursor ? JSON.stringify(renalCursor) : null;
+  const renalReceipts = { ...from?.renalReceipts };
+  const priorDelta = hasCursor ? renalReceipts[receiptKey] : undefined;
+  if (priorDelta !== undefined && renalBufferDelta > 0) {
+    assert.equal(renalBufferDelta, priorDelta, '同一补碱游标载荷冲突');
+  }
+  const renalAlreadyApplied = hasCursor ? priorDelta !== undefined : from?.renalBufferApplied === true;
+  let renalAppliedThisRun = from?.renalBufferApplied === true;
+  let effectiveCursor = from?.renalCursor ?? null;
+
   for (let t = t0 + 1; t <= duration; t++) {
+    const bufferBefore = buffer;
+    let renalEvt = 0;
+    // 本次新增碱当量只在第一秒入账一次；累计值绝不每秒重复入账。
+    if (renalBufferDelta !== 0 && t === t0 + 1 && !renalAlreadyApplied) {
+      buffer += renalBufferDelta;
+      renalEvt = renalBufferDelta;
+      renalAppliedThisRun = true;
+      if (hasCursor) {
+        renalReceipts[receiptKey] = renalBufferDelta;
+        effectiveCursor = renalCursor;
+      }
+    }
+
     const flow = circulationOf ? circulationOf(t) : circulation?.[t - 1];
     if (circulation || circulationOf) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
     const walking = walkingOf ? walkingOf(t)
@@ -72,12 +104,21 @@ export function simulate({
     if (acidAt !== null && compensateAcid && t > acidAt && t <= acidAt + P.MET_WINDOW) {
       target = { tidal: P.COMP.tidal, freq: P.COMP.freq, demand: P.SIT.demand, supply: P.SIT.supply };
     }
+    // 步初血气只依赖步初库存，先于通气目标算，供肾碱→pH 反馈读取。
+    const pao2 = P.O2_SCALE * o2, paco2 = P.CO2_SCALE * co2;
+    const spo2 = pao2 >= 95 ? 98 : clamp(98 - (95 - pao2) * 0.5, 0, 98);
+    if (renalVentilation) {
+      // 有效 pH 反馈：酸中毒(pH↓)按偏离度放大通气目标（呼吸代偿）；
+      // 肾补碱使 pH 回升 → 偏离度缩小 → 通气目标回落。气体账仍走原有逐步守恒。
+      const pHStart = P.HH_BASE + Math.log10(buffer / (P.HH_K * paco2));
+      const phDeficit = clamp((P.PH_NORM - pHStart) / P.PH_SPAN, 0, 1);
+      const ventFactor = 1 + phDeficit * P.VENT_PH_GAIN;
+      target = { ...target, tidal: target.tidal * ventFactor, freq: target.freq * ventFactor };
+    }
     tidal += (target.tidal - tidal) / P.TAU_TIDAL;
     freq += (target.freq - freq) / P.TAU_FREQ;
     const VA = Math.max(0, tidal - P.DEAD_SPACE) * freq; // mL/min
     const VA_L = VA / 1000;
-    const pao2 = P.O2_SCALE * o2, paco2 = P.CO2_SCALE * co2;
-    const spo2 = pao2 >= 95 ? 98 : clamp(98 - (95 - pao2) * 0.5, 0, 98);
 
     // 同一时刻：库存取步初，流量由步初库存算
     const co2Removal = Math.max(0, P.VENT_GAIN * VA_L * (paco2 - amb.co2));
@@ -105,8 +146,7 @@ export function simulate({
     venousPo2 = hillP(svO2Raw);
     venousSo2 = clamp(((cvO2 - 0.003 * venousPo2) / (1.34 * HEMOGLOBIN_G_DL)) * 100, 5, 99);
 
-    // 缓冲账：与气体账互不写对方
-    const bufferBefore = buffer;
+    // 缓冲账：与气体账互不写对方（bufferBefore 已在步首、肾碱入账之前抓取）
     let acidEvt = 0, metEvt = 0, kidneyEvt = 0;
     if (acidAt !== null && !acidDone && t >= acidAt) {
       buffer -= P.ACID_LOAD; acidEvt = P.ACID_LOAD; acidDone = true;
@@ -134,14 +174,18 @@ export function simulate({
       insensibleWater: 0.35 + 0.15 * Math.min(2, VA_L / 4.2), // 不显性失水 mL/min，随通气上升
       o2Before, o2After, co2Before, co2After, pao2, paco2,
       o2Uptake, co2Removal, o2Delivered, muscleDelivery, muscleDemand, tissueO2Use, tissueCO2Prod,
-      bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt,
+      bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt, renalEvt,
       pH, spo2, effortNorm, co2Norm, acidNorm, breathlessness,
       venousPo2, venousSo2,
     });
   }
   return {
     rows, piO2,
-    state: { t: duration, o2, co2, buffer, tidal, freq, acidDone, venousPo2, venousSo2 },
+    // state 是可序列化检查点：带同一游标与已入账标记，供上游下一时段原样移交。
+    state: {
+      t: duration, o2, co2, buffer, tidal, freq, acidDone, venousPo2, venousSo2,
+      renalBufferApplied: renalAppliedThisRun, renalCursor: effectiveCursor, renalReceipts,
+    },
   };
 }
 
@@ -261,6 +305,75 @@ nearRenal(kidney.once.available.acid, 0, '待处理酸已转出');
 nearRenal(kidney.voided.external.void.acid, 0.5, '酸随确认排尿出全身');
 console.log('[测试9] 肾净排酸复用 + 只记一次：通过');
 
+// 10. 肾新增碱当量：从唯一肾账取「本次新增量」，随同一游标移交，只入账一次；序列化检查点重投不二次计入
+const renalBase = runRenal([]);
+const renalAfter = applyRenal(renalBase, {
+  id: 'netacid-resp', kind: 'netAcid', at: 't=80', acid: 0.5, newBuffer: 0.5,
+});
+const RENAL_DELTA = renalAfter.sources.buffer - renalBase.sources.buffer; // 本次新增碱当量（非累计）
+const RENAL_CURSOR = renalAfter.applied.at(-1); // 上游唯一肾账本的事件 id —— 同一游标
+assert.equal(RENAL_CURSOR, 'netacid-resp', '游标取自上游肾账本事件 id');
+near(RENAL_DELTA, 0.5, '本次新增碱当量取自肾账');
+const renalRun = simulate({ renalBufferDelta: RENAL_DELTA, renalCursor: RENAL_CURSOR, duration: 60 });
+near(renalRun.rows[0].bufferBefore, P.BUFFER0, '第一秒步初缓冲 24');
+near(renalRun.rows[0].renalEvt, RENAL_DELTA, '第一秒入账本次新增碱当量');
+near(renalRun.rows[0].bufferAfter, P.BUFFER0 + RENAL_DELTA, '第一秒缓冲升到 24.5');
+near(sum(renalRun.rows.slice(1), 'renalEvt'), 0, '后续各秒不再重复入账');
+near(sum(renalRun.rows, 'renalEvt'), RENAL_DELTA, '整段合计只入账一次');
+near(renalRun.state.buffer, P.BUFFER0 + RENAL_DELTA, '期末缓冲只加一次');
+assert.equal(renalRun.state.renalBufferApplied, true, '检查点记录该笔已入账');
+assert.equal(renalRun.state.renalCursor, RENAL_CURSOR, '检查点带同一游标');
+
+// 检查点可 JSON 序列化往返：同游标重投视为同一笔，不二次计入
+const wire = JSON.parse(JSON.stringify(renalRun.state));
+const replay = simulate({ from: wire, renalBufferDelta: RENAL_DELTA, renalCursor: RENAL_CURSOR, duration: 70 });
+near(sum(replay.rows, 'renalEvt'), 0, '同游标重投：整段无新增碱（不二次计入）');
+near(replay.rows[0].bufferBefore, wire.buffer, '重投第一秒缓冲原样接续');
+near(replay.state.buffer, wire.buffer, '重投期末缓冲不涨');
+// 只有新游标（新的一笔）才入账
+const nextHandoff = simulate({ from: wire, renalBufferDelta: 0.5, renalCursor: 'netacid-next', duration: 70 });
+near(nextHandoff.rows[0].renalEvt, 0.5, '新游标＝新一笔，正常入账');
+near(nextHandoff.state.buffer, wire.buffer + 0.5, '新游标缓冲累加正确');
+const oldHandoff = simulate({ from: nextHandoff.state, renalBufferDelta: RENAL_DELTA,
+  renalCursor: RENAL_CURSOR, duration: 75 });
+near(sum(oldHandoff.rows, 'renalEvt'), 0, '收到新游标后旧游标重投仍不入账');
+assert.throws(() => simulate({ from: oldHandoff.state, renalBufferDelta: RENAL_DELTA + 0.1,
+  renalCursor: RENAL_CURSOR, duration: 80 }), /载荷冲突/);
+console.log('[测试10] 肾碱单笔入账 + 序列化检查点同游标去重：通过');
+
+// 11. 肾碱→通气闭环：同活动下碱修复使通气相对回落，气体逐步守恒仍成立
+const acidCp = simulate({
+  ambient: 'fresh', profile: 'rest', acidAt: 10, renalVentilation: true, duration: 35,
+}).state; // t=35：酸中毒(buffer 22)、pH 偏离、代偿通气已抬起
+near(acidCp.buffer, P.BUFFER0 - P.ACID_LOAD, '检查点处于酸中毒缓冲 22');
+const cpPH = P.HH_BASE + Math.log10(acidCp.buffer / (P.HH_K * P.CO2_SCALE * acidCp.co2));
+assert.ok(cpPH <= P.PH_NORM, '检查点 pH 不高于正常（代谢酸中毒）');
+
+const ctrl = simulate({ from: acidCp, renalVentilation: true, duration: 55 });
+const repair = simulate({
+  from: acidCp, renalVentilation: true, renalBufferDelta: 2, renalCursor: 'alkali-repair-1', duration: 55,
+});
+near(repair.rows[0].renalEvt, 2, '碱修复在续跑第一秒入账');
+near(repair.rows[0].bufferAfter, acidCp.buffer + 2, '续跑第一秒缓冲补回 24');
+const tCtrl = ctrl.rows[9], tRepair = repair.rows[9]; // t=45，同一静息活动
+assert.ok(tRepair.VA < tCtrl.VA, `碱修复后通气量回落：${tRepair.VA.toFixed(1)} < ${tCtrl.VA.toFixed(1)}`);
+assert.ok(tRepair.freq < tCtrl.freq, '碱修复后呼吸频率回落');
+assert.ok(tRepair.effortNorm < tCtrl.effortNorm, '碱修复后费力项回落');
+
+// 同一酸态：开反馈比关反馈通气更高，证明 pH 项确实在调通气目标
+const acidOpen = simulate({ from: acidCp, renalVentilation: true, duration: 36 }).rows[0];
+const acidOff = simulate({ from: acidCp, renalVentilation: false, duration: 36 }).rows[0];
+assert.ok(acidOpen.VA > acidOff.VA, '酸态下开反馈比关反馈通气更高');
+
+// 闭环下气体仍走原有逐步守恒，缓冲账含新增肾碱一项
+for (const r of repair.rows) {
+  near(r.o2After, r.o2Before + (r.o2Uptake - r.tissueO2Use) * P.DT / 60, `t=${r.t} 闭环 O₂ 守恒`, 1e-9);
+  near(r.co2After, r.co2Before + (r.tissueCO2Prod - r.co2Removal) * P.DT / 60, `t=${r.t} 闭环 CO₂ 守恒`, 1e-9);
+  near(r.bufferAfter, r.bufferBefore - r.acidEvt + r.metEvt + r.kidneyEvt + r.renalEvt,
+    `t=${r.t} 闭环缓冲守恒`, 1e-9);
+}
+console.log('[测试11] 肾碱→通气闭环 + 气体守恒：通过');
+
 // ===========================================================================
 // 输出：真运行读数（由逐秒状态算出，不是写死的曲线）
 // ===========================================================================
@@ -289,6 +402,17 @@ console.log(`\n最大逐步残差：O₂ ${residual.o2.toExponential(2)} / CO₂
   ...main.rows.map((r) => Math.abs(r.bufferAfter - r.bufferBefore + r.acidEvt - r.metEvt - r.kidneyEvt))
 ).toExponential(2)}`);
 console.log(`肾账本：新增缓冲 ${kidney.once.sources.buffer}（重投/排尿后仍 ${kidney.voided.sources.buffer}），待处理酸 ${kidney.once.available.acid}`);
+
+console.log('\n--- 肾→通气闭环：同一静息活动，t=36 补碱 2（buffer 22→24）---');
+console.log('   t     对照 buffer/VA_L/freq   修复 buffer/VA_L/freq   PaCO₂(对照→修复)');
+for (const t of [36, 40, 45, 50, 55]) {
+  const c = ctrl.rows[t - 36], r = repair.rows[t - 36];
+  console.log(`  ${String(t).padStart(3)}   ${c.bufferAfter.toFixed(1).padStart(5)}/${c.VA_L.toFixed(2).padStart(5)}/${c.freq.toFixed(1).padStart(4)}`
+    + `      ${r.bufferAfter.toFixed(1).padStart(5)}/${r.VA_L.toFixed(2).padStart(5)}/${r.freq.toFixed(1).padStart(4)}`
+    + `        ${c.paco2.toFixed(1)} → ${r.paco2.toFixed(1)}`);
+}
+console.log(`同游标重投：新增碱合计 ${sum(replay.rows, 'renalEvt')}（首笔 ${sum(renalRun.rows, 'renalEvt')}），缓冲不二次计入`);
+
 const heart = simulateCirculation().rows;
 const linked = simulate({ circulation: heart, duration: heart.length });
 const mismatched = simulate({
