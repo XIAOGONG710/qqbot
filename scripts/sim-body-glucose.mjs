@@ -9,7 +9,7 @@ import { run as runDigestion, BASE_EVENTS, near } from './sim-body-digestion.mjs
 const DURATION = 600; // 覆盖餐糖吸收尾段之后的休息回落
 const DT = 1;
 const CARB_TO_GLUCOSE = 1; // 显式 toy：1 g 吸收碳水 -> 1 g 葡萄糖当量
-const P = {
+export const P = {
   B0: 5,            // g，血池初值【设计】量纲：浓度×血容量
   G0: 60,           // g，肝糖原起点，对齐规格第八节
   G_MAX: 100,       // g
@@ -28,6 +28,9 @@ const activityAt = (t) => (ACTIVITY_WINDOWS.some(([a, b]) => t >= a && t < b) ? 
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const peakT = (arr) => arr.reduce((bi, v, i, a) => (v > a[bi] ? i : bi), 0) + 1;
 
+// 被 import 时只暴露下面的纯函数，不跑红灯断言与样例输出。
+// 直接 node 运行时 import.meta.main 为真，断言逐字保留、行为与改动前一致。
+if (import.meta.main) {
 // ===========================================================================
 // 红灯：断言先于实现写好。
 // ===========================================================================
@@ -156,11 +159,12 @@ console.log(`  胰岛素 ${range('insulin')} mU/L（基线 ${P.INS_BASE}），�
 console.log(`  活动分钟 ${aw}..${ae - 1}：利用 ${(P.REST_USE * (1 + P.ACT_EXTRA)).toFixed(3)} vs 休息 ${P.REST_USE.toFixed(3)} g/min；活动累计利用 ${active.totals.utilization.toFixed(2)} > 休息 ${rest.totals.utilization.toFixed(2)} g`);
 console.log(`  断餐糖峰值 ${Math.max(...noMeal.rows.map((r) => r.glucosePool)).toFixed(2)} g < 主场 ${Math.max(...main.rows.map((r) => r.glucosePool)).toFixed(2)} g；断肝输出（空腹）肝糖原 ${noLiver.state.reserve.liverGlycogen.toFixed(2)} g（只进不出）`);
 console.log(`  空腹 ${DURATION} min：肝输出 ${fast.totals.liverOut.toFixed(2)} g = G0−G ${(P.G0 - fast.state.reserve.liverGlycogen).toFixed(2)} g；静息利用 ${(P.REST_USE * DURATION).toFixed(2)} g`);
+}
 
 // ===========================================================================
 // 实现（函数声明提升，红灯段可先行调用）
 // ===========================================================================
-function newState() {
+export function newState() {
   return {
     circulation: { glucosePool: P.B0 },   // 循环拥有血池
     endocrine: { insulin: P.INS_BASE, glucagon: P.GLU_BASE }, // 只输出控制
@@ -168,7 +172,7 @@ function newState() {
   };
 }
 
-function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true } = {}) {
+export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true } = {}) {
   assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
   const st = newState();
   const rows = [];
@@ -180,7 +184,7 @@ function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLi
   return { state: st, rows, totals };
 }
 
-function advance(st, flow, t, activity, connectMeal, connectLiver, totals) {
+export function advance(st, flow, t, activity, connectMeal, connectLiver, totals) {
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const poolBefore = st.circulation.glucosePool;
   const glyBefore = st.reserve.liverGlycogen;
