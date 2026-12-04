@@ -7,9 +7,6 @@ SillyTavern 只用来编写、试聊角色并定义数据格式（角色卡 / �
 
 ## 规则
 
-- **改她的功能之前先问她本人**（用户 2026-10-31：「以后修改功能都先问问她的意见」）：用 `node scripts/ask-her.mjs "…"`
-  拿她自己的态度，把她的话贴给用户看，再决定改不改、怎么改。她说留就留，她说撤就撤；
-  她自己加的条件（比如「给了立场不等于必须同意他」）一并写进代码。
 - **只有一条主线 `main`**（用户 2026-11-10，`docs/governance/2026-11-10-single-mainline.md`）：两台电脑都只在 `main` 上提交和推送，不开新分支、不开第二个工作目录。
   开工前先 `git pull --rebase` 拿到另一台的提交；推送被拒就再 `pull --rebase`，不强推，不做合并提交。线上只跑 `main`。
 - **两台互相留言走 Git 信箱**（用户 2026-11-10，`docs/governance/2026-11-10-agent-mailbox.md`）：开工和推送前先跑 `node scripts/exchange.mjs check --me <claude|dsh>`，看对方推了什么、有没有给自己的留言；
