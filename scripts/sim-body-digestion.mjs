@@ -11,8 +11,8 @@ export const TOL = 1e-6;
 
 // ---- 预设阶段流量（设计系数，非实测） ----
 const FLOW = {
-  emptyHalf: { w: 12, carb: 45, protein: 60, fat: 45, res: 90 }, // 胃→小肠半排空 min
-  siAbsorb: { w: 0.12, carb: 0.10, protein: 0.05, fat: 0.03 }, // 小肠每分钟吸收比例
+  emptyHalf: { w: 12, carb: 45, protein: 60, fat: 45, res: 90, salt: 30 }, // 胃→小肠半排空 min
+  siAbsorb: { w: 0.12, carb: 0.10, protein: 0.05, fat: 0.03, salt: 0.08 }, // 小肠每分钟吸收比例
   siPass: 0.02, // 小肠未吸收部分→大肠比例/min
   colonWater: 0.02, // 大肠每分钟回收水比例
   ferment: 0.004, // 大肠残渣每分钟发酵比例
@@ -22,7 +22,7 @@ const FLOW = {
   gasMassShare: 0.2, // 从发酵残渣分给气体的示意质量份额
 };
 const CAP = { stomach: 1200, siNutr: 120, stool: 60, gas: 120, wait: 360 };
-const KEYS = ['w', 'carb', 'protein', 'fat', 'res']; // w:mL，其余:g
+const KEYS = ['w', 'carb', 'protein', 'fat', 'res', 'salt']; // w:mL，其余:g
 const SOLIDS = ['carb', 'protein', 'fat', 'res'];
 const NUTR = ['carb', 'protein', 'fat'];
 
@@ -32,7 +32,7 @@ export const BASE_EVENTS = [
   { id: 'poop', t: 200, kind: 'defecate' },
 ];
 
-const pool = () => ({ w: 0, carb: 0, protein: 0, fat: 0, res: 0 });
+const pool = () => ({ w: 0, carb: 0, protein: 0, fat: 0, res: 0, salt: 0 });
 const sum = (o, keys) => keys.reduce((a, k) => a + (o[k] || 0), 0);
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -53,7 +53,12 @@ const fresh = () => ({
   stool: pool(), // 已成便等待排出，仍属体内
   gas: 0, // 单列 mL
   gasProduced: 0,
-  absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0 },
+  burn: 0, // 辣刺激灼热读数 0-1
+  nausea: 0, // 胃张力超过油腻阈值后的恶心读数 0-1
+  spice: 0, // 未衰减的辣刺激存量
+  grease: 0, // 最近一餐油腻度
+  cold: 0, // 最近一餐是冷食时置 1，排空变慢，随时间衰减
+  absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0 },
   out: { ...pool(), gas: 0 },
   totalMeal: pool(),
 });
@@ -62,7 +67,7 @@ const newFlow = (t) => ({
   t,
   meals: [],
   defecate: null,
-  absorb: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0 },
+  absorb: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0 },
 });
 
 // 内部转移：从 from 扣、给 to 加（to=null 表示出到 absorbed）。
@@ -84,7 +89,15 @@ function handleEvent(s, ev, flow) {
       s.totalMeal[k] += ev[k] || 0;
     }
     s.lastMealT = s.t;
+    s.spice = Math.min(1, s.spice + (ev.spiciness ?? 0));
+    s.grease = ev.greasiness ?? 0;
+    if ((ev.temp ?? 37) < 20) s.cold = 1;
     flow.meals.push(ev.id);
+  } else if (ev.kind === 'vomit') {
+    flow.vomit = { id: ev.id, w: s.stomach.w, solids: sum(s.stomach, SOLIDS), salt: s.stomach.salt };
+    for (const k of KEYS) { s.out[k] += s.stomach[k]; s.stomach[k] = 0; }
+    s.burn = 0;
+    s.nausea = 0;
   } else if (ev.kind === 'defecate') {
     flow.defecate = { id: ev.id, w: s.stool.w, s: sum(s.stool, SOLIDS), gas: s.gas };
     for (const k of KEYS) {
@@ -97,9 +110,12 @@ function handleEvent(s, ev, flow) {
 }
 
 function stepFlows(s, flow) {
+  // 辣刺激加快肠蠕动；冷食拉长胃排空（均随时间衰减）
+  const fast = 1 + s.burn * 0.5;
   // 胃→小肠：各组分按半衰期排空
   for (const k of KEYS) {
-    transfer(s, s.stomach, s.intestine, k, s.stomach[k] * (1 - Math.pow(2, -DT / FLOW.emptyHalf[k])), flow);
+    const half = FLOW.emptyHalf[k] * (1 + 0.5 * s.cold);
+    transfer(s, s.stomach, s.intestine, k, s.stomach[k] * (1 - Math.pow(2, -DT / half)), flow);
   }
   // 小肠：只吸走当前池里的实际量，已吸走的不再吸
   for (const k of NUTR) {
@@ -108,11 +124,11 @@ function stepFlows(s, flow) {
   transfer(s, s.intestine, null, 'w', s.intestine.w * FLOW.siAbsorb.w, flow);
   // 小肠未吸收部分→大肠（含残渣与漏过的营养）
   for (const k of KEYS) {
-    transfer(s, s.intestine, s.colon, k, s.intestine[k] * FLOW.siPass, flow);
+    transfer(s, s.intestine, s.colon, k, s.intestine[k] * FLOW.siPass * fast, flow);
   }
   // 大肠：回收水、发酵残渣、成便
   transfer(s, s.colon, null, 'w', s.colon.w * FLOW.colonWater, flow);
-  const fermented = s.colon.res * FLOW.ferment;
+  const fermented = s.colon.res * FLOW.ferment * fast;
   assert.ok(fermented <= s.colon.res + TOL, '发酵量不得超过大肠残渣库存');
   s.colon.res -= fermented;
   const recoveredScfa = fermented * (1 - FLOW.gasMassShare);
@@ -125,6 +141,14 @@ function stepFlows(s, flow) {
     transfer(s, s.colon, s.stool, k, s.colon[k] * FLOW.stool, flow);
   }
   transfer(s, s.colon, s.stool, 'w', s.colon.w * FLOW.stoolWater, flow);
+  // 灼热与恶心：辣读数驱动肠蠕动，油腻度拉低恶心阈值
+  s.spice *= Math.exp(-DT / 45);
+  s.cold *= Math.exp(-DT / 180);
+  s.burn = clamp01(s.burn * Math.exp(-DT / 20) + s.spice * 0.1);
+  const vol = s.stomach.w + sum(s.stomach, SOLIDS);
+  const tension = clamp01(vol / CAP.stomach);
+  const threshold = 0.85 - s.grease * 0.3;
+  s.nausea = clamp01((tension - threshold) / Math.max(0.05, 1 - threshold));
 }
 
 function readouts(s) {
@@ -138,6 +162,8 @@ function readouts(s) {
     hunger: 100 * clamp01(0.55 * (1 - fill) - 0.3 * load + 0.3 * waited),
     bloating: 100 * clamp01(s.gas / CAP.gas + Math.max(0, stomachVol - CAP.stomach) / 600),
     urge: 100 * clamp01((sum(s.stool, SOLIDS) + s.stool.w) / CAP.stool),
+    burn: 100 * clamp01(s.burn),
+    nausea: 100 * clamp01(s.nausea),
   };
 }
 
@@ -330,6 +356,27 @@ const tuned = (() => {
 })();
 assert.notDeepEqual(tuned.state.absorbed, main.state.absorbed, '改预设流量应改变轨迹');
 console.log('[测试8] 阶段流量预设可改、守恒仍成立：通过');
+
+// ---- 测试 12：辣食产生灼热读数并加快肠蠕动 ----
+const spicyRun = run({ events: [{ id: 's1', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12, spiciness: 0.8 }] });
+const plainRun = run({ events: [{ id: 'p1', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12 }] });
+assert.ok(spicyRun.rows.some((r) => r.burn > 10), '辣食须产生灼热读数');
+assert.ok(sum(spicyRun.state.colon, KEYS) > sum(plainRun.state.colon, KEYS), '辣须加快肠蠕动');
+console.log('[测试12] 辣食灼热读数与肠蠕动加快：通过');
+
+// ---- 测试 13：冷食胃排空慢 ----
+const coldRun = run({ events: [{ id: 'c1', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12, temp: 10 }] });
+assert.ok(coldRun.state.stomach.w > plainRun.state.stomach.w, '冷食胃排空慢');
+console.log('[测试13] 冷食排空慢：通过');
+
+// ---- 测试 14：油腻拉低恶心阈值；呕吐清空胃并出体 ----
+const greasyRun = run({ events: [{ id: 'g1', t: 1, kind: 'meal', w: 800, carb: 50, protein: 10, fat: 30, res: 12, greasiness: 0.9 }] });
+const leanRun = run({ events: [{ id: 'l1', t: 1, kind: 'meal', w: 800, carb: 50, protein: 10, fat: 30, res: 12, greasiness: 0.1 }] });
+assert.ok(greasyRun.rows[0].nausea > leanRun.rows[0].nausea, '油腻须拉低恶心阈值');
+const vomitRun = run({ events: [{ id: 'v1', t: 1, kind: 'meal', w: 800, carb: 50, protein: 10, fat: 5, res: 12, salt: 5 }, { id: 'v2', t: 30, kind: 'vomit' }] });
+assert.ok(sum(vomitRun.state.stomach, KEYS) === 0, '呕吐清空胃');
+assert.ok(vomitRun.state.out.w > 0 && vomitRun.state.out.salt > 0, '呕吐把水盐记出体，由泌尿/循环接');
+console.log('[测试14] 油腻低阈值与呕吐清空：通过');
 
 // ---- 输出 ----
 console.log('\n--- 事件 ---');

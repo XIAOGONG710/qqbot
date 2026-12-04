@@ -50,7 +50,7 @@ const K = {
 const F = (id, kind, min, extra = {}) => ({ id, kind, at: min, ...extra });
 const FACTS = [
   F('meal-breakfast', K.MEAL, at(DAY1, '07:30'),
-    { hhmm: '07:30', water: 300, carb: 50, protein: 10, fat: 5, res: 12, salt: 5, nitrogen: 8 }),
+    { hhmm: '07:30', water: 300, carb: 50, protein: 10, fat: 5, res: 12, salt: 5, nitrogen: 8, temp: 60, spiciness: 0, greasiness: 0.25 }),
   F('rise', K.POSE, at(DAY1, '07:33'), { phase: '起身', posture: '站' }),
   F('sit-breakfast', K.POSE, at(DAY1, '07:50'), { phase: '坐下', posture: '静坐' }),
   F('stairs-on-1', K.ACT, at(DAY1, '08:00'), { phase: '开始', action: '爬楼', intensity: 2 }),
@@ -262,7 +262,7 @@ function digestionEvents(snap) {
   return snap.facts
     .filter((f) => f.kind === K.MEAL || f.kind === K.POOP)
     .map((f) => (f.kind === K.MEAL
-      ? { id: f.id, t: f.at, kind: 'meal', w: 0, carb: f.carb, protein: f.protein, fat: f.fat, res: f.res }
+      ? { id: f.id, t: f.at, kind: 'meal', w: 0, carb: f.carb, protein: f.protein, fat: f.fat, res: f.res, temp: f.temp ?? 37, spiciness: f.spiciness ?? 0, greasiness: f.greasiness ?? 0 }
       : { id: f.id, t: f.at, kind: 'defecate' }))
     .sort((a, b) => a.t - b.t);
 }
