@@ -262,7 +262,7 @@ function digestionEvents(snap) {
   return snap.facts
     .filter((f) => f.kind === K.MEAL || f.kind === K.POOP)
     .map((f) => (f.kind === K.MEAL
-      ? { id: f.id, t: f.at, kind: 'meal', w: 0, carb: f.carb, protein: f.protein, fat: f.fat, res: f.res, temp: f.temp ?? 37, spiciness: f.spiciness ?? 0, greasiness: f.greasiness ?? 0 }
+      ? { id: f.id, t: f.at, kind: 'meal', w: 0, carb: f.carb, protein: f.protein, fat: f.fat, res: f.res, salt: f.salt ?? 0, temp: f.temp ?? 37, spiciness: f.spiciness ?? 0, greasiness: f.greasiness ?? 0 }
       : { id: f.id, t: f.at, kind: 'defecate' }))
     .sort((a, b) => a.t - b.t);
 }
@@ -300,6 +300,11 @@ function settleTo(snap, target, opts = {}) {
     if (giWater > 1e-9) {
       const absorbW = Math.min(giWater * 0.08, 40);
       snap.fluid = renalApply(snap.fluid, { id: `absorb-water-${t}`, kind: 'absorb', water: absorbW });
+    }
+    // 盐按消化流水的实际吸收量交接（meal 盐先进 gi，随吸收转入可用体液）。
+    const absorbS = Math.min(flow.absorb.salt ?? 0, snap.fluid.gi.salt);
+    if (absorbS > 1e-9) {
+      snap.fluid = renalApply(snap.fluid, { id: `absorb-salt-${t}`, kind: 'absorb', salt: absorbS });
     }
     // 肾产尿同样是内部转移（available → bladder），确认排尿才出体。
     if (snap.fluid.available.water > 20) {
@@ -658,6 +663,12 @@ assert.ok(illSnap.body.immune.course > 0.5, `病程读数须进入 course：${il
 assert.ok(illSnap.body.immune.tempTarget > 37.5, `设定点须上调：${illSnap.body.immune.tempTarget.toFixed(2)}`);
 assert.ok(illSnap.body.immune.appetite < 0.9, `食欲须下降：${illSnap.body.immune.appetite.toFixed(2)}`);
 console.log('[测试11] 病程事实驱动免疫读数：通过');
+
+// ---- 测试 12：餐盐随消化吸收交接（胃肠盐下降、外部进项如实、肾账守恒） ----
+assert.equal(baseSnap.fluid.external.meal.salt, 5, '餐盐须如实记入外部进项');
+assert.ok(baseSnap.fluid.gi.salt < 5, `餐盐须从胃肠吸收：${baseSnap.fluid.gi.salt}`);
+renalValidate(baseSnap.fluid);
+console.log('[测试12] 餐盐随吸收交接：通过');
 
 // ---------------------------------------------------------------------------
 // 输出

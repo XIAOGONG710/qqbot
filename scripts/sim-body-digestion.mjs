@@ -122,6 +122,7 @@ function stepFlows(s, flow) {
     transfer(s, s.intestine, null, k, s.intestine[k] * FLOW.siAbsorb[k], flow);
   }
   transfer(s, s.intestine, null, 'w', s.intestine.w * FLOW.siAbsorb.w, flow);
+  transfer(s, s.intestine, null, 'salt', s.intestine.salt * FLOW.siAbsorb.salt, flow);
   // 小肠未吸收部分→大肠（含残渣与漏过的营养）
   for (const k of KEYS) {
     transfer(s, s.intestine, s.colon, k, s.intestine[k] * FLOW.siPass * fast, flow);
