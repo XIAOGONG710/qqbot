@@ -64,7 +64,10 @@ export function step(s, {
 
   // ---- 快反应：急性张力项（秒级，1 分钟步内按 stress 陡升陡落） ----
   next.fast = stressIn >= 0.8 ? clamp(next.fast + 0.6 * DT, 0, 1) : clamp(next.fast - 0.4 * DT, 0, 1);
-  next.arousal = clamp(next.sym - next.par + next.fast, 0, 1);
+  // 觉醒度 = 清醒基线 + 交感-副交感差 + 急性项。没有基线时静息算出来是负数被截成 0，
+  // 白天（sym≈0.3、par≈0.5）就恒为 0——醒着的人不该是 0。
+  const awakeBase = next.asleep ? 0.1 : 0.45;
+  next.arousal = clamp(awakeBase + (next.sym - next.par) + next.fast, 0, 1);
 
   // ---- 睡眠债：醒着累积、睡着消解；认知残留只缓慢回落 ----
   if (next.asleep) {
