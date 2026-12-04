@@ -2,14 +2,17 @@ import { createHash } from 'node:crypto'
 // 本人代发的前缀归 QQ 核心定义（它据此把代发挡在她的聊天账外），插件引用核心那一份
 import manualOrigin from '../../packages/bot/src/platform/desktop-manual-origin.json' with { type: 'json' }
 import { napcatUrl } from '../../scripts/ops-params.mjs'
+import { catchUpParamsLogLine, loadCatchUpParams } from './catch-up-params.mjs'
 
 const id = value => (typeof value === 'string' || typeof value === 'number') &&
   /^\d{1,16}$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0
   ? String(Number(value)) : null
 const list = value => Array.isArray(value) ? value : []
 const labels = { image: '图片', record: '语音', video: '视频', face: '表情', forward: '合并转发', file: '文件', reply: '引用' }
-const HISTORY_PAGE_SIZE = 60
-const HISTORY_PAGE_LIMIT = 8
+// 一页几条、最多翻几页：补回预算表（硬编码改造第八批，catch-up-params.mjs；和 QQ、手机桥同一个环境变量 QQBOT_CATCH_UP_PARAMS）
+export const CATCH_UP_RESULT = loadCatchUpParams(process.env.QQBOT_CATCH_UP_PARAMS)
+/** 调过或文件不对时那一行（全部默认时 undefined） */
+export const catchUpLine = () => catchUpParamsLogLine(CATCH_UP_RESULT)
 
 function textOf(message) {
   if (typeof message === 'string') return message
@@ -32,7 +35,9 @@ export function configuredManualOwner(config) {
   return owners.length === 1 ? id(owners[0].qq) : null
 }
 
-export function createChat(call, { ownerId, send, historyMedia } = {}) {
+export function createChat(call, { ownerId, send, historyMedia, budget = CATCH_UP_RESULT.values } = {}) {
+  const HISTORY_PAGE_SIZE = budget.deskHistoryPageSize
+  const HISTORY_PAGE_LIMIT = budget.deskHistoryPages
   const manualTarget = typeof send === 'function' && id(ownerId)
   async function conversations(kind, expectedAccount) {
     const group = kind === 'group'

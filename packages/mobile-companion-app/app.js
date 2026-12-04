@@ -1,13 +1,14 @@
 import { resolveRegisteredLink } from './action-links.js';
 import { PhotoReviewViewModel } from './photo-review-view.js';
 import { rememberDownlinkNonce } from './replay-window.js';
+import { MAX_CLOCK_SKEW_MS, MAX_MEDIA_BYTES, PROTOCOL_VERSION } from './protocol-limits.js';
 
 const $ = id => document.getElementById(id);
 const state = { socket: undefined, transport: 'ws', clientId: '', pairingCode: '', session: '', connectionGeneration: 0, pending: new Map(), receivedDownlinkNonces: new Map(), recorder: undefined, recordChunks: [], pollTimer: undefined, polling: false, pendingTimer: undefined, connecting: false, connected: false, helloSent: false, activityAt: 0, photoReview: new PhotoReviewViewModel(), photoObjectUrls: new Map(), photoRenderGeneration: 0 };
 const id = prefix => `${prefix}-${crypto.randomUUID().replaceAll('-', '')}`;
 const nonce = prefix => `${prefix}-${crypto.randomUUID().replaceAll('-', '')}`;
 const now = () => new Date().toISOString();
-const envelope = (kind, body) => ({ v: 1, requestId: id(kind.replace('.', '-')), kind, sentAt: now(), nonce: nonce('pwa'), body });
+const envelope = (kind, body) => ({ v: PROTOCOL_VERSION, requestId: id(kind.replace('.', '-')), kind, sentAt: now(), nonce: nonce('pwa'), body });
 
 const log = (direction, value) => {
   const row = document.createElement('div');
@@ -30,9 +31,9 @@ const isCurrentConnection = (generation, socket, session) => state.connectionGen
   && (session === undefined || state.session === session);
 
 function acceptDownlink(value) {
-  if (!value || typeof value !== 'object' || value.v !== 1 || value.kind !== 'action.request' || !safeId.test(value.requestId) || !safeId.test(value.nonce) || !value.body || typeof value.body !== 'object') throw new Error('手机动作下行包不合法');
+  if (!value || typeof value !== 'object' || value.v !== PROTOCOL_VERSION || value.kind !== 'action.request' || !safeId.test(value.requestId) || !safeId.test(value.nonce) || !value.body || typeof value.body !== 'object') throw new Error('手机动作下行包不合法');
   const sentAt = Date.parse(String(value.sentAt));
-  if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > 5 * 60_000) throw new Error('手机动作下行包时间异常');
+  if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > MAX_CLOCK_SKEW_MS) throw new Error('手机动作下行包时间异常');
   const action = value.body;
   if (typeof action.action !== 'string' || !Object.hasOwn(actionDefaults, action.action)) throw new Error('手机动作或确认级别不合法');
   const expected = actionDefaults[action.action];
@@ -265,7 +266,7 @@ async function connect() {
 async function uploadFile(file) {
   if (state.transport !== 'http') throw new Error('本地文件上传需要选择 HTTPS 传输');
   if (!state.session) throw new Error('请先完成 HTTPS 配对');
-  if (file.size < 1 || file.size > 8 * 1024 * 1024) throw new Error('媒体大小必须在 1B 到 8MB 之间');
+  if (file.size < 1 || file.size > MAX_MEDIA_BYTES) throw new Error('媒体大小必须在 1B 到 8MB 之间');
   if (!(file.type.startsWith('audio/') || file.type.startsWith('image/'))) throw new Error('只允许音频或图片');
   const headers = { 'x-companion-session': state.session, 'x-companion-mime': file.type || $('mediaMime').value.trim() };
   const response = await fetch($('mediaEndpoint').value.trim(), { method: 'POST', headers, body: file });
@@ -484,7 +485,7 @@ formSubmit('mediaForm', async () => {
     if (!ref) throw new Error('请选择文件，或填写 HTTPS URL / mediaId');
     if (!/^https:\/\//i.test(ref) && !/^[a-f0-9]{16,128}$/i.test(ref)) throw new Error('引用只允许 HTTPS URL 或媒体 ID');
     const bytes = Number($('mediaBytes').value);
-    if (!Number.isInteger(bytes) || bytes < 1 || bytes > 8 * 1024 * 1024) throw new Error('字节数必须在 1B 到 8MB 之间');
+    if (!Number.isInteger(bytes) || bytes < 1 || bytes > MAX_MEDIA_BYTES) throw new Error('字节数必须在 1B 到 8MB 之间');
     media = { mime: $('mediaMime').value.trim(), bytes, ...(ref.startsWith('https://') ? { url: ref } : { mediaId: ref }) };
   }
   await send(envelope('message.send', { kind, media }));

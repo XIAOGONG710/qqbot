@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { createController } from './controller.js'
-import { activeKoishiPlugin, configuredManualOwner, createChat, createNapCatManualSender, createNapCatReader } from './chat.js'
+import { activeKoishiPlugin, catchUpLine, configuredManualOwner, createChat, createNapCatManualSender, createNapCatReader } from './chat.js'
 import { createCompanionRoom, createRoomReply, roomMediaLimit } from './companion-room.js'
 import { createLocalPanels, panelGit } from './local-panels.js'
 import { createHistoryMedia } from './history-media.js'
@@ -540,6 +540,9 @@ export function apply(ctx, config = {}) {
       appendFileSync(probeLog, `${new Date().toISOString()} ${text}\n`)
     } catch { /* 写不进去也不影响面板 */ }
   }
+  // 补回预算调过或文件不对时，在面板的探测日志里记一行（全部默认不记）
+  const catchUp = catchUpLine()
+  if (catchUp) noteProbe(catchUp)
   let detailed = null
   let detailedAt = 0
   let probing = false

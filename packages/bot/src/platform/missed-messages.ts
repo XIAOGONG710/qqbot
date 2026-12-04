@@ -5,7 +5,7 @@ import type { createFeedbackChannel } from '../emotion/feedback.ts';
 import { detectCrisis, type CrisisLevel } from '../emotion/crisis.ts';
 import { CRISIS_PAUSE_MS } from '../emotion/crisis-state.ts';
 import type { Executor } from '../executor/executor.ts';
-import { CATCH_UP_WINDOW_MS, newerThanStored, readReconnectHistory, shouldCatchUp, toStored, type HistoryMessage } from '../memory/backfill.ts';
+import { CATCH_UP_WINDOW_MS, catchUpParamsLine, newerThanStored, readReconnectHistory, shouldCatchUp, toStored, type HistoryMessage } from '../memory/backfill.ts';
 import { sourceMessageSeq, type ChatHistory, type StoredMessage } from '../memory/history.ts';
 import type { currentTierHistory, TierRecord } from '../memory/tier-record.ts';
 import type { Responder } from '../social/responder.ts';
@@ -44,6 +44,9 @@ export interface MissedMessagesDeps {
 export function missedMessages({ config, stopped, now: nowMs = Date.now, transport, history, chatHistory, tierRecord, feedback, collectingStickers, ownStickerWork, readerFor, incoming, quoted, markCrisis, sensitive, cardFor, responders, log }: MissedMessagesDeps) {
     const { recoverIncoming, incomingFailure, tracksIncoming, activeIncoming, bufferedIncomingIds, claimIncoming, releaseIncoming } = incoming;
     const { missingQuotes, fetchQuotes, missingForwards, fetchForwards, quoteLookup, forwardLookup } = quoted;
+    // 补回预算调过或文件不对时记一行（全部默认时不记，和原来一样）
+    const paramsLine = catchUpParamsLine();
+    if (paramsLine) log(paramsLine);
 
     async function syncMissed(selfId: number): Promise<void> {
         for (const contact of config.contacts) {

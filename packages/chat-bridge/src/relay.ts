@@ -28,6 +28,8 @@ export interface RelayOptions {
     upstreamBackoffMs?: readonly number[];
     revokeSweepMs?: number;
     helloTimeoutMs?: number;
+    /** 手机重连后一次最多补发几条（测试用，默认补回预算表里的 appReplayMax） */
+    replayMax?: number;
 }
 
 export interface Relay {
@@ -71,6 +73,7 @@ export async function startRelay(options: RelayOptions): Promise<Relay> {
             devices, ledger, media, core, log, now,
             ...(options.revokeSweepMs !== undefined ? { revokeSweepMs: options.revokeSweepMs } : {}),
             ...(options.helloTimeoutMs !== undefined ? { helloTimeoutMs: options.helloTimeoutMs } : {}),
+            ...(options.replayMax !== undefined ? { replayMax: options.replayMax } : {}),
         });
     } catch (error) {
         await onebot.stop();

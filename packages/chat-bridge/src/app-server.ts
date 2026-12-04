@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
 import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
+import { catchUpParamsLogLine, loadCatchUpParams } from '../../../dsh-plugins/dsh-qqbot-services/catch-up-params.mjs';
 import type { RelayCore } from './core.ts';
 import type { DeviceStore } from './devices.ts';
 import type { Ledger } from './ledger.ts';
@@ -19,8 +20,14 @@ import { isRecord } from './types.ts';
 import type { Clock, ErrorCode, Log, ServerFrame } from './types.ts';
 
 export const MAX_FRAME_BYTES = 64 * 1024;
-/** hello 之后一次最多补发这么多条（更早的用 /api/history 往前翻） */
-export const REPLAY_MAX = 1000;
+/**
+ * hello 之后一次最多补发这么多条（更早的用 /api/history 往前翻）。补回预算表（硬编码改造第八批，
+ * dsh-plugins/dsh-qqbot-services/catch-up-params.mjs；和 QQ、DSH 面板同一个环境变量 QQBOT_CATCH_UP_PARAMS；默认就是原来的 1000）
+ */
+export const CATCH_UP_RESULT = loadCatchUpParams(process.env.QQBOT_CATCH_UP_PARAMS);
+/** 调过或文件不对时那一行（全部默认时 undefined，不记） */
+export const catchUpLine = (): string | undefined => catchUpParamsLogLine(CATCH_UP_RESULT);
+export const REPLAY_MAX = CATCH_UP_RESULT.values.appReplayMax;
 /** 连上之后多久内必须发来 hello（App 一连上就发，正常不到一秒） */
 const HELLO_TIMEOUT_MS = 5_000;
 /** 已经 hello 过的连接上限 */
@@ -47,6 +54,8 @@ export interface AppServerOptions {
     revokeSweepMs?: number;
     /** 连上之后多久内必须 hello（测试用，默认 5 秒） */
     helloTimeoutMs?: number;
+    /** hello 之后一次最多补发几条（测试用，默认 REPLAY_MAX） */
+    replayMax?: number;
 }
 
 export interface AppServer {
@@ -341,7 +350,7 @@ export async function startAppServer(options: AppServerOptions): Promise<AppServ
                     return;
                 }
                 const since = typeof frame.since === 'number' && Number.isSafeInteger(frame.since) && frame.since >= 0 ? frame.since : 0;
-                for (const entry of ledger.after(since, REPLAY_MAX)) {
+                for (const entry of ledger.after(since, options.replayMax ?? REPLAY_MAX)) {
                     send(socket, 'message' in entry ? { type: 'message', message: entry.message } : { type: 'event', seq: entry.event.seq, event: entry.event.event });
                 }
                 send(socket, { type: 'ready', seq: ledger.seq, self: { name: options.selfName }, upstream: core.upstreamState() });

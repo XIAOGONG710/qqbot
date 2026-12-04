@@ -13,11 +13,18 @@ import { sameMessage, sourceMessageSeq, type StoredMessage } from './history.ts'
 import { isDesktopManualMessage, segmentsToText, type ForwardLookup, type QuoteLookup, type Segment } from '../platform/onebot.ts';
 import { OPS_NOTICE_PREFIX } from '.././ops/alert-qq.ts';
 import { stateObject, stateTimestamp } from './state-schema.ts';
+import { catchUpParamsLogLine, loadCatchUpParams, type CatchUpParams, type CatchUpParamsResult } from '../../../../dsh-plugins/dsh-qqbot-services/catch-up-params.mjs';
 
-export const BACKFILL_COUNT = 20;
-const BACKFILL_PAGING_BUDGET_MS = 12_000;
+// 一页几条、最多几页、翻页最多多久、多久以内还接话：补回预算表（硬编码改造第八批，dsh-plugins/dsh-qqbot-services/catch-up-params.mjs，
+// 和 DSH 面板、手机桥同一张表、同一个环境变量 QQBOT_CATCH_UP_PARAMS；默认就是原来写死的 20 / 8 / 12 秒 / 3 小时）
+export const CATCH_UP_PARAMS_RESULT: CatchUpParamsResult = loadCatchUpParams(process.env.QQBOT_CATCH_UP_PARAMS);
+export const CATCH_UP_PARAMS: CatchUpParams = CATCH_UP_PARAMS_RESULT.values;
+/** 调过或文件不对时那一行日志；全部默认时 undefined（不记） */
+export const catchUpParamsLine = (): string | undefined => catchUpParamsLogLine(CATCH_UP_PARAMS_RESULT);
+export const BACKFILL_COUNT = CATCH_UP_PARAMS.qqBackfillPageSize;
+
 /** 最后一条没回的消息在这段时间内才回复，更早的只补记录（时间感知在 M3 之前，隔太久再接话会很怪） */
-export const CATCH_UP_WINDOW_MS = 3 * 60 * 60 * 1000;
+export const CATCH_UP_WINDOW_MS = CATCH_UP_PARAMS.qqCatchUpReplyMs;
 const CATCH_UP_FUTURE_GRACE_MS = 60_000;
 
 export interface HistoryMessage {
@@ -41,11 +48,13 @@ export async function readReconnectHistory(
     anchor: StoredMessage | undefined,
     selfId: number,
     stopped: () => boolean,
+    budget: Pick<CatchUpParams, 'qqBackfillPageSize' | 'qqBackfillPages' | 'qqBackfillBudgetMs'> = CATCH_UP_PARAMS,
 ): Promise<{ rows: HistoryMessage[]; incomplete: boolean }> {
-    const first = await read(BACKFILL_COUNT);
+    const pageSize = budget.qqBackfillPageSize;
+    const first = await read(pageSize);
     const oldestFirst = (rows: HistoryMessage[]) => rows.filter(validHistoryMessage).sort((a, b) => a.time - b.time);
     let rows = oldestFirst(first);
-    if (!anchor || first.length < BACKFILL_COUNT) return { rows, incomplete: false };
+    if (!anchor || first.length < pageSize) return { rows, incomplete: false };
     const sender = (row: HistoryMessage) => row.sender?.user_id ?? row.user_id;
     const source = (row: HistoryMessage) => ({
         messageId: row.message_id, role: sender(row) === selfId ? 'assistant' as const : 'user' as const,
@@ -54,8 +63,8 @@ export async function readReconnectHistory(
     const reached = () => rows.some(row => sameMessage(anchor, source(row)))
         || rows.some(row => row.time < Math.floor(Date.parse(anchor.time) / 1000));
     let reverse = false;
-    const deadline = Date.now() + BACKFILL_PAGING_BUDGET_MS;
-    for (let page = 1; page < 8 && !reached() && !stopped(); page++) {
+    const deadline = Date.now() + budget.qqBackfillBudgetMs;
+    for (let page = 1; page < budget.qqBackfillPages && !reached() && !stopped(); page++) {
         const boundary = rows[0];
         if (!boundary?.message_id) break;
         const older = async (direction: boolean) => {
@@ -67,7 +76,7 @@ export async function readReconnectHistory(
             });
             let batch: HistoryMessage[];
             try {
-                batch = oldestFirst(await Promise.race([read(BACKFILL_COUNT, { before: boundary.message_id, reverse: direction }), bounded]));
+                batch = oldestFirst(await Promise.race([read(pageSize, { before: boundary.message_id, reverse: direction }), bounded]));
             } finally { clearTimeout(timer); }
             const index = batch.findIndex(row => sameMessage(source(boundary), source(row)) && sender(row) === sender(boundary));
             return index > 0 ? batch.slice(0, index) : [];

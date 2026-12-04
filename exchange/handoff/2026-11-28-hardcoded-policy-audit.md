@@ -466,6 +466,51 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 
 **验收**：`scripts/ops-params.test.mjs`（32 项）：默认值和改造前逐个相同；库里留着的默认参数（重试间隔、过期天数、外网窗口）和表一致；面板的端口、发消息地址和守护读同一个键；日志时长的说法（两分钟、六分钟、十分钟以上写数字、不整分钟写秒）；16 种不认的情况和「一个对一个错整个不用」；读文件的三种情况；日志行不带路径；另开进程设 / 不设 / 设错 `QQBOT_OPS_PARAMS`。另外手动：`node scripts/services-watchdog.mjs --once --local-only` 在默认、合法覆盖（端口改成 3101 / 5240）、端口撞了三种情况下，stdout 都是合法 JSON，端口分别是默认、新值、默认，撞了的那次 stderr 有一行原因。`npm run test:scripts` 264 过 0 失败（1 个原本就跳过）；`npm run typecheck` 通过。只用临时目录和自检模式，没读写线上状态、没拉起或停掉任何服务。
 
+## 第八批 · DSH 桌面、QQ 桥接与手机
+
+### 第一步完成记录（2026-12-04，Claude）：补回预算表，手机 PWA 的协议常数和本地默认值分开
+
+这一模块也没有「交给她判断」的部分，只做「统一跨端可调的补回预算；桌面和手机本地默认值与共享协议分开」。面板展示窗口留到第二步。
+
+**盘点**：
+
+| 写死的数 | 原来在哪 | 这一步 |
+| --- | --- | --- |
+| QQ 重连补回：一页 20 条、最多 8 页、翻页最多 12 秒；补回的最后一条在 3 小时以内才接话 | `memory/backfill.ts` BACKFILL_COUNT、`page < 8`、BACKFILL_PAGING_BUDGET_MS、CATCH_UP_WINDOW_MS | 进表 |
+| DSH 面板看 QQ 聊天、带游标续读：一页 60 条、最多 8 页 | `dsh-qqbot-services/chat.js` HISTORY_PAGE_SIZE / HISTORY_PAGE_LIMIT | 进表（一页不能少于面板最多显示的 60 条） |
+| 手机桥：App 重连 hello 后一次最多补发 1000 条 | `chat-bridge/src/app-server.ts` REPLAY_MAX | 进表 |
+| 手机伴侣 PWA 里抄的协议版本 1、时钟偏差 5 分钟、媒体 8 MB（`app.js` 三处） | `mobile-companion-app/app.js` | 集中到 `mobile-companion-app/protocol-limits.js`，测试对着 `mobile-companion/src/protocol.ts` 逐个核对；**是协议，不做成设置项** |
+| 面板一次显示几条（15 / 30 / 60）、手机聊天 App 往前翻一页 50 条（`chat-app/src/protocol.js` HISTORY_PAGE）、手机伴侣页面里 Koishi 地址的预填值 | 面板 / App 本地 | 本来就是两端各自的本地默认值，不进共享的表 |
+| 帧大小、媒体大小、消息字数和段数、配对有效期和错几次锁、防重放 nonce 窗口、连接数上限、账号和会话游标、取消后零出站 | `chat-bridge`、`mobile-companion` | **不进表**：是保护 |
+| 手机桥、手机伴侣的地址和端口 | `chat-bridge/src/config.ts`（环境变量或 `runtime/chat-bridge/config.json`）、`mobile-companion-app/serve.mjs`（COMPANION_HOST / PORT） | 本来就是配置；NapCat 的地址第七批已经进了运维参数表 |
+
+**怎么调**：`QQBOT_CATCH_UP_PARAMS` 指向 JSON 文件，只写要改的键（`dsh-plugins/dsh-qqbot-services/catch-up-params.mjs`，7 个键，每个写了原来在哪、是什么、哪一端读、允许范围）。QQ（Koishi 进程）、DSH 面板、手机桥是三个进程，各自启动时从同一个环境变量读一次，改了要重启对应进程。严格：读不了、不是对象、不认识的键（含 `__proto__`）、不是整数、超范围，有一样就整个不用、全部默认。调过或文件不对时记一行（QQ 记在补回模块建好时；面板记在 `runtime/log/panel-probe.log`；手机桥记在启动日志）；全部默认不记，日志和原来一样。`ENV_SETTINGS` 已登记。PWA 的离线缓存版本从 v5 升到 v6，带上新文件。
+
+**验收**：
+- `packages/bot/test/catch-up-params.test.ts`（23 项）：
+  - 默认值和改造前逐个相同，QQ 这边不设变量时就用默认值、不记日志；原处不再留写死的数。
+  - 严格解析：9 种不认的情况，加读文件和日志行。
+  - QQ 多页断线补回：默认三页接上；一页 5 条最多 3 页时报缺口、保留读到的且页边界不重复；一页 5 条最多 30 页时一条不少；翻页时间用完就停、报缺口。
+  - 另开进程设变量：设对了按新数，写错一个键全部默认并记原因。
+- `scripts/dsh-catch-up.test.mjs`（6 项）：
+  - 面板续读默认三页接上游标；最多 2 页时标不完整、保留旧游标；一页 100 条时两页接上、不重复。
+  - 另开进程设对 / 设错变量。
+- `packages/chat-bridge/test/catch-up.test.ts`（5 项，合成账号、本机临时端口）：
+  - 默认时断线这段全部补发再 ready。
+  - 上限 3 时只补最新 3 条，用 `/api/history` 往前翻能接上，不缺不重。
+  - 同一台设备重复 hello，补发的帧一样。
+  - 另开进程设对 / 设错变量。
+- `packages/mobile-companion-app/test/protocol-limits.test.ts`（3 项）：
+  - 抄的常数和协议一致。
+  - `app.js` 不再另写。
+  - 离线缓存带上新文件。
+- 原有的切号、断线续读、重复页测试（`dsh-qq-chat.test.mjs`、`backfill.test.ts`、`e2e.test.ts`）照旧通过。
+- 汇总：`test:scripts` 270 过 0 失败；`chat-bridge` 90 过；`mobile-companion-app` 15 过；`npm run typecheck` 通过。bot 全量结果见提交说明。
+
+### 第二步（待做）：面板展示窗口
+
+面板「她这几天」列几天（`her-state.js` DAYS_LISTED 14）、一天最多列几件事（DAY_EVENTS_MAX 80）、日志页默认几条（`logs-view.js` LOG_LIMIT 20）、公开记忆一页几条（`public-memory.js` PAGE_LIMIT 8）、几处缓存多久（HER_TTL_MS 5 秒、METRICS_TTL_MS 10 分钟、public-memory CACHE_MS 30 秒）。这些是桌面面板自己的本地默认值，计划放进面板自己的一张表（不和 QQ 共用）；各处的硬上限（MAX_LIMIT、MAX_PAGE、字节上限）留在程序。
+
 ## 全部模块清单
 
 | 模块 | 要改的内容 | 保留的边界与验收 |
@@ -481,7 +526,7 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 | 视觉、语音、唱歌 | 预算、声音、片段长度可配。由她判断是否需要看、听或调用工具，以及结果怎么说。 | 文件大小硬上限、能力限制、照片审核和出站留在程序。验证超出上限、模型超时或未获审核无越权输出。入口见 `vision/media.ts`、`ai-photo-quality.ts`、`voice-out.ts`、`voice/sing.ts`。 |
 | B 站与其他公开平台 | 兴趣主题、可用语言、轮询和普通频率可配；由她选择候选素材与草稿内容。 | 账号授权、平台协议、公开发布审批和审计由程序控制。验证合成草稿不触发实际发布。入口见 `bilibili-feed.ts`、`bilibili-comment.ts`、`bilibili-replies.ts`、`external-drafts.ts`。 |
 | Koishi、设备与常驻 | 部署路径、profile、端口、可调资源预算归配置；由她拆分获准任务并选择可用工具。遵循现有指令收敛。 | 主人校验、转发文本无指令权限、设备审批、任务 ID、回执检查留在程序。验证断线、丢回执、重复派发和未经授权零调用。入口见 `instruction-source.ts`、`device-actions.ts`、`her-resident.mjs`。 |
-| DSH 桌面、QQ 桥接与手机 | 统一跨端可调的补回预算，地址、面板展示窗口放配置。桌面和手机本地默认值与共享协议分开。 | 配对、防重放、消息和媒体上限、账号及会话游标、取消后零出站留在程序。验证多页断线补回、切号和重复帧。入口见 `dsh-qqbot-services/chat.js`、`memory/backfill.ts`、`chat-bridge`、`mobile-companion`。 |
+| DSH 桌面、QQ 桥接与手机（第八批第一步做了补回预算表和 PWA 协议常数，见上） | 统一跨端可调的补回预算，地址、面板展示窗口放配置。桌面和手机本地默认值与共享协议分开。 | 配对、防重放、消息和媒体上限、账号及会话游标、取消后零出站留在程序。验证多页断线补回、切号和重复帧。入口见 `dsh-qqbot-services/chat.js`、`memory/backfill.ts`、`chat-bridge`、`mobile-companion`。 |
 | 观察、隐私与质量（K） | 把软风格检查和事实、能力越界从配置与报告里分清。口气建议可调，具体表达由她选。 | 保留审计字段白名单、隐私过滤、拦截原因、确认回执。检查日志与导出没有合成私聊标记和账号，出口不通过时零真实出站。入口见 `decision-audit.ts`、`exit-check.ts`。 |
 | 运维、备份与恢复（第七批做了运维参数表，见上） | 服务地址、备份时点、告警接收位置和重启预算归配置。 | 保留启动锁、哈希校验、隔离恢复、符号链接和路径边界、禁止覆写。用临时数据和隔离进程验，不读写生产状态。入口见 `services-watchdog.mjs`、`backup-integrity.mjs`、`restore-drill-state.mjs`。 |
 
