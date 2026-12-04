@@ -59,6 +59,7 @@ const fresh = () => ({
   grease: 0, // 最近一餐油腻度
   cold: 0, // 最近一餐是冷食时置 1，排空变慢，随时间衰减
   gastrocolic: 0, // 胃结肠反射强度 0-1，进食后 20 分钟衰减
+  abdominalPressure: 0, // 排便时的腹压脉冲 0-1（相对量，2 分钟衰减）
   absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0 },
   out: { ...pool(), gas: 0 },
   totalMeal: pool(),
@@ -108,6 +109,7 @@ function handleEvent(s, ev, flow) {
     }
     s.out.gas += s.gas;
     s.gas = 0;
+    s.abdominalPressure = 1; // 排便用力：腹压脉冲，只在本系统做读数，不定动作
   }
 }
 
@@ -150,6 +152,7 @@ function stepFlows(s, flow, drive = null) {
   transfer(s, s.colon, s.stool, 'w', s.colon.w * FLOW.stoolWater, flow);
   // 灼热与恶心：辣读数驱动肠蠕动，油腻度拉低恶心阈值
   s.gastrocolic *= Math.exp(-DT / 20);
+  s.abdominalPressure *= Math.exp(-DT / 2);
   s.spice *= Math.exp(-DT / 45);
   s.cold *= Math.exp(-DT / 180);
   s.burn = clamp01(s.burn * Math.exp(-DT / 20) + s.spice * 0.1);
@@ -172,6 +175,7 @@ function readouts(s, flow = null, drive = null) {
     urge: 100 * clamp01((sum(s.stool, SOLIDS) + s.stool.w) / CAP.stool),
     burn: 100 * clamp01(s.burn),
     gastrocolic: 100 * clamp01(s.gastrocolic),
+    abdominalPressure: 100 * clamp01(s.abdominalPressure),
     nausea: 100 * clamp01(s.nausea),
     // 91 信号：消化→循环 g/min；消化→神经 次/分
     proteinInflux: flow ? +flow.absorb.protein.toFixed(4) : 0,
@@ -348,6 +352,15 @@ for (const r of main.rows) {
   }
 }
 console.log('[测试6] 胃空饥饿与大肠内容并存；四读数分别可读：通过');
+
+// ---- 测试 6b：排便腹压脉冲只在本系统做读数，2 分钟衰减，不定动作 ----
+const apAtPoop = main.rows.find((r) => r.t === 200);
+assert.ok(apAtPoop && apAtPoop.abdominalPressure > 50, `排便当分钟腹压应 >50：${apAtPoop && apAtPoop.abdominalPressure}`);
+const apAfter = main.rows.find((r) => r.t === 203);
+assert.ok(apAfter && apAfter.abdominalPressure < 30, `3 分钟后腹压应衰减到 30 以下：${apAfter && apAfter.abdominalPressure}`);
+const apBefore = main.rows.find((r) => r.t === 199);
+assert.equal(apBefore.abdominalPressure, 0, '排便前无腹压脉冲');
+console.log(`[测试6b] 排便腹压 ${apAtPoop.abdominalPressure.toFixed(1)} → 3 分钟后 ${apAfter.abdominalPressure.toFixed(1)}：通过`);
 
 // ---- 测试 7：中途序列化恢复后与不重启逐点一致 ----
 const joinedRows = [...first.rows, ...resumed.rows];

@@ -10,6 +10,8 @@ const P = Object.freeze({
   // A 病程负荷
   COURSE_TAU: 36, TEMP_BIAS: 1.2, APP_SUPP: 0.7, CAP_SUPP: 0.8,
   APP_TAU: 12, CAP_TAU: 30,
+  // A' 抗体可检出程度（滞后病程，不做滴度）、淋巴回流、组织负荷
+  ANTIBODY_TAU_H: 336, LYMPH_GAIN: 0.4, TISSUE_TAU_H: 720,
   // B 局部修复
   PAIN_TAU: 24, LOAD_TAU: 48, BASE_REPAIR: 0.5, OVERLOAD_PENALTY: 0.45,
   REPAIR_RATE: 0.008, PAIN_GAIN: 1.2,
@@ -41,7 +43,11 @@ export function runIllness(hours, events, init) {
     const tempTarget = 37 + P.TEMP_BIAS * course;
     const appetite = s.appetite + ((1 - P.APP_SUPP * course) - s.appetite) * (1 - Math.exp(-1 / P.APP_TAU));
     const staminaCap = s.staminaCap + ((1 - P.CAP_SUPP * course) - s.staminaCap) * (1 - Math.exp(-1 / P.CAP_TAU));
-    s = { ...s, course, tempTarget, appetite, staminaCap };
+    // 抗体可检出程度随病程上升但滞后（不做滴度，只做 0–1 相对量）；淋巴回流随病程升高；组织负荷累积慢、恢复也慢
+    const antibody = (s.antibody ?? 0) + (clamp(course * 1.2, 0, 1) - (s.antibody ?? 0)) * (1 - Math.exp(-1 / P.ANTIBODY_TAU_H));
+    const lymph = 1 + P.LYMPH_GAIN * course;
+    const tissueLoad = (s.tissueLoad ?? 0) + (course - (s.tissueLoad ?? 0)) * (1 - Math.exp(-1 / P.TISSUE_TAU_H));
+    s = { ...s, course, tempTarget, appetite, staminaCap, antibody, lymph, tissueLoad };
   }
   return s;
 }
@@ -129,7 +135,11 @@ near(runIllness(0, [{ id: 'meal-1', gain: 0.2 }, { id: 'meal-1', gain: 0.2 }], I
 near(runIllness(0, [{ id: 'walk-1', cost: 0.15 }], ILL_INIT).energy, 0.55, '实际活动按事件出账');
 near(runIllness(72, [], { ...ILL_INIT, cureAttempt: true }).course, illEnd.course,
   '无病程控制：治愈尝试不改轨迹');
-console.log('[A] 病程回落+食欲/体力各自滞后+退热不清零+实际出入账+无病程控制：通过');
+assert.ok(illEnd.antibody > 0 && illEnd.antibody < illEnd.course, '抗体可检出程度滞后于病程且不到 1');
+assert.equal(runIllness(0, [], { ...ILL_INIT, antibody: 0 }).antibody, 0, '健康初值抗体为 0');
+assert.ok(illEnd.lymph > 1, '淋巴回流随病程升高');
+assert.ok(runIllness(24, [], ILL_INIT).tissueLoad > runIllness(6, [], ILL_INIT).tissueLoad, '组织负荷随病程累积');
+console.log('[A] 病程回落+食欲/体力各自滞后+退热不清零+实际出入账+无病程控制+抗体/淋巴/组织负荷读数：通过');
 
 // B. 部位单写；疼痛/承重/修复速度分离；负重耗能只计一次；症状减轻不确认修复结束；无新伤不再次受伤；低负重对照。
 const INJ0 = Object.freeze({ injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 0, bearingCap: 0.25, distance: 0, spent: 0, charged: [], log: [] });
