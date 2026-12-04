@@ -1,0 +1,281 @@
+// 独立呼吸短时模拟：闷教室→走动→坐下（按秒），外加净代谢酸/缓冲/肾回补场景。
+// 三段分开记：肺交换(o2Uptake/co2Removal) → 血输送(o2Delivered=实际肌肉供给) → 组织耗用(tissueO2Use/tissueCO2Prod)；
+// 气体库存与流量同一时刻算；pH 只由 CO₂ 与缓冲库存算出，不回灌第二遍。
+// 净代谢酸后 buffer 先降，呼吸独立排 CO₂ 使 pH 先近常而 buffer 仍低，慢代谢回补 1.5 + 肾净排酸 0.5 才补回。
+// 肾回补复用 sim-body-renal-ledger 的 netAcid 事件，同 id 幂等、确认排尿不重算。
+// TDD：断言先于实现写好。合同见 docs/ai拟人化/身体框架/呼吸系统/02-运作规格.md 第十节。
+// 数字均为合成设定。保留固定供氧对照，另从循环模拟接收实际分区血流。
+// 跑法：node scripts/sim-body-respiration.mjs
+import assert from 'node:assert/strict';
+import { run as runRenal, applyEvent as applyRenal, near as nearRenal } from './sim-body-renal-ledger.mjs';
+import { simulate as simulateCirculation } from './sim-body-circulation.mjs';
+
+const P = Object.freeze({
+  DT: 1,
+  DEAD_SPACE: 150,
+  CO2_SCALE: 0.4, O2_SCALE: 1.0,   // 库存(mL)→分压(mmHg)：co2 100→40，o2 100→100
+  VENT_GAIN: 1.2,
+  PI_O2: 149, O2_FRAC_REF: 0.209,
+  AMBIENT: {
+    fresh: { co2: 0.3, o2: 0.209 },
+    stuffy: { co2: 8, o2: 0.200 },
+  },
+  RQ: 0.8,
+  TAU_TIDAL: 4, TAU_FREQ: 7,
+  SIT: { tidal: 500, freq: 12, demand: 250, supply: 250 },
+  WALK: { tidal: 900, freq: 22, demand: 1000, supply: 1000 },
+  COMP: { tidal: 520, freq: 12.5 },  // 代谢酸中毒时的独立代偿通气
+  WALK_FROM: 20, WALK_TO: 50,
+  VA_BASE: 4.2, VA_MAX: 18,
+  BUFFER0: 24, ACID_LOAD: 2, MET_TOTAL: 1.5, MET_WINDOW: 30,
+  HH_K: 0.03, HH_BASE: 6.1,
+});
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
+const sum = (rows, k) => rows.reduce((s, r) => s + r[k], 0);
+
+// ===========================================================================
+// 红灯：断言先于实现写好（simulate / kidneyOnce 为函数声明，可提前调用）
+// ===========================================================================
+const main = simulate({ ambient: 'stuffy', profile: 'walk' });
+const fresh = simulate({ ambient: 'fresh', profile: 'walk' });
+const rest = simulate({ ambient: 'fresh', profile: 'rest' });
+const ACID_AT = 20;
+const acid = simulate({ ambient: 'fresh', profile: 'rest', acidAt: ACID_AT, compensateAcid: true, kidney: true });
+const acidNoKidney = simulate({ ambient: 'fresh', profile: 'rest', acidAt: ACID_AT, compensateAcid: true, kidney: false });
+const kidney = kidneyOnce();
+
+// 1. 无活动对照：静息新空气不喘、pH 近 7.40、气体库存不漂
+assert.equal(rest.rows.length, 90, '须产出 t=1..90');
+assert.ok(rest.rows.every((r) => r.breathlessness < 1), '无活动不喘');
+assert.ok(Math.abs(rest.rows.at(-1).pH - 7.40) < 0.02, '无活动 pH 近 7.40');
+const restTail = rest.rows.slice(-10);
+const spread = (k) => Math.max(...restTail.map((r) => r[k])) - Math.min(...restTail.map((r) => r[k]));
+assert.ok(spread('o2Before') < 1e-3 && spread('co2Before') < 1e-3, '无活动气体库存收敛不漂');
+console.log('[测试1] 无活动对照（不喘 / pH 近 7.40 / 库存稳）：通过');
+
+// 2. 环境对照：同节律（静息）下闷教室 CO₂ 更高、更喘、血氧不高于新空气
+const stuffyCalm = simulate({ ambient: 'stuffy', profile: 'rest' }).rows.at(-1);
+const freshCalm = rest.rows.at(-1);
+assert.ok(stuffyCalm.paco2 > freshCalm.paco2 + 5, '闷教室 PaCO₂ 高于新空气 ≥5 mmHg');
+assert.ok(stuffyCalm.breathlessness > freshCalm.breathlessness, '闷教室更喘');
+assert.ok(stuffyCalm.spo2 <= freshCalm.spo2, '闷教室血氧不高于新空气');
+console.log('[测试2] 环境对照（闷教室 vs 新空气）：通过');
+
+// 3. 逐步守恒 + 库存与流量同一时刻 + 行间首尾相接
+const residual = { o2: 0, co2: 0, buffer: 0 };
+for (const r of main.rows) {
+  near(r.paco2, P.CO2_SCALE * r.co2Before, `t=${r.t} 分压取自步初库存`);
+  near(r.pao2, P.O2_SCALE * r.o2Before, `t=${r.t} 氧分压取自步初库存`);
+  near(r.o2After, r.o2Before + (r.o2Uptake - r.tissueO2Use) * P.DT / 60, `t=${r.t} O₂ 逐步守恒`, 1e-9);
+  near(r.co2After, r.co2Before + (r.tissueCO2Prod - r.co2Removal) * P.DT / 60, `t=${r.t} CO₂ 逐步守恒`, 1e-9);
+  near(r.bufferAfter, r.bufferBefore - r.acidEvt + r.metEvt + r.kidneyEvt, `t=${r.t} 缓冲逐步守恒`, 1e-9);
+  for (const k of ['o2Before', 'co2Before', 'bufferAfter', 'pao2', 'paco2', 'pH', 'spo2']) {
+    assert.ok(r[k] >= 0, `t=${r.t} ${k} 不得为负：${r[k]}`);
+  }
+  residual.o2 = Math.max(residual.o2, Math.abs(r.o2After - r.o2Before - (r.o2Uptake - r.tissueO2Use) * P.DT / 60));
+  residual.co2 = Math.max(residual.co2, Math.abs(r.co2After - r.co2Before - (r.tissueCO2Prod - r.co2Removal) * P.DT / 60));
+}
+for (let i = 1; i < main.rows.length; i++) {
+  near(main.rows[i].o2Before, main.rows[i - 1].o2After, `t=${i + 1} O₂ 首尾相接`);
+  near(main.rows[i].co2Before, main.rows[i - 1].co2After, `t=${i + 1} CO₂ 首尾相接`);
+}
+console.log('[测试3] 逐步守恒 + 同刻库存/流量 + 行间接续：通过');
+
+// 4. 三段分开 + 血氧稳定仍可喘（费力单列）
+const stuffyRest = main.rows[19]; // t=20 闷教室静坐
+const walk = main.rows[44]; // t=45 走动
+near(walk.o2Delivered, P.WALK.supply, '血输送＝实际肌肉供给输入');
+near(walk.tissueO2Use, Math.min(P.WALK.demand, P.WALK.supply), '组织耗用只受实际供给限幅');
+assert.ok(walk.o2Uptake > 0 && walk.co2Removal > 0 && walk.tissueCO2Prod > 0, '肺交换/组织产气都在账');
+assert.ok(walk.effortNorm > 0.7 && walk.breathlessness > 30, '走动费力抬高喘感');
+const walkFresh = fresh.rows[44], restFresh = rest.rows[19]; // 新空气下同场景：血氧稳定仍喘
+assert.ok(walkFresh.spo2 >= restFresh.spo2 - 0.5, '新空气走动血氧未掉（仍喘）');
+assert.ok(walkFresh.breathlessness > restFresh.breathlessness + 30, '血氧稳定但喘感大幅上升');
+assert.ok(0.5 * walk.effortNorm + 0.3 * walk.co2Norm + 0.2 * walk.acidNorm > 0
+  && Math.abs(walk.breathlessness - 100 * (0.5 * walk.effortNorm + 0.3 * walk.co2Norm + 0.2 * walk.acidNorm)) < 1e-6,
+  '喘感含费力项，且 pH 未二次计入');
+console.log('[测试4] 肺交换/输送/组织耗用分开 + 血氧稳定仍喘：通过');
+
+// 5. 停下逐步恢复（不单步归位）
+const peak = main.rows[49], justSit = main.rows[50], midSit = main.rows[65], lateSit = main.rows[79];
+assert.ok(justSit.breathlessness < peak.breathlessness, '坐下当秒喘感开始回落');
+assert.ok(peak.effortNorm > justSit.effortNorm && justSit.effortNorm > midSit.effortNorm
+  && midSit.effortNorm > lateSit.effortNorm, '费力逐秒回落而非单步归位');
+assert.ok(justSit.tidal > P.SIT.tidal && midSit.tidal > P.SIT.tidal, '潮气量逐步回落，未一步跳回静息');
+assert.ok(lateSit.breathlessness < peak.breathlessness * 0.2
+  && lateSit.breathlessness <= stuffyCalm.breathlessness, '停久后喘感远低于走动峰、向环境基线收敛');
+console.log('[测试5] 停下逐步恢复：通过');
+
+// 6. 净代谢酸：buffer 降 → pH 酸 → 呼吸独立排 CO₂ 使 pH 近常而 buffer 仍低 → 慢回补补满
+near(acid.rows[0].bufferBefore, P.BUFFER0, '起始缓冲 24');
+near(acid.rows[0].pH, 7.40, '起始 pH 7.40', 0.02);
+const atAcid = acid.rows[ACID_AT - 1]; // t=20 扣酸当秒
+near(atAcid.bufferAfter, 22, '净代谢酸一次扣 2 → buffer 22');
+assert.ok(atAcid.pH < 7.38, '酸中毒 pH 下降');
+const compensated = acid.rows[ACID_AT + P.MET_WINDOW - 1]; // t=50 代偿期
+near(compensated.bufferAfter, 22, '代偿期 buffer 仍 22（排 CO₂ 不加碱）');
+assert.ok(compensated.paco2 < 39, '代偿期 PaCO₂ 已下压');
+assert.ok(Math.abs(compensated.pH - 7.40) < 0.02, '代偿期 pH 先近常');
+const final = acid.rows.at(-1);
+near(final.bufferAfter, 24, '回补后 buffer 24');
+assert.ok(Math.abs(final.pH - 7.40) < 0.02, '回补后 pH 7.40');
+near(sum(acid.rows, 'acidEvt'), P.ACID_LOAD, '酸负荷只扣一次');
+near(sum(acid.rows, 'metEvt'), P.MET_TOTAL, '慢代谢回补合计 1.5');
+near(sum(acid.rows, 'kidneyEvt'), 0.5, '肾净排酸回补合计 0.5');
+assert.ok(acid.rows[ACID_AT - 1].breathlessness > rest.rows[ACID_AT - 1].breathlessness, '代谢酸本身抬高喘感');
+console.log('[测试6] 净代谢酸 → 呼吸先代偿 → 肾/代谢后补回：通过');
+
+// 7. 同 pH 不同库存
+near(rest.rows[0].pH, compensated.pH, '两态 pH 相同', 0.02);
+near(rest.rows[0].bufferAfter - compensated.bufferAfter, 2, '两态缓冲库存相差 2');
+assert.ok(rest.rows[0].co2Before - compensated.co2Before > 5, '两态 CO₂ 库存不同');
+console.log('[测试7] 同 pH 不同库存：通过');
+
+// 8. 缓冲与气体相互独立：有无肾回补的 CO₂/O₂ 轨迹逐字相同，只有 buffer 差 0.5
+for (let i = 0; i < acid.rows.length; i++) {
+  near(acid.rows[i].co2Before, acidNoKidney.rows[i].co2Before, `t=${i + 1} 肾回补不改 CO₂`, 1e-9);
+  near(acid.rows[i].o2Before, acidNoKidney.rows[i].o2Before, `t=${i + 1} 肾回补不改 O₂`, 1e-9);
+}
+near(final.bufferAfter - acidNoKidney.rows.at(-1).bufferAfter, 0.5, '肾回补只加缓冲 0.5');
+console.log('[测试8] 缓冲与气体相互独立：通过');
+
+// 9. 肾净排酸事件只记一次（复用肾账本：同 id 幂等、确认排尿不重算）
+nearRenal(kidney.buffer, 0.5, '肾账本新增缓冲来源 0.5');
+assert.equal(kidney.replay, kidney.once, '同 id 重投返回同一状态（幂等）');
+nearRenal(kidney.replay.sources.buffer, 0.5, '重投后来源仍 0.5');
+nearRenal(kidney.voided.sources.buffer, 0.5, '确认排尿不重算新增缓冲');
+nearRenal(kidney.once.available.acid, 0, '待处理酸已转出');
+nearRenal(kidney.voided.external.void.acid, 0.5, '酸随确认排尿出全身');
+console.log('[测试9] 肾净排酸复用 + 只记一次：通过');
+
+// ===========================================================================
+// 实现：纯函数，按秒推进；肺交换/输送/组织耗用三段分开，缓冲与气体各走各账
+// ===========================================================================
+function kidneyOnce() {
+  const ev = { id: 'netacid-resp', kind: 'netAcid', at: 't=80', acid: 0.5, newBuffer: 0.5 };
+  const once = applyRenal(runRenal([]), ev);
+  const replay = applyRenal(once, ev);
+  const voided = applyRenal(once, { id: 'void-resp', kind: 'void', at: 't=80', fraction: 1 });
+  return { once, replay, voided, buffer: once.sources.buffer };
+}
+
+function simulate({
+  ambient = 'fresh', profile = 'rest', acidAt = null,
+  compensateAcid = false, kidney = false, duration = 90, circulation = null,
+} = {}) {
+  const amb = P.AMBIENT[ambient];
+  const piO2 = P.PI_O2 * (amb.o2 / P.O2_FRAC_REF);
+  const kidneyBuffer = kidney ? kidneyOnce().buffer : 0;
+  let o2 = 100, co2 = 100, buffer = P.BUFFER0;
+  let tidal = P.SIT.tidal, freq = P.SIT.freq, acidDone = false;
+  const rows = [];
+
+  for (let t = 1; t <= duration; t++) {
+    const flow = circulation?.[t - 1];
+    if (circulation) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
+    const walking = flow ? flow.activity > 0 : profile === 'walk' && t > P.WALK_FROM && t <= P.WALK_TO;
+    let target = walking ? P.WALK : P.SIT;
+    if (acidAt !== null && compensateAcid && t > acidAt && t <= acidAt + P.MET_WINDOW) {
+      target = { tidal: P.COMP.tidal, freq: P.COMP.freq, demand: P.SIT.demand, supply: P.SIT.supply };
+    }
+    tidal += (target.tidal - tidal) / P.TAU_TIDAL;
+    freq += (target.freq - freq) / P.TAU_FREQ;
+    const VA = Math.max(0, tidal - P.DEAD_SPACE) * freq; // mL/min
+    const VA_L = VA / 1000;
+    const pao2 = P.O2_SCALE * o2, paco2 = P.CO2_SCALE * co2;
+    const spo2 = pao2 >= 95 ? 98 : clamp(98 - (95 - pao2) * 0.5, 0, 98);
+
+    // 同一时刻：库存取步初，流量由步初库存算
+    const co2Removal = Math.max(0, P.VENT_GAIN * VA_L * (paco2 - amb.co2));
+    const o2Uptake = Math.max(0, P.VENT_GAIN * VA_L * (piO2 - pao2));
+    // 联验用实际各区血流与本步血氧；输氧上限和组织的实际耗氧分开。
+    const oxygenPerMl = (1.34 * 130 * spo2 / 100 + 0.03 * pao2) / 1000;
+    const muscleDelivery = flow ? flow.muscleFlow * oxygenPerMl : target.supply;
+    const o2Delivered = flow ? flow.total * oxygenPerMl : target.supply;
+    const muscleDemand = flow ? 75 + 675 * flow.activity : target.demand;
+    const otherDemand = flow ? 175 : 0;
+    const tissueO2Use = Math.min(muscleDemand, muscleDelivery)
+      + Math.min(otherDemand, o2Delivered - muscleDelivery);
+    const tissueCO2Prod = P.RQ * tissueO2Use;
+
+    // 缓冲账：与气体账互不写对方
+    const bufferBefore = buffer;
+    let acidEvt = 0, metEvt = 0, kidneyEvt = 0;
+    if (acidAt !== null && !acidDone && t >= acidAt) {
+      buffer -= P.ACID_LOAD; acidEvt = P.ACID_LOAD; acidDone = true;
+    }
+    if (acidAt !== null && t > acidAt + P.MET_WINDOW && t <= acidAt + 2 * P.MET_WINDOW) {
+      metEvt = P.MET_TOTAL / P.MET_WINDOW; buffer += metEvt;
+    }
+    if (acidAt !== null && t === acidAt + 2 * P.MET_WINDOW && kidney) {
+      kidneyEvt = kidneyBuffer; buffer += kidneyEvt;
+    }
+
+    const pH = P.HH_BASE + Math.log10(buffer / (P.HH_K * paco2)); // 只算不回灌
+    const effortNorm = clamp((VA_L - P.VA_BASE) / (P.VA_MAX - P.VA_BASE), 0, 1);
+    const co2Norm = clamp((paco2 - 40) / 20, 0, 1);
+    const acidNorm = clamp((P.BUFFER0 - buffer) / 4, 0, 1); // 代谢酸，不看 pH
+    const breathlessness = 100 * clamp(0.5 * effortNorm + 0.3 * co2Norm + 0.2 * acidNorm, 0, 1);
+
+    const o2Before = o2, co2Before = co2;
+    o2 = o2Before + (o2Uptake - tissueO2Use) * P.DT / 60;
+    co2 = co2Before + (tissueCO2Prod - co2Removal) * P.DT / 60;
+    const o2After = o2, co2After = co2, bufferAfter = buffer;
+
+    rows.push({
+      t, ambient, profile, tidal, freq, VA, VA_L,
+      o2Before, o2After, co2Before, co2After, pao2, paco2,
+      o2Uptake, co2Removal, o2Delivered, muscleDelivery, tissueO2Use, tissueCO2Prod,
+      bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt,
+      pH, spo2, effortNorm, co2Norm, acidNorm, breathlessness,
+    });
+  }
+  return { rows, piO2 };
+}
+
+// ===========================================================================
+// 输出：真运行读数（由逐秒状态算出，不是写死的曲线）
+// ===========================================================================
+console.log('\n--- 主场：闷教室静坐 → t=21 走动 → t=51 坐下（按秒）---');
+console.log('   t  阶段      VA_L   PaCO₂  PaO₂  SpO₂   喘感   肺摄O₂  肌供O₂  组织耗O₂  buffer   pH');
+for (const t of [1, 20, 21, 40, 45, 50, 70, 90]) {
+  const r = main.rows[t - 1];
+  const phase = t <= 20 ? '闷教室' : t <= 50 ? '走动' : '坐下';
+  console.log(`  ${String(t).padStart(3)} ${phase}  ${r.VA_L.toFixed(2).padStart(6)}`
+    + ` ${r.paco2.toFixed(1).padStart(6)} ${r.pao2.toFixed(1).padStart(6)} ${r.spo2.toFixed(1).padStart(5)}`
+    + ` ${r.breathlessness.toFixed(1).padStart(6)} ${r.o2Uptake.toFixed(0).padStart(7)}`
+    + ` ${r.o2Delivered.toFixed(0).padStart(7)} ${r.tissueO2Use.toFixed(0).padStart(8)}`
+    + ` ${r.bufferAfter.toFixed(1).padStart(6)}  ${r.pH.toFixed(3)}`);
+}
+
+console.log('\n--- 净代谢酸：t=20 扣酸 2 → t=21..50 代偿 → t=51..80 慢回补 + 肾回补 ---');
+console.log('   t   buffer  acidEvt  metEvt  kidneyEvt   PaCO₂    pH    喘感');
+for (const t of [1, 19, 20, 35, 50, 55, 80, 90]) {
+  const r = acid.rows[t - 1];
+  console.log(`  ${String(t).padStart(3)} ${r.bufferAfter.toFixed(2).padStart(7)}`
+    + ` ${r.acidEvt.toFixed(1).padStart(8)} ${r.metEvt.toFixed(2).padStart(7)} ${r.kidneyEvt.toFixed(1).padStart(10)}`
+    + ` ${r.paco2.toFixed(1).padStart(7)}  ${r.pH.toFixed(3)} ${r.breathlessness.toFixed(1).padStart(6)}`);
+}
+
+console.log(`\n最大逐步残差：O₂ ${residual.o2.toExponential(2)} / CO₂ ${residual.co2.toExponential(2)} / 缓冲 ${Math.max(
+  ...main.rows.map((r) => Math.abs(r.bufferAfter - r.bufferBefore + r.acidEvt - r.metEvt - r.kidneyEvt))
+).toExponential(2)}`);
+console.log(`肾账本：新增缓冲 ${kidney.once.sources.buffer}（重投/排尿后仍 ${kidney.voided.sources.buffer}），待处理酸 ${kidney.once.available.acid}`);
+const heart = simulateCirculation().rows;
+const linked = simulate({ circulation: heart, duration: heart.length });
+const mismatched = simulate({
+  circulation: heart.map((row) => ({ ...row, muscleFlow: Math.min(row.muscleFlow, 900) })),
+  duration: heart.length,
+});
+for (const [i, row] of linked.rows.entries()) {
+  const content = (1.34 * 130 * row.spo2 / 100 + 0.03 * row.pao2) / 1000;
+  near(row.muscleDelivery, heart[i].muscleFlow * content, `t=${row.t} 肌肉实际输氧`);
+  assert.ok(row.tissueO2Use <= row.o2Delivered + 1e-9, '耗氧不得超过分区输氧');
+  near(row.o2After - row.o2Before, (row.o2Uptake - row.tissueO2Use) / 60, `t=${row.t} 联验氧守恒`);
+  near(row.co2After - row.co2Before, (row.tissueCO2Prod - row.co2Removal) / 60, `t=${row.t} 联验二氧化碳守恒`);
+}
+assert.ok(linked.rows[54].tissueO2Use > mismatched.rows[54].tissueO2Use, '固定低肌肉供血应限制活动耗氧');
+assert.ok(linked.rows[54].tissueO2Use > linked.rows.at(-1).tissueO2Use, '坐下后耗氧回落');
+console.log(`循环联验：t=55 实得肌血流 ${heart[54].muscleFlow.toFixed(0)} mL/min，组织耗氧 ${linked.rows[54].tissueO2Use.toFixed(0)} vs 限制供血 ${mismatched.rows[54].tissueO2Use.toFixed(0)} mL/min`);
+console.log('所有系数与读数为合成设计示例。');

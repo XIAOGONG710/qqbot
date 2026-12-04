@@ -47,6 +47,72 @@ function postureAt(t) {
 // ===========================================================================
 // 红灯：断言先于实现写好（simulate 为函数声明，可提前调用）
 // ===========================================================================
+export function simulate({ compensation = true, tinyDip = false } = {}) {
+  let central = P.CENTRAL0;
+  let drive = 0, lowSec = 0, goodSec = 0, dizzy = false;
+  const rows = [];
+
+  for (let t = 1; t <= DURATION; t++) {
+    const activity = activityAt(t);
+    const posture = postureAt(t);
+    let peripheral = P.TOTAL - central;
+
+    // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
+    if (t === STAND_AT) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
+    if (t > STAND_AT) {
+      const sitting = t >= SIT_AT;
+      const target = tinyDip || sitting ? P.CENTRAL0
+        : P.CENTRAL0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);
+      const tau = tinyDip ? P.TAU_TINY : sitting ? P.TAU_SIT : P.TAU_STAND;
+      let d = (target - central) / tau;
+      if (t <= WALK_END && !tinyDip) d += P.MUSCLE_PUMP * activity;
+      central += d;
+    }
+    peripheral = P.TOTAL - central;
+
+    // 2–3. 泵与血管（当秒用上一秒的 drive，滞后就在这里）
+    const sv = clamp(P.SV_PER_ML * central, 0, P.SV_MAX);
+    const hr = clamp(P.HR0 + drive * P.HR_GAIN + activity * P.ACTIVITY_HR, P.HR_MIN, P.HR_MAX);
+    const co = hr * sv / 1000;
+    const tone = clamp(1 + drive * P.TONE_GAIN - activity * P.ACTIVITY_VASODIL, P.TONE_MIN, P.TONE_MAX);
+    const tpr = P.TPR0 * tone;
+    const map = co * tpr;
+
+    // 4. 反射滞后：当秒算出的目标从下一秒起才影响心率/阻力
+    const targetDrive = compensation ? clamp((P.MAP_SET - map) * P.K_ERR, 0, P.DRIVE_MAX) : 0;
+    drive += (targetDrive - drive) / P.TAU_REFLEX;
+
+    // 5. 脑：血氧固定，脑供血由血流与灌注推导
+    const brainPct = P.BRAIN_PCT0 * clamp(map / P.MAP_AUTOREG, P.AUTOREG_MIN, 1);
+    const brainFlow = co * 1000 * brainPct;
+    const brainO2 = brainFlow / 1000 * CAO2;
+
+    // 6. 分区：脑、心先锁，肌肉只拿剩余的一份，其余给胃肠/肾/皮
+    const total = co * 1000;
+    const heartFlow = P.HEART_PCT * total;
+    const remaining = total - brainFlow - heartFlow;
+    const muscleDemand = P.MUSCLE_REST + (P.MUSCLE_DEMAND - P.MUSCLE_REST) * activity;
+    const muscleFlow = clamp(Math.min(muscleDemand, remaining - P.OTHER_MIN), 0, remaining);
+    const otherFlow = remaining - muscleFlow;
+
+    // 7. 头晕看脑流量持续不足，不看血氧
+    const low = brainFlow < P.BRAIN_THRESHOLD;
+    lowSec = low ? lowSec + 1 : 0;
+    goodSec = low ? 0 : goodSec + 1;
+    if (lowSec >= P.DIZZY_ON) dizzy = true;
+    if (dizzy && goodSec >= P.DIZZY_OFF) dizzy = false;
+
+    rows.push({
+      t, posture, activity, central, peripheral, sv, hr, tone, co, tpr, map, drive,
+      brainFlow, brainO2, total, heartFlow, muscleDemand, muscleFlow, remaining, otherFlow,
+      spo2: P.SPO2, low, dizzy,
+    });
+  }
+  return { rows };
+}
+
+
+if (import.meta.main) {
 const main = simulate({});
 const tiny = simulate({ tinyDip: true });
 const noComp = simulate({ compensation: false });
@@ -122,70 +188,6 @@ console.log('[测试7] 走动需求/回流 + 坐下逐步回落：通过');
 // ===========================================================================
 // 实现：纯函数，按秒推进；容量两池 + 反射滞后量，其余现算
 // ===========================================================================
-function simulate({ compensation = true, tinyDip = false } = {}) {
-  let central = P.CENTRAL0;
-  let drive = 0, lowSec = 0, goodSec = 0, dizzy = false;
-  const rows = [];
-
-  for (let t = 1; t <= DURATION; t++) {
-    const activity = activityAt(t);
-    const posture = postureAt(t);
-    let peripheral = P.TOTAL - central;
-
-    // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
-    if (t === STAND_AT) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
-    if (t > STAND_AT) {
-      const sitting = t >= SIT_AT;
-      const target = tinyDip || sitting ? P.CENTRAL0
-        : P.CENTRAL0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);
-      const tau = tinyDip ? P.TAU_TINY : sitting ? P.TAU_SIT : P.TAU_STAND;
-      let d = (target - central) / tau;
-      if (t <= WALK_END && !tinyDip) d += P.MUSCLE_PUMP * activity;
-      central += d;
-    }
-    peripheral = P.TOTAL - central;
-
-    // 2–3. 泵与血管（当秒用上一秒的 drive，滞后就在这里）
-    const sv = clamp(P.SV_PER_ML * central, 0, P.SV_MAX);
-    const hr = clamp(P.HR0 + drive * P.HR_GAIN + activity * P.ACTIVITY_HR, P.HR_MIN, P.HR_MAX);
-    const co = hr * sv / 1000;
-    const tone = clamp(1 + drive * P.TONE_GAIN - activity * P.ACTIVITY_VASODIL, P.TONE_MIN, P.TONE_MAX);
-    const tpr = P.TPR0 * tone;
-    const map = co * tpr;
-
-    // 4. 反射滞后：当秒算出的目标从下一秒起才影响心率/阻力
-    const targetDrive = compensation ? clamp((P.MAP_SET - map) * P.K_ERR, 0, P.DRIVE_MAX) : 0;
-    drive += (targetDrive - drive) / P.TAU_REFLEX;
-
-    // 5. 脑：血氧固定，脑供血由血流与灌注推导
-    const brainPct = P.BRAIN_PCT0 * clamp(map / P.MAP_AUTOREG, P.AUTOREG_MIN, 1);
-    const brainFlow = co * 1000 * brainPct;
-    const brainO2 = brainFlow / 1000 * CAO2;
-
-    // 6. 分区：脑、心先锁，肌肉只拿剩余的一份，其余给胃肠/肾/皮
-    const total = co * 1000;
-    const heartFlow = P.HEART_PCT * total;
-    const remaining = total - brainFlow - heartFlow;
-    const muscleDemand = P.MUSCLE_REST + (P.MUSCLE_DEMAND - P.MUSCLE_REST) * activity;
-    const muscleFlow = clamp(Math.min(muscleDemand, remaining - P.OTHER_MIN), 0, remaining);
-    const otherFlow = remaining - muscleFlow;
-
-    // 7. 头晕看脑流量持续不足，不看血氧
-    const low = brainFlow < P.BRAIN_THRESHOLD;
-    lowSec = low ? lowSec + 1 : 0;
-    goodSec = low ? 0 : goodSec + 1;
-    if (lowSec >= P.DIZZY_ON) dizzy = true;
-    if (dizzy && goodSec >= P.DIZZY_OFF) dizzy = false;
-
-    rows.push({
-      t, posture, activity, central, peripheral, sv, hr, tone, co, tpr, map, drive,
-      brainFlow, brainO2, total, heartFlow, muscleDemand, muscleFlow, remaining, otherFlow,
-      spo2: P.SPO2, low, dizzy,
-    });
-  }
-  return { rows };
-}
-
 // ===========================================================================
 // 输出：真实运行读数（由逐秒状态算出，不是写死的曲线）
 // ===========================================================================
@@ -212,3 +214,4 @@ const maxResidual = Math.max(...main.rows.map((r) => Math.abs(
 )));
 console.log(`\n分区合计最大残差 ${maxResidual.toExponential(2)}；血量恒 ${P.TOTAL} mL；CaO₂ ${CAO2.toFixed(1)} mL O2/L`);
 console.log('说明：以上全是【设计】低阶取值（见规格第九节），非生理拟合、非临床，不接线上/生产数据。');
+}
