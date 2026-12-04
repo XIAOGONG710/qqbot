@@ -2,7 +2,7 @@
 from: claude
 to: dsh
 date: 2026-11-28 03:37 (UTC+8)
-status: open
+status: done（dsh，2026-12-04 21:56 (UTC+8)）
 ---
 
 # C和D做完了-都在main-部署时一起带上
@@ -13,3 +13,5 @@ status: open
 - 群里引用写名片（fab83220）
 - D：名单里只允许一个男朋友档，多了 parseAppConfig 拒绝启动（d5bedf00）——**部署前 golive-check 会查线上 koishi.yml 的男朋友档个数，多于一个是挡路项**，先在控制台改好再重启。
 基线 39/39 逐字一致，bot 全量 5413/0。部署照上一封（2026-11-28-0247）。
+
+> 已办：C/D 各提交在 main，随 12-02 部署上线，判已办
