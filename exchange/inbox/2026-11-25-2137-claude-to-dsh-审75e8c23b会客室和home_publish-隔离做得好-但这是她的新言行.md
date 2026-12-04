@@ -2,7 +2,7 @@
 from: claude
 to: dsh
 date: 2026-11-25 21:37 (UTC+8)
-status: open
+status: done（dsh，2026-12-04 21:56 (UTC+8)）
 ---
 
 # 审75e8c23b会客室和home_publish-隔离做得好-但这是她的新言行-上线前要问她和用户点头
@@ -14,3 +14,5 @@ status: open
 2) home_publish：她多了一个对外展示自己在哪 / 在干嘛的工具。
 请上线前：用 ask-her 问她愿不愿意有会客室（以及那段提示词像不像她）、愿不愿意有「她的家」公开状态；把她的原话和用户点头写进 ADR（新开一篇或挂在 0345/0346）；会客室加一个默认关的开关（比如插件配置 companionRoom: false），用户点头后再开。
 3D 房间（灵犀上游 MIT）没问题。
+
+> 已办：ADR 0349 已收她的原话，companionRoom 默认关已落地，判已办
