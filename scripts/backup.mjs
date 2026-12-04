@@ -27,10 +27,12 @@ import {
 import { archiveStateSnapshot } from './backup-archive.mjs';
 import { configuredDesktopBackupFiles } from './backup-desktop-state.mjs';
 import { backupArtifactIdentity } from './backup-integrity.mjs';
+import { OPS_PARAMS as OPS } from './ops-params.mjs';
 
 const root = process.cwd();
 const backupDir = join(root, 'runtime', 'backups');
-const keepDays = 7;
+// 留几天、隔多久重试、数据库端口从运维参数表来（scripts/ops-params.mjs，QQBOT_OPS_PARAMS 可调；默认就是原来写死的数）
+const keepDays = OPS.backupKeepDays;
 const stamp = new Date();
 const day = `${stamp.getFullYear()}-${String(stamp.getMonth() + 1).padStart(2, '0')}-${String(stamp.getDate()).padStart(2, '0')}`;
 const target = join(backupDir, day);
@@ -53,7 +55,7 @@ function pgDump(reuse) {
     }
     const part = `${out}.${process.pid}.part`;
     try {
-        execFileSync(bin, ['-h', '127.0.0.1', '-p', '5433', '-U', 'hindsight', '-d', 'hindsight', '-f', part], {
+        execFileSync(bin, ['-h', '127.0.0.1', '-p', String(OPS.hindsightDbPort), '-U', 'hindsight', '-d', 'hindsight', '-f', part], {
             env: { ...process.env, PGPASSWORD: process.env.QQBOT_HINDSIGHT_DB_PASSWORD ?? 'hindsight' },
             timeout: 10 * 60_000,
             stdio: 'ignore',
@@ -128,8 +130,8 @@ if (!force && desktopFiles && isCompleteBackup(target, statePlan?.source ?? null
     log(`今天已经有备份了（${day}），跳过`);
     process.exit(0);
 }
-if (!force && !retryNow && existsSync(target) && !retryDue(target)) {
-    log('上次备份不完整，30 分钟后再重试');
+if (!force && !retryNow && existsSync(target) && !retryDue(target, Date.now(), OPS.backupRetryMinutes * 60_000)) {
+    log(`上次备份不完整，${OPS.backupRetryMinutes} 分钟后再重试`);
     process.exit(0);
 }
 const reuseDatabase = !force && isReusableBackupArtifact(target, 'database', 'hindsight.sql', {}, true);

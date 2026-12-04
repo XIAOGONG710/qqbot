@@ -433,6 +433,39 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 
 **要用户决定才能开 / 改**：开 `QQBOT_LIFE_CHOICE` 会改她一天的安排（空闲时更常做什么），按规矩先 `ask-her` 再由用户同意；本批按授权没问。开着时每 10 分钟最多多一次小模型调用（只在下一件是能挑的空闲安排时）。真模型挑得合不合她的性子，只用假模型核对过接线和回退，还没用真模型在合成状态上跑过。
 
+## 顺序调整（2026-12-04）
+
+用户 12-04 说拟人化要从底层重做（`docs/ai拟人化/`，各能力做成模块、由主脑调用），现有代码以后慢慢迁过去。剩下的模块里，「世界与事实」「主动、留话、承诺（G）」「群聊与关系（H）」和新框架重叠，先不做；先做重做碰不到的管道模块：运维、备份与恢复 → DSH 桌面、QQ 桥接与手机 → Koishi、设备与常驻 → 观察、隐私与质量（K）→ B 站与其他公开平台。现有拟人化代码怎么对到新框架，见 `docs/plans/2026-12-04-anthropomorphic-migration-inventory.md`。
+
+## 第七批 · 运维、备份与恢复
+
+### 完成记录（2026-12-04，Claude）：运维参数表
+
+这一模块没有「交给她判断」的部分（守护、备份、恢复都是程序的事），只做「服务地址、备份时点、告警、重启预算归配置」。
+
+**盘点**（入口 `scripts/services-watchdog.mjs`、`scripts/backup.mjs`、`scripts/backup-state.mjs`、`scripts/restore-*.mjs`，连带 DSH 面板 `dsh-plugins/dsh-qqbot-services/`）：
+
+| 写死的数 | 原来在哪 | 这一步 |
+| --- | --- | --- |
+| NapCat 端口 3001、Koishi 端口 5140 | 守护的端口探测、`--once` 输出、三处告警的 `ws://127.0.0.1:3001/`；面板 `local-status.js` LOCAL_PORTS、`status-fallback.js` PROBE_PORTS **又抄了一份**、`chat.js` 发消息的地址 | 进表，守护和面板读同一个键 |
+| 记忆控制台端口 9999 | 守护 CONTROL_PLANE_PORT 和两句日志 | 进表 |
+| Hindsight Postgres 端口 5433 | `backup.mjs` 的 pg_dump | 进表（见下面「没统一的」） |
+| 外网探测域名 api.deepseek.com | 守护 NET_HOST | 进表（只收域名） |
+| 凌晨 3 点后备份、留 7 天、不完整隔 30 分钟重试、2 天没新的算不健康 | 守护 BACKUP_HOUR；`backup.mjs` keepDays；`backup-state.mjs` RETRY_DELAY_MS、`backupHealth` 的 maxAgeDays | 进表（库函数的默认参数不动，调用处传表里的数） |
+| 记忆服务不通 10 分钟才告诉用户；外网最近 10 次里 7 次不通算断、连着 5 次通算恢复 | 守护 MEMORY_ALERT_MINUTES、NET_WINDOW、createNetWatch 的 badMin / goodRun | 进表 |
+| 每 60 秒查一次；连着 2 次不正常才拉起；Hindsight 进程在但 6 次不通算卡死；10 分钟内最多拉 3 次；NapCat 好了 3 分钟 Koishi 还断着就重启；控制台隔 5 分钟再拉 | 守护 EVERY_MS、`bad.* >= 2`、`>= 6`、MAX_RESTARTS、RESTART_WINDOW_MS、KOISHI_STALE_MS、`5 * 60_000` | 进表 |
+| 告警发给谁 | 线上数据目录的 `alert.json`（`enabled`、`qq`） | 本来就是配置，不动 |
+| Hindsight 的 HTTP 地址 8899 | 守护读 `QQBOT_HINDSIGHT_URL`，面板读 Koishi 配置的 `hindsightUrl` | 本来就可配，不重复进表 |
+| 恢复时禁止覆写的顶层目录、符号链接和路径边界、SHA-256 校验、AI 视觉参考 5 MB 上限、状态包太小算没备上、pg_dump / psql 超时、心跳 20 分钟算停、维护目录 | `restore-drill-state.mjs`、`backup-integrity.mjs`、`backup-state.mjs`、`watchdog-heartbeat.mjs` | **不进表**：是保护，不是调参 |
+
+**怎么调**：`QQBOT_OPS_PARAMS` 指向 JSON 文件，只写要改的键（`scripts/ops-params.mjs`，20 个键，每个写了原来在哪、是什么、谁读、允许范围）。守护、备份脚本、DSH 面板是三个进程，各自启动时从同一个环境变量读一次，改了要重启对应进程。严格：读不了、不是对象、不认识的键、整数项不是整数或超范围、域名不像域名、四个端口有重复、断网门槛或恢复门槛大于窗口、卡死判定不比拉起门槛长，有一样就整个不用、全部默认。守护启动时记一行「运维参数：全部默认 / 调过 … / 文件没用上（原因）」（不写路径）；`--once` 的 stdout 是给面板解析的 JSON，参数问题只写 stderr。守护每分钟最多等多久设了上限 5 分钟，因为面板 20 分钟没心跳就当守护停了。
+
+**默认时和原来一样**：所有日志措辞在默认值下逐字不变（「两分钟没在听」「六分钟不通」由 `spokenDuration` 从「检查次数 × 间隔」说出来，十分钟以内用汉字）；唯一多出来的是守护启动时那一行「运维参数：全部默认」。`--once --local-only` 自检输出的端口照旧 3001 / 8899 / 5140。
+
+**没统一的（留给用户）**：`hindsight-watchdog.mjs` 和 `memory-date-audit.mjs` 连 Postgres 时读环境变量 `QQBOT_HINDSIGHT_DB_PORT`，`backup.mjs` 原来就不读它、一直写死 5433。现在备份读表里的 `hindsightDbPort`（默认 5433），仍不读那个环境变量；要是线上设了那个变量而且不是 5433，备份连的就和另外两个不是同一个库。改成统一会改变那种情况下的行为，这一批没动。
+
+**验收**：`scripts/ops-params.test.mjs`（32 项）：默认值和改造前逐个相同；库里留着的默认参数（重试间隔、过期天数、外网窗口）和表一致；面板的端口、发消息地址和守护读同一个键；日志时长的说法（两分钟、六分钟、十分钟以上写数字、不整分钟写秒）；16 种不认的情况和「一个对一个错整个不用」；读文件的三种情况；日志行不带路径；另开进程设 / 不设 / 设错 `QQBOT_OPS_PARAMS`。另外手动：`node scripts/services-watchdog.mjs --once --local-only` 在默认、合法覆盖（端口改成 3101 / 5240）、端口撞了三种情况下，stdout 都是合法 JSON，端口分别是默认、新值、默认，撞了的那次 stderr 有一行原因。`npm run test:scripts` 264 过 0 失败（1 个原本就跳过）；`npm run typecheck` 通过。只用临时目录和自检模式，没读写线上状态、没拉起或停掉任何服务。
+
 ## 全部模块清单
 
 | 模块 | 要改的内容 | 保留的边界与验收 |
@@ -450,7 +483,7 @@ DSH 侧：只在已确认的主人私聊里，他刚开口的那一步（最后�
 | Koishi、设备与常驻 | 部署路径、profile、端口、可调资源预算归配置；由她拆分获准任务并选择可用工具。遵循现有指令收敛。 | 主人校验、转发文本无指令权限、设备审批、任务 ID、回执检查留在程序。验证断线、丢回执、重复派发和未经授权零调用。入口见 `instruction-source.ts`、`device-actions.ts`、`her-resident.mjs`。 |
 | DSH 桌面、QQ 桥接与手机 | 统一跨端可调的补回预算，地址、面板展示窗口放配置。桌面和手机本地默认值与共享协议分开。 | 配对、防重放、消息和媒体上限、账号及会话游标、取消后零出站留在程序。验证多页断线补回、切号和重复帧。入口见 `dsh-qqbot-services/chat.js`、`memory/backfill.ts`、`chat-bridge`、`mobile-companion`。 |
 | 观察、隐私与质量（K） | 把软风格检查和事实、能力越界从配置与报告里分清。口气建议可调，具体表达由她选。 | 保留审计字段白名单、隐私过滤、拦截原因、确认回执。检查日志与导出没有合成私聊标记和账号，出口不通过时零真实出站。入口见 `decision-audit.ts`、`exit-check.ts`。 |
-| 运维、备份与恢复 | 服务地址、备份时点、告警接收位置和重启预算归配置。 | 保留启动锁、哈希校验、隔离恢复、符号链接和路径边界、禁止覆写。用临时数据和隔离进程验，不读写生产状态。入口见 `services-watchdog.mjs`、`backup-integrity.mjs`、`restore-drill-state.mjs`。 |
+| 运维、备份与恢复（第七批做了运维参数表，见上） | 服务地址、备份时点、告警接收位置和重启预算归配置。 | 保留启动锁、哈希校验、隔离恢复、符号链接和路径边界、禁止覆写。用临时数据和隔离进程验，不读写生产状态。入口见 `services-watchdog.mjs`、`backup-integrity.mjs`、`restore-drill-state.mjs`。 |
 
 首批从私聊语义判断做起，随后做跨端人设来源和记忆阈值。其余按依赖单独验收与提交。每批记录已改行为、模型判断回退、验收证据、上线待确认项；有意改变行为的快照按仓库规则单独处理。最终以合成数据复跑 QQ、DSH 与常驻的两天联动。
 

@@ -7,8 +7,10 @@ import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { HEARTBEAT_FILE, heartbeatRunning, pidAlive } from '../../scripts/watchdog-heartbeat.mjs'
+import { OPS_PARAMS } from '../../scripts/ops-params.mjs'
 
-export const LOCAL_PORTS = Object.freeze({ napcat: 3001, hindsight: 8899, koishi: 5140 })
+// NapCat、Koishi 的端口和服务守护读同一张运维参数表（scripts/ops-params.mjs）；Hindsight 的地址另走 QQBOT_HINDSIGHT_URL
+export const LOCAL_PORTS = Object.freeze({ napcat: OPS_PARAMS.napcatPort, hindsight: 8899, koishi: OPS_PARAMS.koishiPort })
 export const MAINTENANCE_DIR = join(tmpdir(), 'qqbot-maintenance')
 export const HINDSIGHT_URL = 'http://127.0.0.1:8899'
 

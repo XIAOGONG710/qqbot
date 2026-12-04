@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 // 本人代发的前缀归 QQ 核心定义（它据此把代发挡在她的聊天账外），插件引用核心那一份
 import manualOrigin from '../../packages/bot/src/platform/desktop-manual-origin.json' with { type: 'json' }
+import { napcatUrl } from '../../scripts/ops-params.mjs'
 
 const id = value => (typeof value === 'string' || typeof value === 'number') &&
   /^\d{1,16}$/.test(String(value)) && Number.isSafeInteger(Number(value)) && Number(value) > 0
@@ -161,7 +162,7 @@ function uniqueHistory(rows) {
 
 function exchange({ token, connect = url => new WebSocket(url), timeout = 5000 }, steps) {
   return new Promise((resolve, reject) => {
-    const url = new URL('ws://127.0.0.1:3001/')
+    const url = new URL(napcatUrl())
     if (token) url.searchParams.set('access_token', token)
     const socket = connect(url)
     let step = 0

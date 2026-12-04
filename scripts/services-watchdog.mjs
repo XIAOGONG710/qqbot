@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { createNetWatch } from './net-watch.mjs';
 import { backupEntries, backupHealth, configuredDataDir } from './backup-state.mjs';
 import { HEARTBEAT_FILE, writeHeartbeat } from './watchdog-heartbeat.mjs';
+import { OPS_PARAMS as OPS, OPS_PARAMS_RESULT, napcatUrl, opsParamsLogLine, spokenDuration } from './ops-params.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const once = process.argv.includes('--once');
@@ -30,14 +31,15 @@ const LOG = join(root, 'runtime', 'services-watchdog.log');
 // 心跳（11-26）：日志只在出事时写，面板靠这个文件判断守护还在不在跑（watchdog-heartbeat.mjs）
 const HEARTBEAT = join(root, HEARTBEAT_FILE);
 const MAINTENANCE = join(process.env.TEMP ?? tmpdir(), 'qqbot-maintenance');
-const EVERY_MS = 60_000;
-const KOISHI_STALE_MS = 3 * 60_000;
-const MAX_RESTARTS = 3;
-const RESTART_WINDOW_MS = 10 * 60_000;
+// 下面这些数从运维参数表来（scripts/ops-params.mjs，环境变量 QQBOT_OPS_PARAMS 可调；默认就是原来写死的数）
+const EVERY_MS = OPS.checkEveryMs;
+const KOISHI_STALE_MS = OPS.koishiStaleMinutes * 60_000;
+const MAX_RESTARTS = OPS.maxRestarts;
+const RESTART_WINDOW_MS = OPS.restartWindowMinutes * 60_000;
 /** 模型接口的域名（packages/bot/src/config.ts 的默认 baseUrl，看图也走它） */
-const NET_HOST = 'api.deepseek.com';
+const NET_HOST = OPS.netHost;
 /** 最近 10 次检查里不通的有 7 次以上算断；断了以后最近 5 次都通算恢复（net-watch.mjs） */
-const NET_WINDOW = 10;
+const NET_WINDOW = OPS.netWindow;
 // 告警开关在线上数据目录里（Koishi 配置的 dataDir，11-13 起是 runtime/bot-shadow）；读不到配置才用 runtime/bot。
 // 原来写死 runtime/bot：数据目录换走、旧目录改名之后，守护读不到开关，QQ 告警就悄悄停了
 const ALERT_FILE = resolve(root, configuredDataDir(root) ?? 'runtime/bot', 'alert.json');
@@ -97,7 +99,7 @@ async function notify(kind, minutes) {
         const config = readAlertConfig(ALERT_FILE);
         if (!config?.network) return;
         const token = process.env.QQBOT_ONEBOT_TOKEN ?? '';
-        const deliveries = await dispatchNetworkAlert(config, kind, minutes, NET_HOST, (qq, text) => sendAlert({ url: 'ws://127.0.0.1:3001/', token, qq, text }));
+        const deliveries = await dispatchNetworkAlert(config, kind, minutes, NET_HOST, (qq, text) => sendAlert({ url: napcatUrl(), token, qq, text }));
         for (const delivery of deliveries) {
             const who = delivery.to === 'user' ? '用户' : '帮忙看虚拟机的人';
             say(delivery.ok ? `外网：已通过她的 QQ 通知${who}` : `外网：QQ 通知${who}没发出去（${delivery.reason}）`);
@@ -115,7 +117,7 @@ async function notifyMemory(kind, minutes) {
         if (!config?.services) return;
         const text = kind === 'down' ? memoryDownText(minutes) : memoryUpText(minutes);
         const token = process.env.QQBOT_ONEBOT_TOKEN ?? '';
-        const result = await sendAlert({ url: 'ws://127.0.0.1:3001/', token, qq: config.qq, text });
+        const result = await sendAlert({ url: napcatUrl(), token, qq: config.qq, text });
         say(result.ok ? `hindsight：已通过她的 QQ 告诉用户（${kind === 'down' ? '挂了' : '好了'}）` : `hindsight：QQ 通知没发出去（${result.reason}）`);
     } catch (error) {
         say(`hindsight：QQ 通知出错（${error instanceof Error ? error.message : String(error)}）`);
@@ -127,7 +129,7 @@ let backupAlertedDay = '';
 async function checkBackupHealth() {
     const now = new Date();
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const problem = backupHealth(backupEntries(join(root, 'runtime', 'backups')), today);
+    const problem = backupHealth(backupEntries(join(root, 'runtime', 'backups')), today, OPS.backupStaleDays);
     if (!problem || backupAlertedDay === today) return;
     backupAlertedDay = today;
     const what = problem.reason === 'none' ? '一份完整的备份都没有'
@@ -138,7 +140,7 @@ async function checkBackupHealth() {
         const { readAlertConfig, sendAlert, OPS_NOTICE_PREFIX } = await import('../packages/bot/src/ops/alert-qq.ts');
         const config = readAlertConfig(ALERT_FILE);
         if (!config?.services) return;
-        const result = await sendAlert({ url: 'ws://127.0.0.1:3001/', token: process.env.QQBOT_ONEBOT_TOKEN ?? '', qq: config.qq, text: `${OPS_NOTICE_PREFIX}备份有问题：${what}。她的记忆和聊天记录现在只有线上这一份，请看一下 runtime/backups 和守护日志。` });
+        const result = await sendAlert({ url: napcatUrl(), token: process.env.QQBOT_ONEBOT_TOKEN ?? '', qq: config.qq, text: `${OPS_NOTICE_PREFIX}备份有问题：${what}。她的记忆和聊天记录现在只有线上这一份，请看一下 runtime/backups 和守护日志。` });
         say(result.ok ? '备份：已通过她的 QQ 告诉用户' : `备份：QQ 通知没发出去（${result.reason}）`);
     } catch (error) {
         say(`备份：QQ 通知出错（${error instanceof Error ? error.message : String(error)}）`);
@@ -204,8 +206,8 @@ function startControlPlane(hindsightPort) {
     // 拉起不等于在听：20 秒后再看一眼端口，照实写
     setTimeout(() => {
         void tcpOpen('127.0.0.1', CONTROL_PLANE_PORT, 1500).then(up => say(up
-            ? '记忆控制台：起来了（http://127.0.0.1:9999，只本机能开）'
-            : '记忆控制台：拉了，但 20 秒后 9999 还没在听（5 分钟后再试）'));
+            ? `记忆控制台：起来了（http://127.0.0.1:${CONTROL_PLANE_PORT}，只本机能开）`
+            : `记忆控制台：拉了，但 20 秒后 ${CONTROL_PLANE_PORT} 还没在听（${OPS.controlPlaneRetryMinutes} 分钟后再试）`));
     }, 20_000).unref();
 }
 
@@ -226,14 +228,16 @@ function kill(pids) {
 }
 
 /** 记忆控制台（Hindsight Control Plane）的端口；它只在 Hindsight 活着的时候才有意义 */
-const CONTROL_PLANE_PORT = 9999;
+const CONTROL_PLANE_PORT = OPS.controlPlanePort;
 let controlPlaneTriedAt = 0;
 
 /** 几点以后做当天的备份（凌晨 3 点：她一般睡了，数据库不忙） */
-const BACKUP_HOUR = 3;
+const BACKUP_HOUR = OPS.backupHour;
 
 /** 记忆服务不通多久才打扰用户（分钟）：短暂重启不吭声 */
-const MEMORY_ALERT_MINUTES = 10;
+const MEMORY_ALERT_MINUTES = OPS.memoryAlertMinutes;
+/** 连着几次检查不正常才拉起，日志里说成一段时长（默认「两分钟」） */
+const RESTART_AFTER = spokenDuration(OPS.restartAfterChecks * EVERY_MS);
 let memoryDownSince = 0;
 let memoryAlerted = false;
 
@@ -241,7 +245,7 @@ const bad = { napcat: 0, hindsight: 0, koishi: 0 };
 const restarts = { napcat: [], hindsight: [], koishi: [] };
 const gaveUp = new Set();
 let napcatUpSince = Date.now();
-const netWatch = createNetWatch({ window: NET_WINDOW, badMin: 7, goodRun: 5, everyMs: EVERY_MS });
+const netWatch = createNetWatch({ window: NET_WINDOW, badMin: OPS.netBadMin, goodRun: OPS.netGoodRun, everyMs: EVERY_MS });
 
 function watchNet(up) {
     const event = netWatch.push(up);
@@ -258,7 +262,7 @@ function allowed(service) {
     const now = Date.now();
     restarts[service] = restarts[service].filter(at => now - at < RESTART_WINDOW_MS);
     if (restarts[service].length >= MAX_RESTARTS) {
-        if (!gaveUp.has(service)) say(`${service}：10 分钟内已经拉了 ${MAX_RESTARTS} 次还不行，停手，等人来看`);
+        if (!gaveUp.has(service)) say(`${service}：${OPS.restartWindowMinutes} 分钟内已经拉了 ${MAX_RESTARTS} 次还不行，停手，等人来看`);
         gaveUp.add(service);
         return false;
     }
@@ -273,7 +277,7 @@ async function check() {
         if (once) throw new Error('无法读取服务进程');
         return say('这次查不了进程（PowerShell 起不来，多半内存不够），下一分钟再查');
     }
-    const napcatUp = await portOpen(3001);
+    const napcatUp = await portOpen(OPS.napcatPort);
     const hindsightUp = await hindsightHealthy();
     const net = localOnly ? undefined : await netUp();
     // 10-30 修：这里原来是 /qqbot\\node_modules\\koishi/，目录改成 qqbot-dsh-control 之后不再匹配——
@@ -294,8 +298,8 @@ async function check() {
     };
     if (once) {
         console.log(JSON.stringify({ ...status, net, koishiProcesses: koishiProcs.length,
-            koishiListening: await portOpen(5140), lastConnection: connection, maintenance: existsSync(MAINTENANCE),
-            ports: { napcat: 3001, hindsight: HINDSIGHT_PORT, koishi: 5140 },
+            koishiListening: await portOpen(OPS.koishiPort), lastConnection: connection, maintenance: existsSync(MAINTENANCE),
+            ports: { napcat: OPS.napcatPort, hindsight: HINDSIGHT_PORT, koishi: OPS.koishiPort },
             watchdog: procs.some(p => p.pid !== process.pid && p.name === 'node.exe' && /services-watchdog\.mjs/i.test(p.cmd) && !/\s--once(?:\s|$)/.test(p.cmd)),
             launchers: { napcat: running('napcat'), hindsight: running('hindsight'), koishi: running('koishi') },
         }));
@@ -340,23 +344,23 @@ async function check() {
     }
     if (existsSync(MAINTENANCE)) return;
 
-    if (bad.napcat >= 2 && !running('napcat') && allowed('napcat')) {
-        say('napcat：3001 端口两分钟没在听，也没有 start-napcat 的窗口，拉起 NapCat');
+    if (bad.napcat >= OPS.restartAfterChecks && !running('napcat') && allowed('napcat')) {
+        say(`napcat：${OPS.napcatPort} 端口${RESTART_AFTER}没在听，也没有 start-napcat 的窗口，拉起 NapCat`);
         openWindow('napcat');
         bad.napcat = 0;
     }
     // 10-30：判断「进程在不在」改成认 python 起的 hindsight_api（原来只认 hindsight-api.exe，永远判成「在」，
     // 今天 16:03 API 被停掉、79 分钟没人拉起就是这么来的）
     const hindsightProcs = procs.filter(p => p.name === 'hindsight-api.exe' || (p.name === 'python.exe' && /hindsight[_-]?api/i.test(p.cmd)));
-    if (bad.hindsight >= 2 && hindsightProcs.length === 0 && !running('hindsight') && allowed('hindsight')) {
-        say('hindsight：/health 两分钟不通，也没有 hindsight_api 进程，拉起 Hindsight（先停掉孤儿守护进程）');
+    if (bad.hindsight >= OPS.restartAfterChecks && hindsightProcs.length === 0 && !running('hindsight') && allowed('hindsight')) {
+        say(`hindsight：/health ${RESTART_AFTER}不通，也没有 hindsight_api 进程，拉起 Hindsight（先停掉孤儿守护进程）`);
         kill(procs.filter(p => p.name === 'node.exe' && /hindsight-watchdog/.test(p.cmd)).map(p => p.pid));
         openWindow('hindsight');
         bad.hindsight = 0;
-    } else if (bad.hindsight >= 6 && hindsightProcs.length && allowed('hindsight')) {
+    } else if (bad.hindsight >= OPS.hindsightStuckChecks && hindsightProcs.length && allowed('hindsight')) {
         // 2026-11-01：进程卡在模型初始化——python 在、端口永远不听。以前只看「进程在不在」，
         // 于是这种「挂着」永远等不到重启，她整晚写不进记忆。连着 6 分钟不通就当它死了。
-        say('hindsight：/health 六分钟不通，但 python 进程还在（卡在初始化），掐掉重拉');
+        say(`hindsight：/health ${spokenDuration(OPS.hindsightStuckChecks * EVERY_MS)}不通，但 python 进程还在（卡在初始化），掐掉重拉`);
         kill(hindsightProcs.map(p => p.pid));
         kill(procs.filter(p => p.name === 'node.exe' && /hindsight-watchdog/.test(p.cmd)).map(p => p.pid));
         openWindow('hindsight');
@@ -367,18 +371,18 @@ async function check() {
     // 结果日志每分钟刷「恢复正常 / 拉了 3 次还不行」（2026-11-03 20:37 发现的）。冷却用 controlPlaneTriedAt。
     if (hindsightUp) {
         const uiUp = await tcpOpen('127.0.0.1', CONTROL_PLANE_PORT, 1500);
-        if (!uiUp && Date.now() - controlPlaneTriedAt > 5 * 60_000) {
+        if (!uiUp && Date.now() - controlPlaneTriedAt > OPS.controlPlaneRetryMinutes * 60_000) {
             controlPlaneTriedAt = Date.now();
             startControlPlane(HINDSIGHT_PORT);
         }
     }
-    if (bad.koishi >= 2 && (koishiProcs.length || !running('koishi')) && allowed('koishi')) {
+    if (bad.koishi >= OPS.restartAfterChecks && (koishiProcs.length || !running('koishi')) && allowed('koishi')) {
         if (koishiProcs.length) {
-            say(`koishi：NapCat 好了 3 分钟以上，Koishi 最后一次连接还是断开（${connection?.at}），停掉 Koishi 再拉起`);
+            say(`koishi：NapCat 好了 ${OPS.koishiStaleMinutes} 分钟以上，Koishi 最后一次连接还是断开（${connection?.at}），停掉 Koishi 再拉起`);
             kill(koishiProcs.filter(p => /bin\.js/.test(p.cmd)).map(p => p.pid));
             kill(koishiProcs.map(p => p.pid));
         } else {
-            say('koishi：两分钟没有 Koishi 进程，拉起 Koishi');
+            say(`koishi：${RESTART_AFTER}没有 Koishi 进程，拉起 Koishi`);
         }
         openWindow('koishi');
         bad.koishi = 0;
@@ -386,9 +390,12 @@ async function check() {
 }
 
 if (once) {
+    // --once 的 stdout 是给面板解析的 JSON，参数表的问题只写 stderr
+    if (OPS_PARAMS_RESULT.issue) console.error(opsParamsLogLine(OPS_PARAMS_RESULT));
     await check();
 } else {
-    say(`服务守护：每 ${EVERY_MS / 1000} 秒查一次 NapCat（3001）、Hindsight（/health）、Koishi、外网（${NET_HOST}）；有 ${MAINTENANCE} 时不动手`);
+    say(`服务守护：每 ${EVERY_MS / 1000} 秒查一次 NapCat（${OPS.napcatPort}）、Hindsight（/health）、Koishi、外网（${NET_HOST}）；有 ${MAINTENANCE} 时不动手`);
+    say(opsParamsLogLine(OPS_PARAMS_RESULT));
     await check();
     setInterval(() => void check().catch(error => say(`这次检查出错：${error instanceof Error ? error.message : String(error)}`)), EVERY_MS);
 }
