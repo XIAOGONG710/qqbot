@@ -20,6 +20,25 @@ const vec = (o = {}) => ({
   acid: o.acid ?? 0,
 });
 const cloneVec = (v) => ({ ...v });
+const SEEN_CHUNK = 64;
+const seenFind = (s, id) => {
+  for (const c of s.chunks) {
+    if (Object.prototype.hasOwnProperty.call(c, id)) return { found: true, canon: c[id] };
+  }
+  return { found: false };
+};
+const seenAdd = (s, id, canon) => {
+  const chunks = s.chunks.slice();
+  const last = chunks[chunks.length - 1];
+  if (last && (last._n ?? 0) < SEEN_CHUNK) {
+    const copy = { ...last, [id]: canon };
+    copy._n = (last._n ?? 0) + 1;
+    chunks[chunks.length - 1] = copy;
+  } else {
+    chunks.push({ [id]: canon, _n: 1 });
+  }
+  return { chunks };
+};
 // 浅拷贝：逐层拷数值与子账，seen/applied 只拷引用层（事件已是字符串摘要），
 // 避免 JSON 全量深拷贝在全天循环里平方级增长。
 const clone = (s) => ({
@@ -32,8 +51,9 @@ const clone = (s) => ({
     defecate: cloneVec(s.external.defecate), insensible: cloneVec(s.external.insensible),
   },
   sources: { ...s.sources },
-  seen: { ...s.seen },
-  applied: [...s.applied],
+  // seen/applied 只在 validate 通过后才写入；失败前不碰，因此可以共享引用，避免每笔事件复制几千键。
+  seen: s.seen,
+  applied: s.applied,
 });
 const stable = (x) => {
   if (x === null || typeof x !== 'object') return JSON.stringify(x);
@@ -53,7 +73,7 @@ export const near = (a, b, msg) =>
 
 export function initial() {
   return {
-    seen: {}, // id -> 事件规范化串，用于去重与冲突检测
+    seen: { chunks: [] }, // 分块 id -> 规范化串，clone 共享引用、写入只复制最后一块
     gi: { water: 0, salt: 0, nitrogen: 0 },
     tissue: vec(), // 组织保留氮：氮的新出口，只由 tissueRetain 事件移入
     available: {
@@ -128,8 +148,9 @@ export function validate(s) {
 export function applyEvent(state, event) {
   assert.ok(event && typeof event.id === 'string' && event.id.length > 0, '事件必须有稳定 id');
   const canon = stable(event);
-  if (Object.prototype.hasOwnProperty.call(state.seen, event.id)) {
-    if (state.seen[event.id] !== canon) {
+  const hit = seenFind(state.seen, event.id);
+  if (hit.found) {
+    if (hit.canon !== canon) {
       throw new Error(`内容冲突：事件 ${event.id} 用同一 id 投递了不同内容`);
     }
     return state; // 幂等：同一笔事件重投，无操作
@@ -260,7 +281,7 @@ export function applyEvent(state, event) {
   }
 
   validate(next); // 全过才提交
-  next.seen[event.id] = canon;
+  next.seen = seenAdd(state.seen, event.id, canon);
   next.applied.push(event.id);
   return next;
 }
