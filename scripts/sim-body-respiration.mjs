@@ -35,6 +35,102 @@ const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}
 const sum = (rows, k) => rows.reduce((s, r) => s + r[k], 0);
 
 // ===========================================================================
+// 实现：纯函数，按秒推进；肺交换/输送/组织耗用三段分开，缓冲与气体各走各账
+// ===========================================================================
+function kidneyOnce() {
+  const ev = { id: 'netacid-resp', kind: 'netAcid', at: 't=80', acid: 0.5, newBuffer: 0.5 };
+  const once = applyRenal(runRenal([]), ev);
+  const replay = applyRenal(once, ev);
+  const voided = applyRenal(once, { id: 'void-resp', kind: 'void', at: 't=80', fraction: 1 });
+  return { once, replay, voided, buffer: once.sources.buffer };
+}
+
+export function simulate({
+  ambient = 'fresh', profile = 'rest', acidAt = null,
+  compensateAcid = false, kidney = false, duration = 90, circulation = null,
+  from = null, walkingOf = null,
+} = {}) {
+  const amb = P.AMBIENT[ambient];
+  const piO2 = P.PI_O2 * (amb.o2 / P.O2_FRAC_REF);
+  const kidneyBuffer = kidney ? kidneyOnce().buffer : 0;
+  let o2 = from ? from.o2 : 100;
+  let co2 = from ? from.co2 : 100;
+  let buffer = from ? from.buffer : P.BUFFER0;
+  let tidal = from ? from.tidal : P.SIT.tidal;
+  let freq = from ? from.freq : P.SIT.freq;
+  let acidDone = from ? from.acidDone : false;
+  const rows = [];
+  const t0 = from ? from.t : 0;
+
+  for (let t = t0 + 1; t <= duration; t++) {
+    const flow = circulation?.[t - 1];
+    if (circulation) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
+    const walking = walkingOf ? walkingOf(t)
+      : flow ? flow.activity > 0 : profile === 'walk' && t > P.WALK_FROM && t <= P.WALK_TO;
+    let target = walking ? P.WALK : P.SIT;
+    if (acidAt !== null && compensateAcid && t > acidAt && t <= acidAt + P.MET_WINDOW) {
+      target = { tidal: P.COMP.tidal, freq: P.COMP.freq, demand: P.SIT.demand, supply: P.SIT.supply };
+    }
+    tidal += (target.tidal - tidal) / P.TAU_TIDAL;
+    freq += (target.freq - freq) / P.TAU_FREQ;
+    const VA = Math.max(0, tidal - P.DEAD_SPACE) * freq; // mL/min
+    const VA_L = VA / 1000;
+    const pao2 = P.O2_SCALE * o2, paco2 = P.CO2_SCALE * co2;
+    const spo2 = pao2 >= 95 ? 98 : clamp(98 - (95 - pao2) * 0.5, 0, 98);
+
+    // 同一时刻：库存取步初，流量由步初库存算
+    const co2Removal = Math.max(0, P.VENT_GAIN * VA_L * (paco2 - amb.co2));
+    const o2Uptake = Math.max(0, P.VENT_GAIN * VA_L * (piO2 - pao2));
+    // 联验用实际各区血流与本步血氧；输氧上限和组织的实际耗氧分开。
+    const oxygenPerMl = (1.34 * 130 * spo2 / 100 + 0.03 * pao2) / 1000;
+    const muscleDelivery = flow ? flow.muscleFlow * oxygenPerMl : target.supply;
+    const o2Delivered = flow ? flow.total * oxygenPerMl : target.supply;
+    const muscleDemand = flow ? 75 + 675 * flow.activity : target.demand;
+    const otherDemand = flow ? 175 : 0;
+    const tissueO2Use = Math.min(muscleDemand, muscleDelivery)
+      + Math.min(otherDemand, o2Delivered - muscleDelivery);
+    const tissueCO2Prod = P.RQ * tissueO2Use;
+
+    // 缓冲账：与气体账互不写对方
+    const bufferBefore = buffer;
+    let acidEvt = 0, metEvt = 0, kidneyEvt = 0;
+    if (acidAt !== null && !acidDone && t >= acidAt) {
+      buffer -= P.ACID_LOAD; acidEvt = P.ACID_LOAD; acidDone = true;
+    }
+    if (acidAt !== null && t > acidAt + P.MET_WINDOW && t <= acidAt + 2 * P.MET_WINDOW) {
+      metEvt = P.MET_TOTAL / P.MET_WINDOW; buffer += metEvt;
+    }
+    if (acidAt !== null && t === acidAt + 2 * P.MET_WINDOW && kidney) {
+      kidneyEvt = kidneyBuffer; buffer += kidneyEvt;
+    }
+
+    const pH = P.HH_BASE + Math.log10(buffer / (P.HH_K * paco2)); // 只算不回灌
+    const effortNorm = clamp((VA_L - P.VA_BASE) / (P.VA_MAX - P.VA_BASE), 0, 1);
+    const co2Norm = clamp((paco2 - 40) / 20, 0, 1);
+    const acidNorm = clamp((P.BUFFER0 - buffer) / 4, 0, 1); // 代谢酸，不看 pH
+    const breathlessness = 100 * clamp(0.5 * effortNorm + 0.3 * co2Norm + 0.2 * acidNorm, 0, 1);
+
+    const o2Before = o2, co2Before = co2;
+    o2 = o2Before + (o2Uptake - tissueO2Use) * P.DT / 60;
+    co2 = co2Before + (tissueCO2Prod - co2Removal) * P.DT / 60;
+    const o2After = o2, co2After = co2, bufferAfter = buffer;
+
+    rows.push({
+      t, ambient, profile, tidal, freq, VA, VA_L,
+      o2Before, o2After, co2Before, co2After, pao2, paco2,
+      o2Uptake, co2Removal, o2Delivered, muscleDelivery, tissueO2Use, tissueCO2Prod,
+      bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt,
+      pH, spo2, effortNorm, co2Norm, acidNorm, breathlessness,
+    });
+  }
+  return {
+    rows, piO2,
+    state: { t: duration, o2, co2, buffer, tidal, freq, acidDone },
+  };
+}
+
+if (import.meta.main) {
+// ===========================================================================
 // 红灯：断言先于实现写好（simulate / kidneyOnce 为函数声明，可提前调用）
 // ===========================================================================
 const main = simulate({ ambient: 'stuffy', profile: 'walk' });
@@ -150,91 +246,6 @@ nearRenal(kidney.voided.external.void.acid, 0.5, '酸随确认排尿出全身');
 console.log('[测试9] 肾净排酸复用 + 只记一次：通过');
 
 // ===========================================================================
-// 实现：纯函数，按秒推进；肺交换/输送/组织耗用三段分开，缓冲与气体各走各账
-// ===========================================================================
-function kidneyOnce() {
-  const ev = { id: 'netacid-resp', kind: 'netAcid', at: 't=80', acid: 0.5, newBuffer: 0.5 };
-  const once = applyRenal(runRenal([]), ev);
-  const replay = applyRenal(once, ev);
-  const voided = applyRenal(once, { id: 'void-resp', kind: 'void', at: 't=80', fraction: 1 });
-  return { once, replay, voided, buffer: once.sources.buffer };
-}
-
-function simulate({
-  ambient = 'fresh', profile = 'rest', acidAt = null,
-  compensateAcid = false, kidney = false, duration = 90, circulation = null,
-} = {}) {
-  const amb = P.AMBIENT[ambient];
-  const piO2 = P.PI_O2 * (amb.o2 / P.O2_FRAC_REF);
-  const kidneyBuffer = kidney ? kidneyOnce().buffer : 0;
-  let o2 = 100, co2 = 100, buffer = P.BUFFER0;
-  let tidal = P.SIT.tidal, freq = P.SIT.freq, acidDone = false;
-  const rows = [];
-
-  for (let t = 1; t <= duration; t++) {
-    const flow = circulation?.[t - 1];
-    if (circulation) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
-    const walking = flow ? flow.activity > 0 : profile === 'walk' && t > P.WALK_FROM && t <= P.WALK_TO;
-    let target = walking ? P.WALK : P.SIT;
-    if (acidAt !== null && compensateAcid && t > acidAt && t <= acidAt + P.MET_WINDOW) {
-      target = { tidal: P.COMP.tidal, freq: P.COMP.freq, demand: P.SIT.demand, supply: P.SIT.supply };
-    }
-    tidal += (target.tidal - tidal) / P.TAU_TIDAL;
-    freq += (target.freq - freq) / P.TAU_FREQ;
-    const VA = Math.max(0, tidal - P.DEAD_SPACE) * freq; // mL/min
-    const VA_L = VA / 1000;
-    const pao2 = P.O2_SCALE * o2, paco2 = P.CO2_SCALE * co2;
-    const spo2 = pao2 >= 95 ? 98 : clamp(98 - (95 - pao2) * 0.5, 0, 98);
-
-    // 同一时刻：库存取步初，流量由步初库存算
-    const co2Removal = Math.max(0, P.VENT_GAIN * VA_L * (paco2 - amb.co2));
-    const o2Uptake = Math.max(0, P.VENT_GAIN * VA_L * (piO2 - pao2));
-    // 联验用实际各区血流与本步血氧；输氧上限和组织的实际耗氧分开。
-    const oxygenPerMl = (1.34 * 130 * spo2 / 100 + 0.03 * pao2) / 1000;
-    const muscleDelivery = flow ? flow.muscleFlow * oxygenPerMl : target.supply;
-    const o2Delivered = flow ? flow.total * oxygenPerMl : target.supply;
-    const muscleDemand = flow ? 75 + 675 * flow.activity : target.demand;
-    const otherDemand = flow ? 175 : 0;
-    const tissueO2Use = Math.min(muscleDemand, muscleDelivery)
-      + Math.min(otherDemand, o2Delivered - muscleDelivery);
-    const tissueCO2Prod = P.RQ * tissueO2Use;
-
-    // 缓冲账：与气体账互不写对方
-    const bufferBefore = buffer;
-    let acidEvt = 0, metEvt = 0, kidneyEvt = 0;
-    if (acidAt !== null && !acidDone && t >= acidAt) {
-      buffer -= P.ACID_LOAD; acidEvt = P.ACID_LOAD; acidDone = true;
-    }
-    if (acidAt !== null && t > acidAt + P.MET_WINDOW && t <= acidAt + 2 * P.MET_WINDOW) {
-      metEvt = P.MET_TOTAL / P.MET_WINDOW; buffer += metEvt;
-    }
-    if (acidAt !== null && t === acidAt + 2 * P.MET_WINDOW && kidney) {
-      kidneyEvt = kidneyBuffer; buffer += kidneyEvt;
-    }
-
-    const pH = P.HH_BASE + Math.log10(buffer / (P.HH_K * paco2)); // 只算不回灌
-    const effortNorm = clamp((VA_L - P.VA_BASE) / (P.VA_MAX - P.VA_BASE), 0, 1);
-    const co2Norm = clamp((paco2 - 40) / 20, 0, 1);
-    const acidNorm = clamp((P.BUFFER0 - buffer) / 4, 0, 1); // 代谢酸，不看 pH
-    const breathlessness = 100 * clamp(0.5 * effortNorm + 0.3 * co2Norm + 0.2 * acidNorm, 0, 1);
-
-    const o2Before = o2, co2Before = co2;
-    o2 = o2Before + (o2Uptake - tissueO2Use) * P.DT / 60;
-    co2 = co2Before + (tissueCO2Prod - co2Removal) * P.DT / 60;
-    const o2After = o2, co2After = co2, bufferAfter = buffer;
-
-    rows.push({
-      t, ambient, profile, tidal, freq, VA, VA_L,
-      o2Before, o2After, co2Before, co2After, pao2, paco2,
-      o2Uptake, co2Removal, o2Delivered, muscleDelivery, tissueO2Use, tissueCO2Prod,
-      bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt,
-      pH, spo2, effortNorm, co2Norm, acidNorm, breathlessness,
-    });
-  }
-  return { rows, piO2 };
-}
-
-// ===========================================================================
 // 输出：真运行读数（由逐秒状态算出，不是写死的曲线）
 // ===========================================================================
 console.log('\n--- 主场：闷教室静坐 → t=21 走动 → t=51 坐下（按秒）---');
@@ -279,3 +290,4 @@ assert.ok(linked.rows[54].tissueO2Use > mismatched.rows[54].tissueO2Use, '固定
 assert.ok(linked.rows[54].tissueO2Use > linked.rows.at(-1).tissueO2Use, '坐下后耗氧回落');
 console.log(`循环联验：t=55 实得肌血流 ${heart[54].muscleFlow.toFixed(0)} mL/min，组织耗氧 ${linked.rows[54].tissueO2Use.toFixed(0)} vs 限制供血 ${mismatched.rows[54].tissueO2Use.toFixed(0)} mL/min`);
 console.log('所有系数与读数为合成设计示例。');
+}

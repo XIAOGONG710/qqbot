@@ -23,6 +23,120 @@ const P = Object.freeze({
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
 
+// ===========================================================================
+// 实现：纯函数，按秒推进；双热池 + 水账 + 动作账各自守恒
+// ===========================================================================
+export function emptyLedger() {
+  return { seen: [], displacement: 0, effortTotal: 0, duplicate: false };
+}
+
+export function applyMove(ledger, ev) {
+  if (ledger.seen.includes(ev.id)) return { ...ledger, duplicate: true };
+  const capable = ev.feasible === false ? 0 : clamp(ev.cap, 0, 1);
+  const dist = clamp(ev.requested * capable, 0, ev.requested);
+  const effort = (ev.effort ?? 0) * capable;
+  return {
+    seen: [...ledger.seen, ev.id],
+    displacement: ledger.displacement + dist,
+    effortTotal: ledger.effortTotal + effort,
+    duplicate: false,
+  };
+}
+
+export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, from = null } = {}) {
+  const vent = (ph) => (ventilation === null ? (ph.wind ?? false) : ventilation);
+  let core = from ? from.core : P.T_CORE0 * P.C_CORE;
+  let skin = from ? from.skin : P.T_SKIN0 * P.C_SKIN;
+  let waterBody = from ? from.waterBody : P.WATER0;
+  let waterSkin = from ? from.waterSkin : 0;
+  let fuel = from ? from.fuel : initialFuel;
+  let shivering = from ? from.shivering : false;
+  let fatigue = from ? from.fatigue : 0;
+  let led = from ? from.led : emptyLedger();
+  let evapTotal = from ? from.evapTotal : 0;
+  let dripTotal = from ? from.dripTotal : 0;
+  let secTotal = from ? from.secTotal : 0;
+  let evapHeatTotal = from ? from.evapHeatTotal : 0;
+  const rows = [];
+  const end = phases.at(-1).to;
+  const t0 = from ? from.t : 0;
+
+  for (let t = t0 + 1; t <= end; t++) {
+    const ph = phases.find((p) => t >= p.from && t <= p.to);
+    const effort = ph.effort;
+    const wind = vent(ph), clothing = ph.clothing ?? false, humid = ph.humid ?? false;
+    const coreBefore = core, skinBefore = skin, waterBodyBefore = waterBody, waterSkinBefore = waterSkin, fuelBefore = fuel;
+    const Tcore = core / P.C_CORE, Tskin = skin / P.C_SKIN;
+
+    // 发抖滞回：低于 SHIVER_ON 开，高于 SHIVER_OFF 才关（看状态，不单步归位）
+    if (!shivering && Tskin < P.SHIVER_ON) shivering = true;
+    if (shivering && Tskin > P.SHIVER_OFF) shivering = false;
+
+    // 动作账：按 id 幂等；位移与产热只按实际完成努力出账，残余热/疲劳限幅
+    const shiverUse = shivering ? Math.min(P.SHIVER_FUEL, fuel) : 0;
+    const thermalCap = clamp(1 - fatigue, 0, 1) * clamp((P.HEAT_LIMIT - Tcore) / P.HEAT_MARGIN, 0, 1);
+    const fuelCap = effort > 0 ? (fuel - shiverUse) / (P.FUEL_ACT * effort) : 1;
+    const cap = ph.noGo ? 0 : Math.min(thermalCap, fuelCap);
+    const d0 = led.displacement, e0 = led.effortTotal;
+    if (effort > 0) {
+      led = applyMove(led, {
+        id: `move-t${t}`, effort, requested: effort * P.STEP, cap, feasible: true,
+      });
+    }
+    const dist = led.displacement - d0;
+    const actualEffort = led.effortTotal - e0;
+    fatigue = clamp(fatigue + (actualEffort > 0 ? P.FATIGUE_UP * actualEffort : -P.FATIGUE_DOWN), 0, 1);
+
+    // 代谢产热只进核心一次；发抖真耗 fuel 并向核心产热
+    const shiverHeat = P.SHIVER_HEAT * shiverUse / P.SHIVER_FUEL;
+    const met = P.ACT_HEAT * actualEffort + shiverHeat;
+    core += met;
+    fuel -= shiverUse + P.FUEL_ACT * actualEffort;
+
+    // 内部输热：同一笔 q 在核心减、皮肤加；冷皮肤抑制皮肤血流
+    const cond = P.BLOOD_COND * (Tskin < P.SHIVER_ON ? P.COLD_VASO : 1);
+    const q = cond * (Tcore - Tskin);
+    core -= q; skin += q;
+
+    // 环境对流：温/风/衣着决定热流（正=入皮肤）
+    const conv = P.CONV * (wind ? P.WIND_MULT : 1) * (clothing ? P.CLOTH_MULT : 1) * (ph.env - Tskin);
+    skin += conv;
+
+    // 汗液两段：分泌 body→skin；蒸发/滴落 skin→环境（湿/风/衣着决定蒸发）
+    const sweatDemand = Math.max(0, (Tcore - P.SWEAT_CORE0) * P.SWEAT_GAIN) + P.SWEAT_EFFORT * actualEffort;
+    const sec = Math.min(waterBody, sweatDemand);
+    waterBody -= sec; waterSkin += sec; secTotal += sec;
+    const evapCap = P.EVAP_BASE * (wind ? P.EVAP_WIND_MULT : 1) * (humid ? P.EVAP_HUMID_MULT : 1) * (clothing ? P.EVAP_CLOTH_MULT : 1);
+    const evap = Math.min(waterSkin, evapCap);
+    waterSkin -= evap; evapTotal += evap;
+    const evapHeat = P.LATENT * evap;
+    skin -= evapHeat; evapHeatTotal += evapHeat;
+    const drip = Math.max(0, waterSkin - P.SKIN_WATER_CAP);
+    waterSkin -= drip; dripTotal += drip;
+
+    rows.push({
+      t, effort, wind, clothing, humid, requested: effort * P.STEP, dist,
+      shivering, shiverHeat, fuelBefore, fuelAfter: fuel, fuel, Tcore, Tskin, cond, q,
+      coreBefore, coreAfter: core, skinBefore, skinAfter: skin,
+      met, conv, evapHeat,
+      sec, evap, drip, waterBodyBefore, waterBodyAfter: waterBody,
+      waterSkinBefore, waterSkinAfter: waterSkin,
+      secTotal, evapTotal, dripTotal, evapHeatTotal,
+      displacement: led.displacement, cap, fatigue,
+    });
+  }
+  return {
+    rows,
+    state: {
+      t: end, core, skin, waterBody, waterSkin, fuel, shivering, fatigue, led,
+      evapTotal, dripTotal, secTotal, evapHeatTotal,
+    },
+  };
+}
+
+// ===========================================================================
+// 场景：冷/热两条链 + 对照
+// ===========================================================================
 const COLD = [
   { from: 1, to: 30, env: -5, wind: true, clothing: false, humid: false, effort: P.WALK },
   { from: 31, to: 90, env: 30, wind: false, clothing: true, humid: false, effort: 0 },
@@ -35,6 +149,7 @@ const HOT = [
 // 对照：同样三段（1..40 爬 / 41..70 休 / 71..100 再试），只把环境温度降到 18
 const COOL = HOT.map((p) => ({ ...p, env: 18 }));
 
+if (import.meta.main) {
 // ===========================================================================
 // 红灯：先写断言（simulate / applyMove / emptyLedger 为函数声明，可提前调用）
 // ===========================================================================
@@ -134,103 +249,6 @@ assert.ok(noFuel.rows.every((row) => row.met === 0 && row.dist === 0),
   '燃料耗尽时没有动作产热、发抖产热或位移');
 
 // ===========================================================================
-// 实现：纯函数，按秒推进；双热池 + 水账 + 动作账各自守恒
-// ===========================================================================
-function emptyLedger() {
-  return { seen: [], displacement: 0, effortTotal: 0, duplicate: false };
-}
-
-function applyMove(ledger, ev) {
-  if (ledger.seen.includes(ev.id)) return { ...ledger, duplicate: true };
-  const capable = ev.feasible === false ? 0 : clamp(ev.cap, 0, 1);
-  const dist = clamp(ev.requested * capable, 0, ev.requested);
-  const effort = (ev.effort ?? 0) * capable;
-  return {
-    seen: [...ledger.seen, ev.id],
-    displacement: ledger.displacement + dist,
-    effortTotal: ledger.effortTotal + effort,
-    duplicate: false,
-  };
-}
-
-function simulate({ phases, ventilation = null, initialFuel = P.FUEL0 } = {}) {
-  const vent = (ph) => (ventilation === null ? (ph.wind ?? false) : ventilation);
-  let core = P.T_CORE0 * P.C_CORE, skin = P.T_SKIN0 * P.C_SKIN;
-  let waterBody = P.WATER0, waterSkin = 0, fuel = initialFuel;
-  let shivering = false, fatigue = 0;
-  let led = emptyLedger();
-  let evapTotal = 0, dripTotal = 0, secTotal = 0, evapHeatTotal = 0;
-  const rows = [];
-  const end = phases.at(-1).to;
-
-  for (let t = 1; t <= end; t++) {
-    const ph = phases.find((p) => t >= p.from && t <= p.to);
-    const effort = ph.effort;
-    const wind = vent(ph), clothing = ph.clothing ?? false, humid = ph.humid ?? false;
-    const coreBefore = core, skinBefore = skin, waterBodyBefore = waterBody, waterSkinBefore = waterSkin, fuelBefore = fuel;
-    const Tcore = core / P.C_CORE, Tskin = skin / P.C_SKIN;
-
-    // 发抖滞回：低于 SHIVER_ON 开，高于 SHIVER_OFF 才关（看状态，不单步归位）
-    if (!shivering && Tskin < P.SHIVER_ON) shivering = true;
-    if (shivering && Tskin > P.SHIVER_OFF) shivering = false;
-
-    // 动作账：按 id 幂等；位移与产热只按实际完成努力出账，残余热/疲劳限幅
-    const shiverUse = shivering ? Math.min(P.SHIVER_FUEL, fuel) : 0;
-    const thermalCap = clamp(1 - fatigue, 0, 1) * clamp((P.HEAT_LIMIT - Tcore) / P.HEAT_MARGIN, 0, 1);
-    const fuelCap = effort > 0 ? (fuel - shiverUse) / (P.FUEL_ACT * effort) : 1;
-    const cap = ph.noGo ? 0 : Math.min(thermalCap, fuelCap);
-    const d0 = led.displacement, e0 = led.effortTotal;
-    if (effort > 0) {
-      led = applyMove(led, {
-        id: `move-t${t}`, effort, requested: effort * P.STEP, cap, feasible: true,
-      });
-    }
-    const dist = led.displacement - d0;
-    const actualEffort = led.effortTotal - e0;
-    fatigue = clamp(fatigue + (actualEffort > 0 ? P.FATIGUE_UP * actualEffort : -P.FATIGUE_DOWN), 0, 1);
-
-    // 代谢产热只进核心一次；发抖真耗 fuel 并向核心产热
-    const shiverHeat = P.SHIVER_HEAT * shiverUse / P.SHIVER_FUEL;
-    const met = P.ACT_HEAT * actualEffort + shiverHeat;
-    core += met;
-    fuel -= shiverUse + P.FUEL_ACT * actualEffort;
-
-    // 内部输热：同一笔 q 在核心减、皮肤加；冷皮肤抑制皮肤血流
-    const cond = P.BLOOD_COND * (Tskin < P.SHIVER_ON ? P.COLD_VASO : 1);
-    const q = cond * (Tcore - Tskin);
-    core -= q; skin += q;
-
-    // 环境对流：温/风/衣着决定热流（正=入皮肤）
-    const conv = P.CONV * (wind ? P.WIND_MULT : 1) * (clothing ? P.CLOTH_MULT : 1) * (ph.env - Tskin);
-    skin += conv;
-
-    // 汗液两段：分泌 body→skin；蒸发/滴落 skin→环境（湿/风/衣着决定蒸发）
-    const sweatDemand = Math.max(0, (Tcore - P.SWEAT_CORE0) * P.SWEAT_GAIN) + P.SWEAT_EFFORT * actualEffort;
-    const sec = Math.min(waterBody, sweatDemand);
-    waterBody -= sec; waterSkin += sec; secTotal += sec;
-    const evapCap = P.EVAP_BASE * (wind ? P.EVAP_WIND_MULT : 1) * (humid ? P.EVAP_HUMID_MULT : 1) * (clothing ? P.EVAP_CLOTH_MULT : 1);
-    const evap = Math.min(waterSkin, evapCap);
-    waterSkin -= evap; evapTotal += evap;
-    const evapHeat = P.LATENT * evap;
-    skin -= evapHeat; evapHeatTotal += evapHeat;
-    const drip = Math.max(0, waterSkin - P.SKIN_WATER_CAP);
-    waterSkin -= drip; dripTotal += drip;
-
-    rows.push({
-      t, effort, wind, clothing, humid, requested: effort * P.STEP, dist,
-      shivering, shiverHeat, fuelBefore, fuelAfter: fuel, fuel, Tcore, Tskin, cond, q,
-      coreBefore, coreAfter: core, skinBefore, skinAfter: skin,
-      met, conv, evapHeat,
-      sec, evap, drip, waterBodyBefore, waterBodyAfter: waterBody,
-      waterSkinBefore, waterSkinAfter: waterSkin,
-      secTotal, evapTotal, dripTotal, evapHeatTotal,
-      displacement: led.displacement, cap, fatigue,
-    });
-  }
-  return { rows };
-}
-
-// ===========================================================================
 // 输出：真运行读数（由逐秒状态算出，不是写死的曲线）
 // ===========================================================================
 console.log('\n--- 冷链：冷风走 t=1..30 → 进屋坐 t=31..90（按秒）---');
@@ -258,3 +276,4 @@ console.log(`冷链：冷末皮肤 ${cold.rows[29].Tskin.toFixed(2)}°C，进屋
 console.log(`通风：蒸发 ${sumEvap(hotVent).toFixed(1)} vs 不通风 ${sumEvap(hot).toFixed(1)}；核心末 ${hotVent.rows.at(-1).Tcore.toFixed(2)} vs ${hot.rows.at(-1).Tcore.toFixed(2)}°C`);
 console.log(`限幅：凉环境位移 ${cool.rows.at(-1).displacement.toFixed(1)} vs 闷热 ${hot.rows.at(-1).displacement.toFixed(1)}；强制不可执行位移 ${hotBlocked.rows.at(-1).displacement.toFixed(1)}`);
 console.log('所有系数与读数为合成设计示例，无运行时/临床含义。');
+}

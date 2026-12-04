@@ -47,25 +47,34 @@ function postureAt(t) {
 // ===========================================================================
 // 红灯：断言先于实现写好（simulate 为函数声明，可提前调用）
 // ===========================================================================
-export function simulate({ compensation = true, tinyDip = false } = {}) {
-  let central = P.CENTRAL0;
-  let drive = 0, lowSec = 0, goodSec = 0, dizzy = false;
+export function simulate({
+  compensation = true, tinyDip = false,
+  from = null, until = DURATION,
+  activityOf = activityAt, postureOf = postureAt,
+  standAt = STAND_AT, sitAt = SIT_AT,
+} = {}) {
+  let central = from ? from.central : P.CENTRAL0;
+  let drive = from ? from.drive : 0;
+  let lowSec = from ? from.lowSec : 0;
+  let goodSec = from ? from.goodSec : 0;
+  let dizzy = from ? from.dizzy : false;
   const rows = [];
+  const t0 = from ? from.t : 0;
 
-  for (let t = 1; t <= DURATION; t++) {
-    const activity = activityAt(t);
-    const posture = postureAt(t);
+  for (let t = t0 + 1; t <= until; t++) {
+    const activity = activityOf(t);
+    const posture = postureOf(t);
     let peripheral = P.TOTAL - central;
 
     // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
-    if (t === STAND_AT) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
-    if (t > STAND_AT) {
-      const sitting = t >= SIT_AT;
+    if (t === standAt) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
+    if (t > standAt) {
+      const sitting = t >= sitAt;
       const target = tinyDip || sitting ? P.CENTRAL0
         : P.CENTRAL0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);
       const tau = tinyDip ? P.TAU_TINY : sitting ? P.TAU_SIT : P.TAU_STAND;
       let d = (target - central) / tau;
-      if (t <= WALK_END && !tinyDip) d += P.MUSCLE_PUMP * activity;
+      if (!tinyDip && activity > 0) d += P.MUSCLE_PUMP * activity;
       central += d;
     }
     peripheral = P.TOTAL - central;
@@ -108,7 +117,7 @@ export function simulate({ compensation = true, tinyDip = false } = {}) {
       spo2: P.SPO2, low, dizzy,
     });
   }
-  return { rows };
+  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy } };
 }
 
 
