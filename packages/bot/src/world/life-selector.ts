@@ -13,6 +13,10 @@ import { DESKTOP_SUBJECT } from '../life/desktop-conflict.ts';
 import type { BodyNow } from '../life/body.ts';
 import { dayPlan, type Plans } from '../life/day-plan.ts';
 import { FLEXIBLE_KEYS, flexibleMinutes, LIFE_PARAMS, lifeParamsLine, type FlexibleKind } from '../life/life-params.ts';
+import {
+    addOption, judgeLifeChoice, LIFE_CHOICE_HORIZON_MS, lifeChoiceLedger, lifeChoiceOn, optionLabel, recordedPick,
+    type FreeDecision, type LifeChoiceAsk, type LifeChoiceLedger, type LifeChoiceRecord, type LifeOption,
+} from '../life/life-choice.ts';
 import type { ReadingBook } from '../life/her-days.ts';
 import { bookProgressAt, readingActivities } from '../life/her-days.ts';
 import type { LifeEvent } from './life-events.ts';
@@ -21,6 +25,7 @@ import type { HumanValues } from '../human-values.ts';
 import { MEET_LEAD_MINUTES, type Appointment } from '../life/promises.ts';
 import { chooseProject, projectActivity } from '../life/projects.ts';
 import { formatDate, herDay, stateAt, type ExtraFreeActivity, type Schedule } from '../life/schedule.ts';
+import { join } from 'node:path';
 import { localDate } from '../local-date.ts';
 import { dateSpan, OCCUPATION_MINUTES, type WorldNow } from './world.ts';
 
@@ -53,10 +58,21 @@ export interface LifeSources {
      * 开始以后才排上的去掉，排的时候跳过。睡觉、上课、课间、约好的见面、饭点在它前面判，不动。不传就和原来逐字一样
      */
     desktopBusy?: () => readonly { start: Date; end: Date }[];
+    /**
+     * 她自己挑过的空闲安排（QQBOT_LIFE_CHOICE，life/life-choice.ts）：那一刻判过就返回那条记录。
+     * 执行器开着「她自己挑」时才接上；不传就和原来逐字一样（连可选项都不算）
+     */
+    choiceAt?: (at: Date) => LifeChoiceRecord | undefined;
 }
 
-/** 这一刻：要排的行动，或者跳到哪（赶去上课、洗澡、喂猫这类不记成行动的，和短得排不下的空当） */
-export type Choice = { intent: ActionIntent; why: string } | { skipTo: Date; why: string };
+/**
+ * 这一刻：要排的行动，或者跳到哪（赶去上课、洗澡、喂猫这类不记成行动的，和短得排不下的空当）。
+ * free：接了 choiceAt、这一刻是能交给她挑的空闲安排（不止一件可选）时，带上可选项和她的状态，执行器拿去提前问
+ */
+export type Choice = { intent: ActionIntent; why: string; free?: FreeDecision } | { skipTo: Date; why: string };
+
+/** motivate 闷了时换成的那件，也是交给她挑时固定有的一件 */
+const LIGHT_LEISURE = '找点轻松的事做';
 
 /** 行动 id：开始时刻 + 种类，同一刻同一件事重放、重启都是同一个 id */
 export const lifeActionId = (at: Date, kind: TypedActionKind) => `life:${at.toISOString()}:${kind}`;
@@ -311,9 +327,14 @@ export function chooseAt(at: Date, sources: LifeSources): Choice {
         ? needsAt(sources.needsAnchor, sources.events(), at)
         : undefined;
     const humanValues = needs ? sources.humanValuesAt?.({ at, needs }) : undefined;
-    const motivated = sprint ? { action: plannedAction, why: '赶作业' }
+    const byRules = sprint ? { action: plannedAction, why: '赶作业' }
         : project ? { action: project.action, why: project.why }
         : motivate(plannedAction, needs, sources.plans?.rest, humanValues);
+    // 她自己挑（QQBOT_LIFE_CHOICE，life/life-choice.ts）：只有执行器开着它时才有 choiceAt；赶作业、项目接管的不交给她。
+    // 那一刻判过、可选项和判的时候一样才用她挑的，不然照旧按规则（没开时这一段整个不走，和原来逐字一样）
+    const free = sources.choiceAt && !sprint && !project ? freeOptions(at, plannedAction, byRules.action, sources) : undefined;
+    const pick = free ? recordedPick(sources.choiceAt!(at), free.options) : undefined;
+    const motivated = pick ? { action: pick, why: `自己挑的：${optionLabel(pick, sources.books)}` } : byRules;
     const { kind, subject, target } = motivated.action;
     // 打算做到哪（自然地停）：这一段结束、下一顿饭、下一件世界里的事（吃饭去、下楼喂猫），赶作业的写完为止。
     // 下一节课、赶作业那一段是硬事件（ADR 0042）：不在这里截，交给裁判在那一刻打断（interrupted_by_class / _deadline），
@@ -332,7 +353,32 @@ export function chooseAt(at: Date, sources: LifeSources): Choice {
     return {
         intent: { id: lifeActionId(at, kind), kind, startedAt: at, subject, ...(target ? { target } : {}), durationMinutes: clampMinutes(kind, minutesBetween(at, soft)) },
         why: motivated.why ?? subject,
+        ...(free && free.options.length > 1 ? {
+            free: {
+                at, options: free.options, planned: free.planned, byRules: free.byRules, until: soft,
+                ...(needs ? { needs } : {}),
+                ...(humanValues ? { humanValues: { motivation: humanValues.motivation, boredom: humanValues.boredom } } : {}),
+            },
+        } : {}),
     };
+}
+
+/**
+ * 这一刻可以挑的几件（顺序固定，判的时候和到点时按同一个顺序比）：本来的打算、规则会挑的那件、躺会儿、找点轻松的事做、
+ * 还能接着读的书（没停更、没读完）。都是裁判收得下的空闲行动；做多久照旧按这一段能做到几点算
+ */
+function freeOptions(at: Date, plannedAction: LifeOption, ruled: LifeOption, sources: Pick<LifeSources, 'schedule' | 'plans' | 'books'>):
+    { options: LifeOption[]; planned: number; byRules: number } {
+    const options: LifeOption[] = [];
+    const planned = addOption(options, plannedAction);
+    const byRules = addOption(options, ruled);
+    addOption(options, { kind: 'rest', subject: sources.plans?.rest ?? '躺会儿' });
+    addOption(options, { kind: 'leisure', subject: LIGHT_LEISURE });
+    for (const book of sources.books) {
+        const progress = bookProgressAt(sources.schedule, book, at);
+        if (!progress.stopped && !progress.finished) addOption(options, { kind: 'read_book', subject: book.id });
+    }
+    return { options, planned, byRules };
 }
 
 /**
@@ -362,7 +408,7 @@ export function motivate(
     // 一直躺着会把无聊继续推高；身体尚可时把“休息”换成低负荷休闲，形成自我修复闭环。
     if (humanValues?.boredom !== undefined && humanValues.boredom >= p.boredomAt
         && action.kind === 'rest' && needs.energy > p.boredomEnergyAbove && needs.stress < p.boredomStressBelow) {
-        return { action: { kind: 'leisure', subject: '找点轻松的事做' }, why: `有点闷（${humanValues.boredom}），换点轻松的事` };
+        return { action: { kind: 'leisure', subject: LIGHT_LEISURE }, why: `有点闷（${humanValues.boredom}），换点轻松的事` };
     }
     return { action };
 }
@@ -435,26 +481,45 @@ function clampMinutes(kind: TypedActionKind, minutes: number): number {
 export interface LifeExecutor {
     /** 从上一件事结束的地方一件件排到 now（开始时刻不晚于 now 的都排；最后一件可能还没做完，在队列里） */
     fill(now: Date): number;
+    /**
+     * 她自己挑（QQBOT_LIFE_CHOICE）：下一个决定点在 now 往后 LIFE_CHOICE_HORIZON_MS 以内、能交给她挑、还没判过，就先问一次，
+     * 结论落进记录，fill 到那一刻时读。没开（没给 options.choice）时什么都不做；同一时间只问一个；不抛错
+     */
+    prepare(now: Date): Promise<void>;
 }
+
+/** 她自己挑空闲安排要的：记录（按时刻）和问模型的口子 */
+export interface LifeChoiceOptions { ledger: LifeChoiceLedger; ask: LifeChoiceAsk }
 
 /**
  * 执行器：游标是事件账和队列里她自己的行动最晚结束的那一刻（没有就是 since），不另存，重启后照样接上。
  * 裁判不收的（和聊天里说过做了的事撞了、短到排不下）记日志，往后挪一点再看
  */
-export function lifeExecutor(sources: LifeSources, queue: ActionQueue, options: { since: Date; log?: (message: string) => void }): LifeExecutor {
+export function lifeExecutor(given: LifeSources, queue: ActionQueue, options: { since: Date; log?: (message: string) => void; choice?: LifeChoiceOptions }): LifeExecutor {
     const log = options.log ?? (() => undefined);
     // 生活参数表调过或文件没用上时记一行（全部默认时不记；不写路径和文件内容）
     const paramsLine = lifeParamsLine();
     if (paramsLine) log(paramsLine);
+    const picking = options.choice;
+    const sources: LifeSources = picking ? { ...given, choiceAt: at => picking.ledger.at(at) } : given;
     const ends = () => [
         ...sources.events().filter(e => e.id.startsWith('life:')).map(e => Date.parse(e.endedAt)),
         ...queue.pending().filter(item => item.id.startsWith('life:')).map(item => Date.parse(item.event.at)),
     ];
+    const cursorAt = () => new Date(Math.max(Math.floor(options.since.getTime() / 60_000) * 60_000, ...ends()));
+    const frozen = (): LifeSources => {
+        const said = sources.bedtimes?.();
+        return said ? { ...sources, bedtimes: () => said } : sources;
+    };
+    let asking = false;
     return {
+        prepare: now => prepareChoice(now).catch(error => {
+            // 约定来源暂时读不了、记录写不进去……：这一轮不挑，到点照旧按规则（定时任务是 void 调的，不能往外抛）
+            log(`她挑空闲安排：这一轮没问（${error instanceof Error ? error.name : '出错'}），到点照旧按规则`);
+        }),
         fill(now) {
             // 聊天记录这一轮只读一次（她说「睡了」的时刻），选择器一步步排的时候都用这一份
-            const said = sources.bedtimes?.();
-            const fixed: LifeSources = said ? { ...sources, bedtimes: () => said } : sources;
+            const fixed = frozen();
             // 先看排着的：聊天里说过的事改了世界的，停在那一刻或去掉（ADR 0042）
             for (const item of queue.pending()) revise(item, fixed, queue, now);
             // 起点对齐到整分钟（10-09 线上起点 15:07:51，之后排的事都错开不到一分钟）
@@ -489,6 +554,51 @@ export function lifeExecutor(sources: LifeSources, queue: ActionQueue, options: 
             return scheduled;
         },
     };
+
+    async function prepareChoice(now: Date): Promise<void> {
+        if (!picking || asking) return;
+        const fixed = frozen();
+        let cursor = cursorAt();
+        let decision: FreeDecision | undefined;
+        for (let guard = 0; cursor.getTime() <= now.getTime() + LIFE_CHOICE_HORIZON_MS && guard < 200; guard++) {
+            const next = chooseAt(cursor, fixed);
+            if ('skipTo' in next) {
+                cursor = next.skipTo > cursor ? next.skipTo : new Date(cursor.getTime() + 60_000);
+                continue;
+            }
+            // 只看下一件：要排的不是能挑的（上课、吃饭、赶作业……）或者已经判过，这一轮就不问
+            if (next.free && !picking.ledger.at(cursor)) decision = next.free;
+            break;
+        }
+        if (!decision) return;
+        asking = true;
+        let result;
+        try { result = await judgeLifeChoice(decision, picking.ask, sources.books); }
+        finally { asking = false; }
+        const point = decision.at.getTime();
+        if ('fallback' in result) {
+            log(`她挑空闲安排：这次没用上（${result.fallback}），到点照旧按规则`);
+            return;
+        }
+        // 问的这几秒里 fill 已经把那一刻排上了：不改排好的，扔掉这次的结论
+        const taken = queue.pending().some(item => item.id.startsWith('life:') && Date.parse(item.event.startedAt ?? item.event.at) === point)
+            || sources.events().some(event => event.id.startsWith('life:') && Date.parse(event.startedAt) === point);
+        if (taken) {
+            log('她挑空闲安排：问完那一刻已经排上了，这次不用');
+            return;
+        }
+        const added = picking.ledger.add({
+            at: decision.at.toISOString(), options: [...decision.options], chosen: result.chosen, why: result.why, decidedAt: now.toISOString(),
+        });
+        if (added) log(`她挑空闲安排：${decision.options.length} 件里挑了第 ${result.chosen + 1} 件（${result.chosen === decision.byRules ? '和规则会挑的一样' : '和规则会挑的不一样'}）`);
+    }
+}
+
+/** app.ts 接线用：QQBOT_LIFE_CHOICE 开着才给 choice（记录在数据目录 world/life-choices.json）；关着是空对象，执行器和原来一样 */
+export function lifeChoiceFor(dataDir: string, ask: LifeChoiceAsk, log: (message: string) => void, on = lifeChoiceOn()): { choice?: LifeChoiceOptions } {
+    if (!on) return {};
+    log('她挑空闲安排：开（QQBOT_LIFE_CHOICE；没判过、判断用不上时照旧按规则）');
+    return { choice: { ledger: lifeChoiceLedger(join(dataDir, 'world', 'life-choices.json'), log), ask } };
 }
 
 /**

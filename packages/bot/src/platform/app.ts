@@ -158,7 +158,7 @@ import { nowHost } from '.././life/now-host.ts';
 import { desktopPromiseTurns, ownerDayHistory, ownerDayKeeper, type OwnerDayHistoryOptions } from '.././memory/owner-day-view.ts';
 import { appendDayDiary, handwrittenDiaryEntries, windowFor } from '.././life/one-diary.ts';
 import { actionQueue, settlingWorld } from '.././world/action-queue.ts';
-import { lifeExecutor } from '.././world/life-selector.ts';
+import { lifeChoiceFor, lifeExecutor } from '.././world/life-selector.ts';
 import { DIARY_BACKFILL_DAYS, DIARY_TEMPERATURE, diaryWriter } from '.././life/diary.ts';
 import { describeState, formatDate, herDay, stateAt, type Schedule } from '.././life/schedule.ts';
 import { realityFeeds } from '.././world/reality-feeds.ts';
@@ -551,7 +551,7 @@ function createApp({ config, transport: rawTransport, log, pipeline, media, visi
                     }
                 },
             } : {}),
-        }, lifeQueue, { since: lifeStartedAt, log })
+        }, lifeQueue, { since: lifeStartedAt, log, ...lifeChoiceFor(config.dataDir, (messages, limits) => exec.llm({ purpose: 'chat', config: { ...quietLlm, ...limits }, messages }, log), log) })
         : undefined;
     const sharedWorld = ledgerWorld && lifeQueue
         ? settlingWorld(ledgerWorld, lifeQueue, worldNow, lifeRunner ? now => readingAppointments(() => {
@@ -714,7 +714,7 @@ function createApp({ config, transport: rawTransport, log, pipeline, media, visi
         ...(agencyShadow ? { agencyShadow: { every: 5 * 60_000, run: observeAgencyShadow } } : {}),
         ...(lifeRunner || observeAiPhotoWorld ? { life: { every: LIFE_TICK_MS, run: () => {
             sharedWorld?.events();
-            scanAiPhotoWorld?.();
+            scanAiPhotoWorld?.(); void lifeRunner?.prepare(new Date(worldNow())); // 她自己挑空闲安排（QQBOT_LIFE_CHOICE）：先问下一件；关着时什么都不做
         } } } : {}),
     });
     const dshInbox = dshInboxModule(dshEnabled && (config.timeline || sharedWorld || oneLifeAt(config.oneLife, 'export')) ? () => syncDshInboxes() : undefined);
