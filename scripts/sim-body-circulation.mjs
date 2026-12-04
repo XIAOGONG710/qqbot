@@ -73,16 +73,23 @@ export function simulate({
   let goodSec = from ? from.goodSec : 0;
   let dizzy = from ? from.dizzy : false;
   let exerciseHr = from?.exerciseHr ?? 0;
+  // 【设计假设】记住最后一次非零活动强度：恢复段 activity=0，τ 需按刚结束的强度取值。
+  let lastActivity = from?.lastActivity ?? 0;
   if (exerciseResponse) {
     assert.ok(Number.isFinite(exerciseResponse.gain) && exerciseResponse.gain >= 0);
     assert.ok([exerciseResponse.riseSeconds, exerciseResponse.fallSeconds]
       .every((value) => Number.isFinite(value) && value > 0));
+    if (exerciseResponse.fallSecondsOf !== undefined) {
+      assert.equal(typeof exerciseResponse.fallSecondsOf, 'function',
+        'fallSecondsOf 须是 (activity) => seconds 的函数');
+    }
   }
   const rows = [];
   const t0 = from ? from.t : 0;
 
   for (let t = t0 + 1; t <= until; t++) {
     const activity = activityOf(t);
+    if (activity > 0) lastActivity = activity; // 【设计假设】恢复 τ 按刚结束的活动强度取
     const posture = postureOf(t);
     let peripheral = totalVolume - central;
 
@@ -103,7 +110,9 @@ export function simulate({
     const sv = clamp(P.SV_PER_ML * central, 0, P.SV_MAX);
     if (exerciseResponse) {
       const target = activity * exerciseResponse.gain;
-      const tau = target > exerciseHr ? exerciseResponse.riseSeconds : exerciseResponse.fallSeconds;
+      // 【设计假设】下降段 τ 可随强度变化；未给 fallSecondsOf 时沿用原常数 fallSeconds。
+      const tau = target > exerciseHr ? exerciseResponse.riseSeconds
+        : (exerciseResponse.fallSecondsOf ? exerciseResponse.fallSecondsOf(lastActivity) : exerciseResponse.fallSeconds);
       exerciseHr += (target - exerciseHr) * -Math.expm1(-1 / tau);
     } else {
       exerciseHr = activity * P.ACTIVITY_HR;
@@ -149,7 +158,7 @@ export function simulate({
       spo2: P.SPO2, low, dizzy,
     });
   }
-  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs, exerciseHr, exerciseResponse } };
+  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs, exerciseHr, lastActivity, exerciseResponse } };
 }
 
 
