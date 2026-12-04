@@ -111,12 +111,16 @@ function handleEvent(s, ev, flow) {
   }
 }
 
-function stepFlows(s, flow) {
+function stepFlows(s, flow, drive = null) {
   // 辣刺激加快肠蠕动；冷食拉长胃排空（均随时间衰减）
   const fast = 1 + s.burn * 0.5;
+  // 神经→消化（91：sympathetic_gut_inhibit / vagal_gut_drive）：交感抑制排空，迷走促进
+  const sym = drive ? clamp01(drive.sympathetic ?? 0) : 0;
+  const vag = drive ? clamp01(drive.vagal ?? 0) : 0;
+  const gut = Math.max(0.3, 1 + 0.6 * sym - 0.3 * vag);
   // 胃→小肠：各组分按半衰期排空
   for (const k of KEYS) {
-    const half = FLOW.emptyHalf[k] * (1 + 0.5 * s.cold);
+    const half = FLOW.emptyHalf[k] * (1 + 0.5 * s.cold) * gut;
     transfer(s, s.stomach, s.intestine, k, s.stomach[k] * (1 - Math.pow(2, -DT / half)), flow);
   }
   // 小肠：只吸走当前池里的实际量，已吸走的不再吸
@@ -155,7 +159,7 @@ function stepFlows(s, flow) {
   s.nausea = clamp01((tension - threshold) / Math.max(0.05, 1 - threshold));
 }
 
-function readouts(s) {
+function readouts(s, flow = null, drive = null) {
   const stomachVol = s.stomach.w + sum(s.stomach, SOLIDS); // 1g≈1mL 经验近似，只用于读数
   const fill = clamp01(stomachVol / CAP.stomach);
   const load = clamp01(sum(s.intestine, NUTR) / CAP.siNutr);
@@ -169,6 +173,11 @@ function readouts(s) {
     burn: 100 * clamp01(s.burn),
     gastrocolic: 100 * clamp01(s.gastrocolic),
     nausea: 100 * clamp01(s.nausea),
+    // 91 信号：消化→循环 g/min；消化→神经 次/分
+    proteinInflux: flow ? +flow.absorb.protein.toFixed(4) : 0,
+    fatInflux: flow ? +flow.absorb.fat.toFixed(4) : 0,
+    vagalAfferent:
+      4 + 20 * (drive ? clamp01(drive.vagal ?? 0) : 0) + 8 * clamp01(sum(s.intestine, NUTR) / CAP.siNutr),
   };
 }
 
@@ -223,7 +232,7 @@ const snapPools = (s) => ({
 });
 
 // 走一步：先读事件，再走流量，最后守恒+读数。t 必须严格递增，杜绝重放一步。
-function advance(s, events, t) {
+function advance(s, events, t, drive = null) {
   assert.equal(t, s.t + 1, `t 必须严格递增：${t} vs ${s.t}`);
   s.t = t;
   const flow = newFlow(t);
@@ -238,22 +247,22 @@ function advance(s, events, t) {
   for (const k of KEYS) {
     before.meal[k] = s.totalMeal[k] - before.mealPrev[k];
   }
-  stepFlows(s, flow);
+  stepFlows(s, flow, drive);
   checkConservation(s, flow, before);
-  return { flow, row: readouts(s) };
+  return { flow, row: readouts(s, flow, drive) };
 }
 
 // 快照/恢复：纯 JSON，必须带游标、去重表、累计计数，否则续跑不一致。
 const snapshot = (s) => clone(s);
 const restore = (snap) => clone(snap);
 
-export function run({ events = BASE_EVENTS, from = null, until = STEPS } = {}) {
+export function run({ events = BASE_EVENTS, from = null, until = STEPS, drive = null } = {}) {
   const s = from ? restore(from) : fresh();
   const queue = [...events].sort((a, b) => a.t - b.t); // 游标按时刻顺序读取剩余事件
   const rows = [];
   const flows = [];
   for (let t = s.t + 1; t <= until; t++) {
-    const { flow, row } = advance(s, queue, t);
+    const { flow, row } = advance(s, queue, t, typeof drive === 'function' ? drive(t) : drive);
     flows.push(flow);
     rows.push(row);
   }
@@ -411,6 +420,24 @@ for (const r of main.rows) {
       r.urge.toFixed(1).padStart(6)
   );
 }
+// ---- 测试 16：神经驱动与消化→下游信号（91：sympathetic_gut_inhibit / vagal_gut_drive / protein_influx / fat_influx / vagal_afferent）----
+const vagalRun = run({ events: BASE_EVENTS, drive: () => ({ sympathetic: 0, vagal: 0.9 }) });
+const symRun = run({ events: BASE_EVENTS, drive: () => ({ sympathetic: 0.9, vagal: 0 }) });
+const at10 = 10;
+assert.ok(
+  vagalRun.rows[at10 - 1].satiety < symRun.rows[at10 - 1].satiety,
+  `迷走促进排空后饱腹感应低于交感抑制：${vagalRun.rows[at10 - 1].satiety} vs ${symRun.rows[at10 - 1].satiety}`,
+);
+assert.ok(
+  vagalRun.rows[at10 - 1].vagalAfferent > main.rows[at10 - 1].vagalAfferent,
+  '迷走驱动抬高传入放电',
+);
+const peakProtein = Math.max(...main.rows.map((r) => r.proteinInflux));
+assert.ok(peakProtein > 0, `餐后蛋白流入应 > 0，实际峰值 ${peakProtein}`);
+assert.ok(main.rows.every((r) => r.fatInflux >= 0), '脂肪流入非负');
+assert.ok(main.rows.every((r) => r.vagalAfferent > 0), '迷走传入基线 > 0');
+console.log('[测试16] 神经→消化驱动、消化→循环/神经信号：通过');
+
 console.log('\n--- 收尾 ---');
 console.log(
   `  已吸收 水 ${main.state.absorbed.w.toFixed(1)} 碳 ${main.state.absorbed.carb.toFixed(1)} 蛋 ${main.state.absorbed.protein.toFixed(1)} 脂 ${main.state.absorbed.fat.toFixed(1)} SCFA ${main.state.absorbed.scfa.toFixed(2)}` +

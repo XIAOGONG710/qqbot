@@ -75,7 +75,7 @@ export function initial() {
 }
 
 // 一步：输入是外部的（血糖、应激、渗透压、冷、睡眠、时钟），输出只落激素水平。
-export function step(s, { glucose = null, stress = null, osmolality = null, cold = null, asleep = null, hour = null, kick = null } = {}) {
+export function step(s, { glucose = null, stress = null, osmolality = null, cold = null, asleep = null, hour = null, kick = null, proteinInflux = null, fatInflux = null } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (glucose != null) next.glucose = glucose;
   if (stress != null) next.stress = clamp(stress, 0, 1);
@@ -121,6 +121,9 @@ export function step(s, { glucose = null, stress = null, osmolality = null, cold
   next.t3 += (t3Target - next.t3) * rateFor(P.HL.t3) * DT;
   next.t4 += ((P.BASE.t4 * (next.t3 / P.BASE.t3)) - next.t4) * rateFor(P.HL.t4) * DT;
 
+  // 蛋白/脂肪流入：消化→内分泌（91），只并入氨基酸/脂肪酸池，不直接改激素。
+  if (proteinInflux != null) next.aaInflux = (next.aaInflux ?? 0) * Math.exp(-DT / 120) + proteinInflux;
+  if (fatInflux != null) next.fattyInflux = (next.fattyInflux ?? 0) * Math.exp(-DT / 120) + fatInflux;
   if (kick) next.log.push(kick);
   next.t = s.t + DT;
   return next;
@@ -133,6 +136,8 @@ export function advance(s, input = {}, minutes = 1) {
 
 export function readouts(s) {
   return {
+    aaInflux: s.aaInflux ?? 0,
+    fattyInflux: s.fattyInflux ?? 0,
     insulin: s.insulin,
     glucagon: s.glucagon,
     epinephrine: s.epinephrine,

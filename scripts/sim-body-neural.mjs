@@ -47,11 +47,12 @@ export function initial() {
 // 一步：输入是别的系统送来的读数（只读），输出只有神经自己的张力与估计。
 export function step(s, {
   stress = null, hr = null, spo2 = null, coreTemp = null, glucose = null,
-  asleep = null, motorCommand = null, session = null,
+  asleep = null, motorCommand = null, session = null, gutAfferent = null,
 } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (asleep != null) next.asleep = !!asleep;
   if (motorCommand != null) next.motorCommand = clamp(motorCommand, 0, 1);
+  if (gutAfferent != null) next.gutAfferent = gutAfferent;
 
   const stressIn = stress ?? 0.2;
   const spo2In = spo2 ?? 98;
@@ -104,6 +105,7 @@ export function readouts(s) {
     cognitiveResidue: s.cognitiveResidue,
     motorCommand: s.motorCommand,
     perceivedHr: s.interoception ? s.interoception.hr : null,
+    gutAfferent: s.gutAfferent ?? 0,
   };
 }
 

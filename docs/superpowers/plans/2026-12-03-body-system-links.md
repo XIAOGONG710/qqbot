@@ -1,5 +1,4 @@
-
-- [x] 第 23 项，补三类跨系统出口：肾账新增 defecate、insensible 事件，day 在排便事实与每分钟呼吸行上发事件；水量守恒改为 gi+available+bladder+sweat+void+defecate+insensible，盐守恒加 defecate.salt；compensationPh 每小时向血 pH 趋近 20%，不再一步跳到读数。验证：18 脚本 fail=0、day 14 项断言全过。# 身体系统断链修复计划
+# 身体系统断链修复计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -37,6 +36,7 @@
 | 22. 外观联验 | day 的外观投影不再用固定皮肤汗与眼周，改读真实皮肤水余额与睡眠债；外观读数从此跟着当天流水变。 | 皮肤汗取 thermal 的 waterSkin、眼周取 30+70×睡眠债；四条路径逐字一致与全部断言不变。 |
 
 | 23. 守恒断点 | 肾账新增排便、不显性失水两个外部出口：便水与便盐从胃肠出体，呼吸失水从可用体液出体；compensationPh 改为按小时步慢速趋近血 pH。 | 水量守恒把排便水与呼吸失水算入、盐守恒把便盐算入；18 个脚本与 day 全部断言不变。 |
+| 24. 91 六条耦合接线 | 把 91 一·五 里只登记、没有接收方动作的六条接上：交感抑制/迷走促进胃排空、蛋白/脂肪流入内分泌、迷走传入进神经、免疫食欲抑制进 day 读数。 | 消化按 drive 改变排空方向（测试 16）；day 快照含 `gut` 三条读数与 `cytokineAppetiteSuppress`；18 脚本与 day 全部断言不变。 |
 ## 验收记录
 
 - [x] 第 1 项，独立喝水模拟区分累计产尿与真实外排，逐分钟核对体液、膀胱和全身水量。
@@ -69,3 +69,13 @@
 
 - [x] 第 21 项，消化脚本补胃结肠反射：`fresh()` 加 `gastrocolic`，meal 事件置 1、20 分钟指数衰减；结肠→粪转移乘 `1 + 0.5×gastrocolic`；读数输出 `gastrocolic`（0–100）。测试 15 断言进食当分 >50、20 分钟后 < 初值一半。短链脂肪酸回收（`absorbed.scfa`）脚本里原本已有，规格第 206 行「大肠细节」从此只剩「排便对腹压的影响」没做，属能量层与压力反馈的跨系统项。
 - [x] 第 22 项，day 每 15 分钟的外观投影入参改为 skin_sweat: b.thermal.waterSkin、eye_redness: 30 + 70×睡眠债，sympathetic_tone 与 core_temperature 原本就读实际活动与核心温；外观「待读真实模拟流水联验」的缺口补上。
+
+- [x] 第 23 项，补三类跨系统出口：肾账新增 defecate、insensible 事件，day 在排便事实与每分钟呼吸行上发事件；水量守恒改为 gi+available+bladder+sweat+void+defecate+insensible，盐守恒加 defecate.salt；compensationPh 每小时向血 pH 趋近 20%，不再一步跳到读数。验证：18 脚本 fail=0、day 14 项断言全过。
+
+### 第 24 项（91 六条耦合接线）
+- [x] 消化：`stepFlows` 吃 `drive`（交感 0.6 拉长半衰期、迷走 0.3 缩短），默认为空时与原行为逐字一致；`readouts` 发 `proteinInflux`/`fatInflux`（g/min）与 `vagalAfferent`（次/分）。
+- [x] 内分泌：`step` 收 `proteinInflux`/`fatInflux`，并入 `aaInflux`/`fattyInflux` 池（120 分钟时间常数），读数输出。
+- [x] 神经：`step` 收 `gutAfferent`，读数输出。
+- [x] day：消化调用带 `drive`（交感取神经 `sym`、迷走按是否活动 0.55/0.35），`gut` 三条进快照，免疫 `course` 折算 `cytokineAppetiteSuppress`，读数接给内分泌/神经。
+- [x] 消化新增测试 16：迷走促进后饱腹感低于交感抑制、迷走抬高传入、餐后蛋白流入 > 0；19 个 `scripts/sim-body-*.mjs` 全过，day 1.7s。
+- [x] 91 一·五 改「已接线」，系数标待查；day coverage claim 同步改口径。

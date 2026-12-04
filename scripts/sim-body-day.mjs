@@ -236,18 +236,24 @@ function stepBody(snap, t) {
     const osmolality = clamp(290 + (RENAL_START.water - snap.fluid.available.water) / 100, 280, 320);
     const stress = clamp(act * 0.6 + snap.fatigue * 0.4, 0, 1);
     const hour = (t / 60) % 24;
-    const input = { glucose, stress, osmolality, asleep: snap.sleep.state === 'asleep', hour };
+    const input = {
+      glucose, stress, osmolality, asleep: snap.sleep.state === 'asleep', hour,
+      proteinInflux: b.gut ? b.gut.proteinInflux : 0,
+      fatInflux: b.gut ? b.gut.fatInflux : 0,
+    };
     b.endocrine = endocrineAdvance(b.endocrine, input, 5);
     b.neural = neuralAdvance(b.neural, {
       stress, hr: lastCirc.hr, spo2: lastResp.spo2,
       coreTemp: b.thermal.core / THERM.C_CORE,
       asleep: snap.sleep.state === 'asleep', motorCommand: act,
+      gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
     }, 5);
   }
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
 
   b.readouts = {
+    cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
     hr: lastCirc.hr,
     map: lastCirc.map,
     brainFlow: lastCirc.brainFlow,
@@ -294,7 +300,7 @@ function initialSnapshot() {
       integrated: ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实',
         '循环', '呼吸', '运动与体温', '神经/内感受/外观', '时间节律/睡眠相位', '免疫', '生殖与长期适应'],
       notIntegrated: [],
-      claim: '七个系统读数已进同一份快照，但下游尚未被这些读数驱动，不宣称全身已联通',
+      claim: '七个系统读数已进同一份快照，91 一·五 的六条耦合已接线驱动；其余下游仍未被读数驱动，不宣称全身已联通',
     },
   };
 }
@@ -320,9 +326,23 @@ function settleTo(snap, target, opts = {}) {
     const devents = digestionEvents(snap);
     const cursor = devents.findIndex((e) => e.t > snap.t);
     snap.digestion.nextEvent = cursor < 0 ? devents.length : cursor;
-    const digest = runDigestion({ events: devents, from: snap.digestion, until: t });
+    const digest = runDigestion({
+      events: devents, from: snap.digestion, until: t,
+      drive: () => ({
+        sympathetic: Math.max(0, Math.min(1, snap.body.neural.sym)),
+        vagal: snap.activity.intensity > 0 ? 0.55 : 0.35,
+      }),
+    });
     snap.digestion = digest.state;
     const flow = digest.flows[0];
+    const drow = digest.rows[digest.rows.length - 1];
+    if (drow) {
+      snap.body.gut = {
+        proteinInflux: drow.proteinInflux,
+        fatInflux: drow.fatInflux,
+        vagalAfferent: drow.vagalAfferent,
+      };
+    }
     assert.ok(flow && flow.t === t, `t=${t} 消化流水缺失`);
 
     // 2) 外部进餐饮水只从事实记一次（肾账 applyEvent 自带 id 幂等）
@@ -684,6 +704,9 @@ console.log('[测试7] 回放中新事实丢弃草稿、旧公开快照不变、
 assert.deepEqual(state.public.coverage.integrated,
   ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实',
     '循环', '呼吸', '运动与体温', '神经/内感受/外观', '时间节律/睡眠相位', '免疫', '生殖与长期适应']);
+// 消化→神经（vagal_afferent）与免疫→消化（cytokine_appetite_suppress）已进快照
+assert.ok(baseSnap.body.gut && baseSnap.body.gut.vagalAfferent > 0, '消化→神经传入已进快照');
+assert.ok(baseSnap.body.readouts.cytokineAppetiteSuppress === 0, '健康日免疫食欲抑制为 0');
 assert.equal(state.public.coverage.notIntegrated.length, 0, '第 4-10 项系统不再列为未接入');
 assert.match(state.public.coverage.claim, /不宣称全身已联通/);
 // 读数已进快照：抽查心率与核心温在合理范围，且四条路径的读数由测试 6 逐字比对覆盖
