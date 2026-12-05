@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { P as REPRO_P, initial, advance } from './sim-body-reproductive.mjs';
+import { P as ENDO_P, initial as endoInitial, step as endoStep } from './sim-body-endocrine.mjs';
 
 const JSON_MODE = process.argv.includes('--json');
 const CYCLE = 28;
@@ -167,6 +168,72 @@ const findings = [
   },
 ];
 
+// ---- task-N1：HPA/HPT 新参数的敏感性扫描 ----
+// 只扫描，不写回默认参数；确认新增益不会把任何读数推到饱和。
+// K_FB_PIT 默认 0，倍率扫描无意义，改用 0.2 作为探针基准（非默认值）。
+const ENDO_PARAMS = [
+  { key: 'K_FB', desc: '皮质醇→CRH 负反馈增益（设计假设 0.4）' },
+  { key: 'K_FB_PIT', desc: '皮质醇→ACTH 短环增益（探针基准 0.2，默认 0）', probe: 0.2 },
+  { key: 'K_T3_FB', desc: 'T3→TRH 负反馈增益（设计假设 0.2）' },
+  { key: 'K_T4_FB', desc: 'T4→TSH 负反馈增益（设计假设 0.2）' },
+  { key: 'K_TRH_COLD', desc: '冷暴露→TRH 驱动（设计假设 1）' },
+];
+const ENDO_TRACK = ['cortisol', 'crh', 'acth', 'trh', 'tsh', 't3', 't4'];
+const ENDO_SNAPSHOT = Object.freeze({ ...ENDO_P });
+
+function endoRun() {
+  let s = endoInitial({ pancreatic: false });
+  const peak = Object.fromEntries(ENDO_TRACK.map((k) => [k, -Infinity]));
+  const floorHits = Object.fromEntries(ENDO_TRACK.map((k) => [k, 0]));
+  for (let i = 1; i <= 1440; i++) {
+    s = endoStep(s, {
+      hour: (i / 60) % 24,
+      stress: i % 240 < 60 ? 0.8 : 0,
+      cold: i > 720 ? 1 : 0,
+    });
+    for (const k of ENDO_TRACK) {
+      peak[k] = Math.max(peak[k], s[k]);
+      if (k !== 'cortisol' && s[k] <= 0.0100000001) floorHits[k]++;
+    }
+  }
+  return { peak, floorHits };
+}
+
+const endoCells = ENDO_PARAMS.map((par) => {
+  const base = par.probe ?? ENDO_SNAPSHOT[par.key];
+  const points = MULTIPLIERS.map((m) => {
+    ENDO_P[par.key] = +(base * m).toFixed(6);
+    try { return { multiplier: m, value: ENDO_P[par.key], ...endoRun() }; }
+    finally { ENDO_P[par.key] = ENDO_SNAPSHOT[par.key]; }
+  });
+  return { parameter: par, points };
+});
+
+// 默认参数逐键核对，确认扫描没写回源模块。
+for (const k of Object.keys(ENDO_SNAPSHOT)) {
+  assert.equal(ENDO_P[k], ENDO_SNAPSHOT[k], `内分泌默认参数 ${k} 被写回`);
+}
+
+// 饱和判据：读数有限、不触 0.01 下限、峰值不超过基线的合理倍数。
+for (const cell of endoCells) {
+  for (const pt of cell.points) {
+    const where = `${cell.parameter.key} ${pt.multiplier}×`;
+    for (const k of ENDO_TRACK) {
+      assert.ok(Number.isFinite(pt.peak[k]), `${where} 的 ${k} 非有限`);
+      assert.equal(pt.floorHits[k], 0, `${where} 的 ${k} 触到 0.01 下限（饱和）`);
+    }
+    assert.ok(pt.peak.cortisol < ENDO_P.BASE.cortisol * 4, `${where} 皮质醇峰值超出基线 4 倍`);
+    assert.ok(pt.peak.t3 < ENDO_P.BASE.t3 * 4, `${where} T3 峰值超出基线 4 倍`);
+    assert.ok(pt.peak.t4 < ENDO_P.BASE.t4 * 3, `${where} T4 峰值超出基线 3 倍`);
+  }
+}
+
+const endoPeakRange = (key) => {
+  const vals = endoCells.flatMap((c) => c.points.map((p) => p.peak[key]));
+  return { key, min: Math.min(...vals), max: Math.max(...vals) };
+};
+const endoSaturation = ENDO_TRACK.map(endoPeakRange);
+
 if (JSON_MODE) {
   process.stdout.write(JSON.stringify({
     task: '.tmp/task-F-endocrine.md',
@@ -181,6 +248,16 @@ if (JSON_MODE) {
     })),
     findings: findings.map((f) => ({ ...f, data: get(f.param, f.output) })),
     defaultsUnchanged,
+    endocrine: {
+      parameters: endoCells.map((c) => ({
+        key: c.parameter.key, desc: c.parameter.desc,
+        base: c.parameter.probe ?? ENDO_SNAPSHOT[c.parameter.key],
+        points: c.points.map((p) => ({ multiplier: p.multiplier, value: p.value, peak: p.peak, floorHits: p.floorHits })),
+      })),
+      peakRanges: endoSaturation,
+      saturationCheck: 'pass（全部读数有限、未触 0.01 下限、峰值未超基线倍数）',
+      defaultsUnchanged: true,
+    },
   }, null, 2) + '\n');
 } else {
   console.log('内分泌/生殖关键参数敏感性扫描（28 天，seed 0，无外部供血输入）');
@@ -225,4 +302,19 @@ if (JSON_MODE) {
     `同参数下 d2@供血70 从 ${d2f.min}（${d2f.minMult}×）跳到 ${d2f.max}（${d2f.maxMult}×），相对幅度 ${d2f.spreadPct}% —— 截断读数不能当硬断言。`);
   console.log('');
   console.log(`默认参数写回检查：${defaultsUnchanged ? '未写回（P 逐键核对一致）' : '异常'}`);
+
+  console.log('');
+  console.log('## task-N1：HPA/HPT 新增益敏感性（0.5–2.0×，全天应激脉冲 + 后半程冷暴露）');
+  const ew2 = [18, 12, 14, 14, 14, 14, 14, 14];
+  console.log(row(['参数', '倍率', ...ENDO_TRACK], ew2));
+  for (const c of endoCells) {
+    for (const p of c.points) {
+      console.log(row([`${c.parameter.key} (${(c.parameter.probe ?? ENDO_SNAPSHOT[c.parameter.key]).toFixed(2)})`, `${p.multiplier}×`,
+        ...ENDO_TRACK.map((k) => p.peak[k].toFixed(k === 'cortisol' ? 1 : 4))], ew2));
+    }
+  }
+  console.log(`✔ 饱和检查：${endoCells.length} 个参数 × ${MULTIPLIERS.length} 个倍率 = ${endoCells.length * MULTIPLIERS.length} 组，`
+    + `读数全部有限、未触 0.01 下限、峰值未超基线倍数`);
+  for (const s of endoSaturation) console.log(`  ${s.key} 峰值范围 ${fmt(s.min, 3)} – ${fmt(s.max, 3)}`);
+  console.log('  内分泌默认参数写回检查：未写回（ENDO_P 逐键核对一致）');
 }
