@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 // 合成生殖系统：28 天四段相位、LH 峰判定排卵、20% 不升温、PGF2a→收缩→缺血的痛经链。
 // 状态与公式按 docs/ai拟人化/身体框架/生殖系统/02-运作规格.md；激素真值归内分泌，本系统只推对照值。
-// 暂挂输入（gnrh_pulse / gonadotropin_level / genital_blood_flow）一律记 flags.pendingSignals，不拿示例曲线冒充真输入。
+// N9（用户 2026-12-05 解冻）：四条信号改为「外部输入优先、内建曲线兜底」的输入接口；
+// 接口清单仍保留在 flags.pendingSignals，并用 source=external/builtin 标明当前是哪一路在驱动。
+// 公开结构依据：
+//  - GnRH 脉冲频率与 LH/FSH：Thompson & Kaiser, Mol Cell Endocrinol 2014;385:28-35,
+//    DOI 10.1016/j.mce.2013.09.012（高频偏 LH、低频偏 FSH）；Marshall et al. 2001,
+//    DOI 10.1016/s0303-7207(01)00611-6（卵泡期频率升高先抬 LH、黄体期变慢偏 FSH）。
+//  - 卵巢激素负反馈：默沙东诊疗手册《女性生殖内分泌学》（雌/孕激素通常负反馈抑制促性腺激素）；
+//    PMC10516609（雌二醇/孕酮经 kisspeptin 抑制 GnRH 脉冲频率）。
+// 以下脉冲频率/增益均为【设计】合成刻度，非个体测量或临床数值；月经四段激素曲线数值不动。
 
 import assert from 'node:assert/strict';
 
@@ -36,17 +44,57 @@ export const P = {
   K_C: 0.34,
   K_P: 1.0,
   RESTING_FLOW: 50,
+
+  // N9 解冻新增：脉冲发生器（pulses/day，【设计】刻度）。卵泡期快、黄体期慢，与周期相位关联。
+  PULSE_MENSTRUAL: 12,
+  PULSE_FOLLICULAR: 16,
+  PULSE_OVULATION: 24,
+  PULSE_LUTEAL: 8,
+  // 卵巢激素对 GnRH 脉冲的最大抑制比例（输入归一到 0–1，设计值）
+  K_OVARIAN_FB: 0.6,
+  PULSE_RATIO_MIN: 0.25,
+  PULSE_RATIO_MAX: 4,
 };
 
 export const PENDING = [
-  { name: 'gnrh_pulse', from: '神经', reason: '暂挂：下丘脑 GnRH 脉冲未接入' },
-  { name: 'gonadotropin_level', from: '内分泌', reason: '暂挂：FSH/LH 驱动未接入' },
-  { name: 'genital_blood_flow', from: '循环', reason: '暂挂：生殖器官供血未接入，缺血按 0 供血偏重' },
-  { name: 'ovarian_hormone_feedback', from: '内分泌', reason: '暂挂：性激素对 HPA 的负反馈未接入' },
+  { name: 'gnrh_pulse', from: '神经', reason: '下丘脑 GnRH 脉冲：外部频率或内建相位曲线' },
+  { name: 'gonadotropin_level', from: '内分泌', reason: 'FSH/LH 驱动：外部增益或内建曲线' },
+  { name: 'genital_blood_flow', from: '循环', reason: '生殖器官供血：外部读数或缺输入按 0 供血' },
+  { name: 'ovarian_hormone_feedback', from: '内分泌', reason: '性激素负反馈：外部抑制或内建按 0 自检' },
 ];
 
 const gauss = (d, center, sigma) => Math.exp(-(((d - center) / sigma) ** 2));
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+
+// 内建脉冲频率随相位走：卵泡期快（LH 偏向）、黄体期慢（孕酮负反馈），与周期相位关联。
+export function builtinGnrhPulse(phase) {
+  if (phase === 'menstrual') return P.PULSE_MENSTRUAL;
+  if (phase === 'follicular') return P.PULSE_FOLLICULAR;
+  if (phase === 'ovulation') return P.PULSE_OVULATION;
+  return P.PULSE_LUTEAL;
+}
+
+// 输入接口边界：缺输入返回 null，交给内建曲线；给了必须是有限非负数。
+function finiteOrNull(value, label) {
+  if (value == null) return null;
+  assert.ok(Number.isFinite(value) && value >= 0, `${label} 须为有限非负数`);
+  return value;
+}
+
+// gonadotropin_level 可为标量（同时缩放 FSH/LH），也可为 { fsh?, lh? }；缺省分量取 1。
+function gonadotropinDriveOf(input) {
+  if (input == null) return { fsh: 1, lh: 1 };
+  if (typeof input === 'number') {
+    assert.ok(Number.isFinite(input) && input >= 0, 'gonadotropin_level 须为有限非负数');
+    return { fsh: input, lh: input };
+  }
+  assert.ok(typeof input === 'object' && !Array.isArray(input), 'gonadotropin_level 须为数或对象');
+  const fsh = input.fsh ?? 1;
+  const lh = input.lh ?? 1;
+  assert.ok(Number.isFinite(fsh) && fsh >= 0 && Number.isFinite(lh) && lh >= 0,
+    'gonadotropin_level.fsh/.lh 须为有限非负数');
+  return { fsh, lh };
+}
 
 export function phaseOf(d, cycleLength = P.CYCLE_DEFAULT) {
   // 周期长度不是 28 天时按比例缩放到 28 天口径，四段不重不漏
@@ -83,11 +131,19 @@ export function initial(seed = 0, cycleStart = 0) {
     dysmenorrheaPain: 0,
     serotoninDip: 0,
     sleepQualityPenalty: 0,
+    // N9：四条输入接口的当前来源与中间量（默认全是内建曲线，保持原行为）
+    gnrhDrive: {
+      builtinPerDay: P.PULSE_MENSTRUAL, perDay: P.PULSE_MENSTRUAL,
+      effectivePerDay: P.PULSE_MENSTRUAL, ovarianSuppression: 0, lhGain: 1, fshGain: 1,
+    },
+    gonadotropinInput: { fsh: 1, lh: 1 },
+    perfusionNorm: 0,
+    ischemia: 0,
     flags: { anomalies: [], pendingSignals: PENDING.map((p) => ({ ...p })) },
   };
 }
 
-// 单步：把状态推到 now。输入缺省时用内置曲线跑自检，并把该输入记成暂挂。
+// 单步：把状态推到 now。四路输入缺省时用内置曲线兜底自检，接口仍在 pendingSignals 并标 source=builtin。
 export function advance(s, now, inputs = {}) {
   if (now <= s.lastAdvance) return s;
 
@@ -100,15 +156,38 @@ export function advance(s, now, inputs = {}) {
   const d = cycleDay;
   const sameCycle = cycleIndex === s.cycleIndex;
 
+  // N9：四条输入接口统一在这里解析。接口清单仍在 pendingSignals（冻结护栏按名字校验），
+  // 用 source 区分外部驱动还是内建兜底；缺输入一律退回内建曲线，不冒充真输入。
+  const pulseIn = finiteOrNull(inputs.gnrh_pulse, 'gnrh_pulse');
+  const flowIn = finiteOrNull(inputs.genital_blood_flow, 'genital_blood_flow');
+  const feedbackIn = finiteOrNull(inputs.ovarian_hormone_feedback, 'ovarian_hormone_feedback');
+  const suppression = feedbackIn == null ? 0 : clamp(feedbackIn, 0, 1);
+  const driveIn = inputs.gonadotropin_level == null ? null : gonadotropinDriveOf(inputs.gonadotropin_level);
+
   const pending = PENDING.map((p) => ({ ...p }));
-  if (inputs.genital_blood_flow == null) pending.find((p) => p.name === 'genital_blood_flow').reason = '缺输入：按 0 供血处理（缺血偏重）';
-  if (inputs.gnrh_pulse == null) pending.find((p) => p.name === 'gnrh_pulse').reason = '缺输入：用内置示例曲线自检，不冒充真输入';
-  if (inputs.gonadotropin_level == null) pending.find((p) => p.name === 'gonadotropin_level').reason = '缺输入：用内置示例曲线自检，不冒充真输入';
+  const mark = (name, driven, drivenReason, builtinReason) => {
+    const p = pending.find((x) => x.name === name);
+    p.source = driven ? 'external' : 'builtin';
+    p.reason = driven ? drivenReason : builtinReason;
+  };
+  mark('gnrh_pulse', pulseIn != null, '外部脉冲频率已驱动', '缺输入：退回内建相位曲线自检');
+  mark('gonadotropin_level', driveIn != null, '外部促性腺激素驱动已驱动', '缺输入：用内建曲线自检，不冒充真输入');
+  mark('genital_blood_flow', flowIn != null, '外部供血读数已驱动', '缺输入：按 0 供血处理（缺血偏重）');
+  mark('ovarian_hormone_feedback', feedbackIn != null, '外部性激素反馈已驱动', '缺输入：负反馈按 0 自检，脉冲相位仍走内建曲线');
+
+  const builtinPulse = builtinGnrhPulse(phase);
+  const perDay = pulseIn ?? builtinPulse;
+  // 负反馈方向：卵巢激素↑ → 有效脉冲频率↓ → LH↓（FSH 相对↑）。
+  const effectivePerDay = perDay * (1 - P.K_OVARIAN_FB * suppression);
+  const pulseRatio = builtinPulse > 0 ? effectivePerDay / builtinPulse : 1;
+  const lhPulseGain = clamp(pulseRatio, P.PULSE_RATIO_MIN, P.PULSE_RATIO_MAX);
+  const fshPulseGain = 1 / lhPulseGain; // 高频偏 LH、低频偏 FSH；缺省时两者恰为 1，曲线逐位不变
+  const drive = driveIn ?? { fsh: 1, lh: 1 };
 
   const estrogen = P.E_BASE + P.E_PEAK * gauss(d, 13, P.SIGMA_E);
   const progesterone = P.P_BASE + P.P_PEAK * gauss(d, 21, P.SIGMA_P);
-  const fsh = P.FSH_BASE + P.F_SMALL * gauss(d, 5, P.F_SIGMA);
-  const lh = P.LH_BASE + P.L_SURGE * gauss(d, 14, P.L_SIGMA);
+  const fsh = (P.FSH_BASE + P.F_SMALL * gauss(d, 5, P.F_SIGMA)) * fshPulseGain * drive.fsh;
+  const lh = (P.LH_BASE + P.L_SURGE * gauss(d, 14, P.L_SIGMA)) * lhPulseGain * drive.lh;
 
   const rawOvulation = lh > P.L_THRESHOLD && d >= 13 && d <= 15;
   const ovulationConfirmed = sameCycle ? (s.ovulationConfirmed || rawOvulation) : rawOvulation;
@@ -118,7 +197,8 @@ export function advance(s, now, inputs = {}) {
 
   const pgf2a = phase === 'menstrual' ? P.G_PEAK * gauss(d, 2, 1.5) : 0;
   const contraction = P.K_C * pgf2a;
-  const perfusionNorm = inputs.genital_blood_flow != null ? Math.max(0, inputs.genital_blood_flow) / P.RESTING_FLOW : 0;
+  // 供血由循环侧读数或显式输入驱动；缺输入仍按 0 供血，缺血偏重的基线不变。
+  const perfusionNorm = flowIn != null ? flowIn / P.RESTING_FLOW : 0;
   const ischemia = Math.max(0, contraction - perfusionNorm);
   const rawPain = 100 * P.K_P * ischemia;
   const pain = clamp(rawPain, 0, 100);
@@ -149,6 +229,17 @@ export function advance(s, now, inputs = {}) {
     dysmenorrheaPain: +pain.toFixed(1),
     serotoninDip: +serotoninDip.toFixed(2),
     sleepQualityPenalty: +sleepQualityPenalty.toFixed(2),
+    gnrhDrive: {
+      builtinPerDay: builtinPulse,
+      perDay,
+      effectivePerDay: +effectivePerDay.toFixed(4),
+      ovarianSuppression: suppression,
+      lhGain: +lhPulseGain.toFixed(4),
+      fshGain: +fshPulseGain.toFixed(4),
+    },
+    gonadotropinInput: { fsh: drive.fsh, lh: drive.lh },
+    perfusionNorm: +perfusionNorm.toFixed(4),
+    ischemia: +ischemia.toFixed(4),
     flags: { ...s.flags, anomalies: [...s.flags.anomalies, ...anomalies], pendingSignals: pending },
   };
 }
@@ -246,5 +337,57 @@ if (import.meta.main) {
   assert.ok(!('setpoint' in luteal), '不写体温设定点');
   console.log(`暂挂：${luteal.flags.pendingSignals.map((p) => p.name).join('、')}；无激素真值、无设定点写入`);
 
-  console.log('生殖系统自检：6 组断言通过');
+  // 7. N9 解冻：四路信号可由外部事实驱动，内建曲线仍是缺输入时的默认。
+  // 结构依据：Thompson & Kaiser 2014 (DOI 10.1016/j.mce.2013.09.012) 高频偏 LH；
+  // 默沙东《女性生殖内分泌学》与 PMC10516609 的雌/孕激素负反馈方向。
+  const at = (day, inputs = {}) => run(0, 0, day, inputs);
+  // [1] 脉冲频率升高 → LH 上升、FSH 下降（同相位、同天对照）
+  const slowPulse = at(7, { gnrh_pulse: 8 });
+  const fastPulse = at(7, { gnrh_pulse: 24 });
+  assert.ok(fastPulse.gonadotropinDrive.lh > slowPulse.gonadotropinDrive.lh,
+    `脉冲 24/d 时 LH 须高于 8/d：${fastPulse.gonadotropinDrive.lh} vs ${slowPulse.gonadotropinDrive.lh}`);
+  assert.ok(fastPulse.gonadotropinDrive.fsh < slowPulse.gonadotropinDrive.fsh,
+    '脉冲频率升高时 FSH 须下降（高频偏 LH、低频偏 FSH）');
+  // [2] 卵巢激素负反馈：性激素升高 → 有效脉冲下降 → LH 下降
+  const fbLow = at(7, { gnrh_pulse: 16, ovarian_hormone_feedback: 0 });
+  const fbHigh = at(7, { gnrh_pulse: 16, ovarian_hormone_feedback: 1 });
+  assert.ok(fbHigh.gnrhDrive.effectivePerDay < fbLow.gnrhDrive.effectivePerDay, '负反馈使有效脉冲频率下降');
+  assert.ok(fbHigh.gonadotropinDrive.lh < fbLow.gonadotropinDrive.lh, '负反馈使 LH 下降');
+  // [3] 供血升高 → 缺血减轻 → 疼痛下降；上游 PGF2α 与收缩不被改写
+  const noFlow = at(1);
+  const withFlow = at(1, { genital_blood_flow: 80 });
+  assert.ok(withFlow.perfusionNorm > noFlow.perfusionNorm, '供血读数进入灌注归一');
+  assert.ok(withFlow.ischemia < noFlow.ischemia, '供血升高使缺血减轻');
+  assert.ok(withFlow.dysmenorrheaPain < noFlow.dysmenorrheaPain, '缺血减轻使疼痛下降');
+  assert.equal(withFlow.pgf2a, noFlow.pgf2a, '供血不得改写 PGF2α 上游');
+  assert.equal(withFlow.contraction, noFlow.contraction, '供血不得改写收缩强度');
+  // [4] 缺输入退回内建曲线并标 builtin；四路都有输入时标 external；接口清单不丢
+  const builtin = at(21);
+  assert.equal(builtin.gnrhDrive.perDay, builtinGnrhPulse('luteal'), '缺输入时脉冲走内建黄体期曲线');
+  assert.equal(builtin.gnrhDrive.ovarianSuppression, 0, '缺输入时负反馈按 0 自检');
+  assert.deepEqual(builtin.flags.pendingSignals.map((p) => p.source),
+    Array(4).fill('builtin'), '缺输入四条都标内建兜底');
+  assert.deepEqual(builtin.flags.pendingSignals.map((p) => p.name),
+    ['gnrh_pulse', 'gonadotropin_level', 'genital_blood_flow', 'ovarian_hormone_feedback'], '四条接口清单不丢');
+  const driven = at(21, {
+    gnrh_pulse: 12, gonadotropin_level: 1.1, genital_blood_flow: 60, ovarian_hormone_feedback: 0.5,
+  });
+  assert.deepEqual(driven.flags.pendingSignals.map((p) => p.source),
+    Array(4).fill('external'), '四路都有外部输入时标 external');
+  // [5] 脉冲与周期相位关联；显式喂入与内建同值，对外读数逐字相同（默认等价）
+  assert.ok(builtinGnrhPulse('follicular') > builtinGnrhPulse('luteal'), '卵泡期脉冲快于黄体期');
+  assert.equal(builtin.gonadotropinDrive.lh, 5, '默认黄体期 LH 仍取内建曲线值');
+  assert.ok(builtin.bbtShift > 0, '默认黄体期仍升温');
+  assert.equal(at(1).dysmenorrheaPain, 100, '默认 d2 痛经读数不变');
+  const explicitDefault = at(1, {
+    gnrh_pulse: builtinGnrhPulse('menstrual'), gonadotropin_level: 1,
+    genital_blood_flow: 0, ovarian_hormone_feedback: 0,
+  });
+  assert.deepEqual(readouts(explicitDefault), readouts(noFlow), '显式喂入与内建同值的四路输入，对外读数逐字相同');
+  console.log(`解冻接口：脉冲 ${slowPulse.gnrhDrive.perDay}→${fastPulse.gnrhDrive.perDay}/d 使 LH ${slowPulse.gonadotropinDrive.lh}→${fastPulse.gonadotropinDrive.lh}；`
+    + `负反馈 1.0 使有效脉冲 ${fbLow.gnrhDrive.effectivePerDay}→${fbHigh.gnrhDrive.effectivePerDay}/d；`
+    + `供血 80 mL/min 使 d2 缺血 ${noFlow.ischemia}→${withFlow.ischemia}、疼痛 ${noFlow.dysmenorrheaPain}→${withFlow.dysmenorrheaPain}`);
+  console.log('N9 新增断言：脉冲↑→LH↑、负反馈→脉冲↓/LH↓、供血↑→缺血↓/痛↓、缺输入退回内建并标 builtin，共 19 条');
+
+  console.log('生殖系统自检：7 组断言通过');
 }
