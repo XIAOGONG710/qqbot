@@ -2019,12 +2019,16 @@ settleTo(mainPinned, END, { onMinute(s, t) {
     };
   }
 } });
+// 2026-12-06 出汗基线校准（4.8→1 mL/min，见 scripts/sim-body-thermal-motion.mjs 的
+// SWEAT_INSENSIBLE_MLMIN / SWEAT_ACTIVE_ONSET）后，经热-交感链传导到觉醒度：
+// t=1892 由 0.24310490481816222 降到 0.15159657163917167，全天末由 0.3208186309291487 降到
+// 0.20257655058955926。睡眠债、皮质醇、褪黑素三项不变（逐位相同），所以只更新这两个值。
 assert.equal(mainAt[1892].debt, 0.6041731560408958, '整分钟边界醒转：睡眠债与改动前逐位相同');
-assert.equal(mainAt[1892].arousal, 0.24310490481816222, '整分钟边界醒转：神经张力与改动前逐位相同');
+assert.equal(mainAt[1892].arousal, 0.15159657163917167, '整分钟边界醒转：神经张力（出汗校准后）');
 assert.equal(mainAt[1892].cortisol, 340.2339488981755, '整分钟边界醒转：皮质醇与改动前逐位相同');
 assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
 assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
-assert.equal(mainAt[END].arousal, 0.3208186309291487, `全天末神经张力与改动前逐位相同：${mainAt[END].arousal}`);
+assert.equal(mainAt[END].arousal, 0.20257655058955926, `全天末神经张力（出汗校准后）：${mainAt[END].arousal}`);
 assert.equal(mainAt[END].cortisol, 351.44139678048623, `全天末皮质醇与改动前逐位相同：${mainAt[END].cortisol}`);
 assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
 const relative = (a, b) => Math.abs(a - b) / Math.abs(a);

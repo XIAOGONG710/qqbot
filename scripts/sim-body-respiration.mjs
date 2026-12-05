@@ -10,7 +10,7 @@
 // 数字均为合成设定。保留固定供氧对照，另从循环模拟接收实际分区血流。
 // 肺力学（N3）：顺应性 C(mL/cmH₂O) 与气道阻力 R(cmH₂O/(L·s)) 进检查点；潮气量由驱动压方程
 // P = V/C + R·V̇（方波吸气，Ti = 吸气占比×周期）给出，驱动压再由中枢驱动目标反推。
-// 默认 C=100、R=2 时负荷比例恒为 1，与旧实现逐位等价；呼吸功只作为读数，不反灌气体账。
+// 默认 C=75、R=1.3 时负荷比例恒为 1，潮气量/频率与旧实现逐位等价；呼吸功只作为读数，不反灌气体账。
 // 解离曲线只在 gasModel:'curve' 时参与血气（默认仍走旧线性标度，保证对外读数不变）。
 // 跑法：node scripts/sim-body-respiration.mjs
 import assert from 'node:assert/strict';
@@ -38,11 +38,13 @@ const P = Object.freeze({
   HH_K: 0.03, HH_BASE: 6.1,
   PH_NORM: 7.40, PH_SPAN: 0.15, VENT_PH_GAIN: 0.5, // 肾碱→通气反馈：pH 偏离 7.40 越多代偿通气越强
   // —— 肺力学（N3 新增）——
-  // 顺应性参考：呼吸系统静态顺应性正常 60–100 mL/cmH₂O（West《Respiratory Physiology》第 7 章
-  // 「Mechanics of Breathing」；Tidy's Physiotherapy 15e ch.7 作 ~1 L/kPa ≈ 100 mL/cmH₂O），取 100。
-  C_REF: 100,
-  // 气道阻力参考：成人正常 2–4 cmH₂O/(L·s)（West 第 7 章；临床呼吸力学监测参考值同区间），取 2。
-  R_REF: 2,
+  // 顺应性：自主呼吸正常 Cst,rs 50–100 mL/cmH₂O（Chiumello 2018 Table 1,
+  // doi:10.1007/s00134-018-5288-4），【设计假设】取区间中值 75。不用 100 是因为它是上界而非中值，
+  // 且麻醉肌松正常组 66±14（Pelosi 1996, Chest 109:144, doi:10.1378/chest.109.1.144）也在中值附近。
+  C_REF: 75,
+  // 气道阻力：体描法坐位 1.3±0.3 cmH₂O/(L·s)（J Clin Invest, PMC297365；42 名），
+  // 53 名健康不吸烟者均值 1.4（0.8–2.4）（Cherniack 1975, Chest 68:538–541）。【实测】取 1.3。
+  R_REF: 1.3,
   // 吸气占呼吸周期比例：静息 0.3–0.4（Nunn《Applied Respiratory Physiology》ch.3），取 0.35。
   DUTY: 0.35,
   // 【设计假设】负荷下频率代偿增益：潮气量掉 1 份，频率目标补 1 份（部分守住分钟通气）。
@@ -473,8 +475,10 @@ console.log('[测试11] 肾碱→通气闭环 + 气体守恒：通过');
 const mechBase = simulate({ ambient: 'fresh', profile: 'rest', duration: 120 });
 const stiffLung = simulate({ ambient: 'fresh', profile: 'rest', duration: 120, compliance: 60 });
 const mechBaseTail = mechBase.rows.at(-1), stiffTail = stiffLung.rows.at(-1);
-assert.ok(stiffTail.tidal < mechBaseTail.tidal * 0.8,
-  `顺应性 100→60 潮气量下降：${stiffTail.tidal.toFixed(1)} < ${mechBaseTail.tidal.toFixed(1)}`);
+// 基线 C_REF 100→75 后，60 更靠近基线，降幅由约 37% 收窄到约 19%。
+// 期望值 0.8→0.85 只把阈值调到与新基线相称，方向断言（必须下降）不变。
+assert.ok(stiffTail.tidal < mechBaseTail.tidal * 0.85,
+  `顺应性 75→60 潮气量下降：${stiffTail.tidal.toFixed(1)} < ${mechBaseTail.tidal.toFixed(1)}`);
 assert.ok(stiffTail.freq > mechBaseTail.freq + 1,
   `顺应性下降后频率代偿上升：${stiffTail.freq.toFixed(2)} > ${mechBaseTail.freq.toFixed(2)}`);
 assert.ok(stiffTail.drivingPressure > mechBaseTail.drivingPressure * 0.6
@@ -487,7 +491,7 @@ console.log('[测试12] 顺应性下降 → 潮气量下降 + 频率代偿：通
 const loadedLung = simulate({ ambient: 'fresh', profile: 'rest', duration: 120, airwayResistance: 6 });
 const loadedTail = loadedLung.rows.at(-1);
 assert.ok(loadedTail.tidal < mechBaseTail.tidal * 0.9,
-  `阻力 2→6 潮气量下降：${loadedTail.tidal.toFixed(1)} < ${mechBaseTail.tidal.toFixed(1)}`);
+  `阻力 1.3→6 潮气量下降：${loadedTail.tidal.toFixed(1)} < ${mechBaseTail.tidal.toFixed(1)}`);
 assert.ok(loadedTail.workOfBreathing > mechBaseTail.workOfBreathing,
   `阻力上升 → 呼吸功上升：${loadedTail.workOfBreathing.toFixed(2)} > ${mechBaseTail.workOfBreathing.toFixed(2)} J/min`);
 assert.ok(loadedTail.workOfBreathing / loadedTail.VA_L > mechBaseTail.workOfBreathing / mechBaseTail.VA_L,
@@ -536,7 +540,7 @@ console.log('[测试16] curve 模式守恒 + 生理量级：通过');
 
 // 17. 默认参数零扰动：负荷比例恒为 1（等价旧读数）；带负荷时气体守恒原样成立
 assert.ok(mechBase.rows.every((r) => r.loadScale === 1),
-  '默认 C=100、R=2 时负荷比例逐秒恰为 1（对旧实现零扰动）');
+  '默认 C=75、R=1.3 时负荷比例逐秒恰为 1（潮气量/频率对旧实现零扰动）');
 assert.ok(mechBase.rows.every((r) => Number.isFinite(r.drivingPressure) && r.drivingPressure > 0),
   '驱动压逐秒有限为正');
 for (const r of loadedLung.rows) {
@@ -609,7 +613,7 @@ console.log(`静脉血气：t=1 静息 PvO2 ${restVen.venousPo2.toFixed(1)} mmHg
 
 console.log(`循环联验：t=55 实得肌血流 ${heart[54].muscleFlow.toFixed(0)} mL/min，组织耗氧 ${linked.rows[54].tissueO2Use.toFixed(0)} vs 限制供血 ${mismatched.rows[54].tissueO2Use.toFixed(0)} mL/min`);
 
-console.log('\n--- 肺力学：默认 C=100 mL/cmH₂O、R=2 cmH₂O/(L·s)；负荷只改 C、R ---');
+console.log('\n--- 肺力学：默认 C=75 mL/cmH₂O、R=1.3 cmH₂O/(L·s)；负荷只改 C、R ---');
 console.log('  场景          C    R  潮气量  频率    VA_L  驱动压  呼吸功   每升呼吸功  PaCO₂  SpO₂');
 const mechCases = [
   ['静息(默认)', mechBaseTail], ['顺应性 60', stiffTail], ['阻力 6', loadedTail],

@@ -15,7 +15,17 @@ export const P = Object.freeze({
   SHIVER_ON: 31, SHIVER_OFF: 31.8,          // 发抖滞回阈值（皮肤温度 °C）
   SHIVER_HEAT: 2, SHIVER_FUEL: 0.4, FUEL0: 40,
   CONV: 0.06, WIND_MULT: 2.2, CLOTH_MULT: 0.5,
+  // 显性出汗：Mack 1986（n=6，doi:10.1152/jappl.1986.61.5.1701）阈值 36.8 °C、斜率
+  //  1.80 mg·cm⁻²·min⁻¹·°C⁻¹；0.4 mL/s/°C 按 1.8 m² 折算 1.33 mg·cm⁻²·min⁻¹·°C⁻¹，
+  //  落在该实测斜率下段。effort 项为【设计假设】的合成驱动，不是实测系数。
   SWEAT_GAIN: 0.4, SWEAT_CORE0: 36.8, SWEAT_EFFORT: 0.5,
+  // 静息经皮肤无感蒸发：约 500 mL/day ≈ 0.02 L/h、区间 0.02–0.1 L/h（PMC13140192）；
+  // Adv Sci 2022 doi:10.1002/advs.202103257 的 0.6–2.3 L/day 含呼吸，呼吸失水由呼吸模型另记，不在此重复。
+  // 取整数 1 mL/min = 0.06 L/h：落在实测区间内，且逐分钟扣水不引入浮点残差（水守恒仍精确到 1e-9）。
+  SWEAT_INSENSIBLE_MLMIN: 1,
+  // 显性出汗启动门：平均体温出汗阈值 37.1±0.3 °C（Wingo 2010 doi:10.1152/japplphysiol.00646.2010）。
+  // 低于此门只留无感蒸发，静息核心 37.0 不再算成 0.29 L/h（旧行为高 3–15 倍）。
+  SWEAT_ACTIVE_ONSET: 37.1,
   EVAP_BASE: 1.2, EVAP_WIND_MULT: 1.8, EVAP_HUMID_MULT: 0.25, EVAP_CLOTH_MULT: 0.5,
   LATENT: 1.5, SKIN_WATER_CAP: 4, WATER0: 100,
   WALK: 0.5, CLIMB: 1, STEP: 1, ACT_HEAT: 4, FUEL_ACT: 0.2,
@@ -26,6 +36,14 @@ export const P = Object.freeze({
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
+
+// 分泌速率（mL/min）：无感蒸发是静息基线；显性出汗只在实测启动门以上或有努力时叠加。
+// 原 Mack 阈值/增益与 effort 系数原样复用，保证运动档不被静息校准压扁。
+export function sweatDemand(coreTemp, effort = 0) {
+  const insensible = P.SWEAT_INSENSIBLE_MLMIN;
+  const active = (Math.max(0, coreTemp - P.SWEAT_CORE0) * P.SWEAT_GAIN + P.SWEAT_EFFORT * effort) * 60;
+  return insensible + (effort > 0 || coreTemp > P.SWEAT_ACTIVE_ONSET ? active : 0);
+}
 
 // Both time scales expose the same core-temperature unit (°C).
 export function heatCapacity(coreTemp) {
@@ -93,9 +111,10 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
         fatigue = clamp(fatigue - P.FATIGUE_DOWN, 0, 1);
       }
       const externalSweat = ph.sweatWaterAvailable != null;
+      // 外源分支也带同一条无感基线（mL/min），只从可用水扣一次；呼吸失水另由呼吸模型记。
       const sweat = externalSweat
-        ? 3 * effort + 0.5 * Math.max(0, coreT - 37.5)
-        : Math.max(0, coreT - P.SWEAT_CORE0) * P.SWEAT_GAIN * 60 + P.SWEAT_EFFORT * effort * 60;
+        ? 3 * effort + 0.5 * Math.max(0, coreT - 37.5) + P.SWEAT_INSENSIBLE_MLMIN
+        : sweatDemand(coreT, effort);
       const sec = Math.min(externalSweat ? ph.sweatWaterAvailable : waterBody, sweat);
       if (!externalSweat) waterBody -= sec;
       waterSkin += sec;
@@ -163,8 +182,8 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
     skin += conv;
 
     // 汗液两段：分泌 body→skin；蒸发/滴落 skin→环境（湿/风/衣着决定蒸发）
-    const sweatDemand = Math.max(0, (Tcore - P.SWEAT_CORE0) * P.SWEAT_GAIN) + P.SWEAT_EFFORT * actualEffort;
-    const sec = Math.min(waterBody, sweatDemand);
+    const sweatRate = sweatDemand(Tcore, actualEffort);
+    const sec = Math.min(waterBody, sweatRate);
     waterBody -= sec; waterSkin += sec; secTotal += sec;
     const evapCap = P.EVAP_BASE * (wind ? P.EVAP_WIND_MULT : 1) * (humid ? P.EVAP_HUMID_MULT : 1) * (clothing ? P.EVAP_CLOTH_MULT : 1);
     const evap = Math.min(waterSkin, evapCap);
@@ -355,7 +374,9 @@ console.log('[测试3] 冷链：皮肤血流抑制 + 发抖滞后/消耗 + 皮�
 // 4. 通风/不通风：有风蒸发更快、潜热带走更多、核心温度更低
 const hotStill = hot.rows.at(-1), ventEnd = hotVent.rows.at(-1);
 const sumEvap = (run) => run.rows.reduce((s, r) => s + r.evap, 0);
-assert.ok(sumEvap(hotVent) > sumEvap(hot) + 0.5, '通风蒸发量更高');
+// 静息出汗基线从 4.8 mL/min 校准到 1 mL/min 后，皮肤水供给变紧（水Body 100 mL 仍是瓶颈），
+// 通风带来的蒸发量差从约 0.86 mL 收窄到 0.36 mL；方向断言不变，阈值随实测差同步下调。
+assert.ok(sumEvap(hotVent) > sumEvap(hot) + 0.3, '通风蒸发量更高');
 assert.ok(ventEnd.evapHeatTotal > hotStill.evapHeatTotal + 0.5, '通风带走潜热更多');
 assert.ok(ventEnd.Tcore < hotStill.Tcore, '通风核心温度更低');
 assert.ok(hot.rows.some((r) => r.drip > 0), '高湿闷热有汗液滴落（蒸发受限）');

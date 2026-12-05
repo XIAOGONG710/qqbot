@@ -59,7 +59,12 @@ const CAO2 = 1.34 * P.HB * P.SPO2 / 100 + 0.003 * P.PAO2; // mL O2/L ≈171，�
 // 静息基线肾供血：由既有静息量推导，不另立一套真相。
 const REST_CO = P.HR0 * P.SV_PER_ML * P.CENTRAL0; // 4900 mL/min
 const REST_OTHER = REST_CO - P.BRAIN_FLOW0 - P.HEART_PCT * REST_CO - P.MUSCLE_REST; // 3020 mL/min
-const RENAL_FLOW0 = REST_OTHER * P.RENAL_OTHER_SHARE; // ≈1087 mL/min
+// 【实测口径】这是肾血流量 RBF（≈1000–1200 mL/min，Anaesth Intensive Care Med 2024 综述，
+// https://www.sciencedirect.com/science/article/abs/pii/S147202992400047X；Feher《Quantitative Human
+// Physiology》2e 亦作 >1 L/min），不是肾血浆流量 RPF（600–650 mL/min，PAH 清除率口径）。
+// 1087 对 RBF 是 0.9–1.1×；若被当作 RPF 用会高约 1.7 倍。下游要 RPF 必须先除以 (1−Hct)，
+// 不得把这个数直接当血浆流量使用。详见 docs/handoff/2026-12-06-proxy-measurements.md §4。
+const RENAL_FLOW0 = REST_OTHER * P.RENAL_OTHER_SHARE; // ≈1087 mL/min（RBF，非 RPF）
 const DURATION = 100, STAND_AT = 21, WALK_END = 70, SIT_AT = 71;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
