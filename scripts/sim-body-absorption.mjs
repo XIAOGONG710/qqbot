@@ -150,6 +150,47 @@ near(variant.pool, glucose.pool, '其余营养不进血糖：池一致');
 near(variant.uptake, glucose.uptake, '其余营养不进血糖：摄取一致');
 console.log('[测试6] 联合水账与营养账精确、其余营养分账：通过');
 
+// ---- 测试 7：食物水单独一条流进体液账，与饮水可分 ----
+const foodMeal = { id: 'fw-meal', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12 };
+const foodOnly = run({ events: [foodMeal], until: DURATION });
+const drinkOnly = run({ events: [{ id: 'fw-drink', t: 1, kind: 'drink', w: 300 }], until: DURATION });
+assert.equal(foodOnly.state.totalMeal.foodW, 300, '餐水 300 mL 记入食物水分账');
+assert.equal(drinkOnly.state.totalMeal.foodW, 0, '饮水不得记入食物水分账');
+assert.ok(foodOnly.state.absorbed.foodW > 0, '食物水须进入吸收流（体液账入口）');
+assert.equal(drinkOnly.state.absorbed.foodW, 0, '纯饮水场景食物水吸收必须为零');
+const foodAndDrink = run({ events: [foodMeal, { id: 'fw-drink2', t: 2, kind: 'drink', w: 500 }], until: DURATION });
+assert.ok(foodAndDrink.state.absorbed.foodW > 0
+  && foodAndDrink.state.absorbed.foodW < foodAndDrink.state.absorbed.w,
+  '餐+饮场景食物水只是吸收水的子集，可被区分');
+const wsFood = simulate({ absorbStream: foodOnly.flows.map((f) => f.absorb.foodW), mealSalt: 0 });
+const wsDrink = simulate({ absorbStream: drinkOnly.flows.map((f) => f.absorb.w - f.absorb.foodW), mealSalt: 0 });
+near(wsFood.streamWaterTotal, foodOnly.state.absorbed.foodW, '食物水流水全部进入泌尿体液账');
+near(wsDrink.streamWaterTotal, drinkOnly.state.absorbed.w, '饮水流水全部进入泌尿体液账');
+assert.ok(wsFood.streamWaterTotal > 0 && wsDrink.streamWaterTotal > 0, '两路水都必须实际到账');
+near(wsFood.streamWaterTotal + wsDrink.streamWaterTotal,
+  foodOnly.state.absorbed.w + drinkOnly.state.absorbed.w, '食物水+饮水=两路吸收水之和');
+assert.ok(foodOnly.flows.every((f) => f.absorb.foodW <= f.absorb.w + TOL), '食物水流水不得超过总水流水');
+console.log(`[测试7] 食物水 ${wsFood.streamWaterTotal.toFixed(1)} mL / 饮水 ${wsDrink.streamWaterTotal.toFixed(1)} mL 分账入体液账：通过`);
+
+// ---- 测试 8：成分动力学改变下游 timing，食物水流仍守恒 ----
+const fiberMeal = { ...foodMeal, id: 'fw-fiber', composition: { fiber: 40, volume: 377 } };
+const fiberDigest = run({ events: [fiberMeal], until: DURATION });
+const firstTen = (arr) => arr.slice(0, 10).reduce((a, b) => a + b, 0);
+assert.ok(firstTen(fiberDigest.flows.map((f) => f.absorb.foodW))
+  < firstTen(foodOnly.flows.map((f) => f.absorb.foodW)),
+  '高纤维餐前 10 分钟进入体液账的食物水应更少（排空延缓）');
+const fiberLedger = newLedger();
+const fiberGlucose = newGlucose();
+deliverAll(fiberLedger, fiberGlucose, fiberDigest.flows);
+near(fiberLedger.delivered.w.reduce((a, b) => a + b, 0), fiberDigest.state.absorbed.w,
+  '高纤维餐吸收水仍全部投递到下游');
+near(simulate({ absorbStream: fiberLedger.delivered.w, mealSalt: 0 }).streamWaterTotal,
+  fiberDigest.state.absorbed.w, '高纤维餐下游体液账仍守恒');
+assert.equal(fiberDigest.state.lastComposition.fiberAssumed, false, '显式纤维不得标为设计假设');
+assert.equal(foodOnly.state.lastComposition.fiberAssumed, true, '缺纤维的历史餐须标注设计假设');
+assert.equal(foodOnly.state.lastComposition.mod, 1, '历史餐半衰期倍数保持 1，对外读数不受影响');
+console.log('[测试8] 成分改变下游 timing、收据与体液账仍守恒：通过');
+
 // ---- 输出 ----
 console.log('\n--- 真实联动（消化 → 泌尿 / 血糖）---');
 console.log(

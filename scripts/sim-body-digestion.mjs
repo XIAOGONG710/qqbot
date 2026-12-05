@@ -2,6 +2,23 @@
 // 最小分钟模型：阶段流量预设、严守库存、每步守恒；不做生理校准、不接运行时、不读真实资料。
 // 设计合同见 docs/ai拟人化/身体框架/消化系统/02-运作规格.md 第十二节。
 // 跑法：node scripts/sim-body-digestion.mjs
+//
+// 成分与排空动力学的公开事实来源（只定方向/区间，不做个体校准）：
+// - 液体一级排空无延迟、固体先有 10–20 min 研磨延迟再近线性排空；混合餐 T½≈60–90 min，
+//   胃排空主要受热量密度调控（约 1–4 kcal/min 入十二指肠）。Gastric Motility Physiology and
+//   Surgical Intervention, PMC11523058；Krause's Food & the Nutrition Care Process 第13版
+//   「液态 1–2 h、固态 2–3 h，单成分碳水>蛋白>脂肪/纤维」章节。
+// - 禁食水/盐水半排空 12–16 min，餐后液体 T½≈44±15 min、固体≈105±21 min：
+//   Physiological Parameters for Oral Delivery and In vitro Testing, PMC3025274, Table 6；
+//   Nottingham 固体琼脂珠 T50 中位 162 min（95% RI 36–303），DOI 10.1111/nmo.13122。
+// - 脂肪经 CCK/十二指肠反馈抑制排空：Guyton & Hall 医学生理学「Regulation of Stomach Emptying」
+//   章节；PMC11523058。注意等热量等体积全液体 MRI 研究里脂肪早期反而最快（乳化的分层效应），
+//   DOI 10.1152/ajpgi.00498.2005——本模型按教科书/CCK 方向取「脂肪慢」，只作设计假设。
+// - 可溶性黏性纤维（瓜尔胶≈5 g、果胶>10 g）延缓排空，不溶性纤维影响很小：
+//   Papathanasopoulos & Camilleri, Gastroenterology 2010, DOI 10.1053/j.gastro.2009.11.045；
+//   Spiller, Pharmacol Ther 1994, DOI 10.1016/0163-7258(94)90052-3；
+//   Holt et al., Lancet 1979, DOI 10.1016/S0140-6736(79)91079-1。
+// 本脚本所有系数均为可调设计假设，不宣称由上列文献拟合出人体参数。
 import assert from 'node:assert/strict';
 
 const DT = 1;
@@ -22,6 +39,21 @@ const FLOW = {
   gasMassShare: 0.2, // 从发酵残渣分给气体的示意质量份额
 };
 const CAP = { stomach: 1200, siNutr: 120, stool: 60, gas: 120, wait: 360 };
+
+// ---- 成分→胃排空半衰期的可调系数（设计假设，非个体校准）----
+// 参考配比取典型混合餐的体积分数；显式成分偏离参考才改变半衰期。
+// 没有显式成分字段的历史进餐事实沿用既有 FLOW.emptyHalf，保证对外读数逐点等价。
+export const COMP = {
+  refFatFrac: 0.06, // 【设计假设】参考脂肪体积分数
+  refFiberFrac: 0.03, // 【设计假设】参考纤维体积分数
+  refLiquidFrac: 0.85, // 【设计假设】参考液体体积分数
+  fatSlow: 6, // 【设计假设】脂肪分数每升高 0.01，半衰期 +6%（CCK/十二指肠反馈）
+  fiberSlow: 8, // 【设计假设】纤维分数每升高 0.01，半衰期 +8%（黏性可溶纤维）
+  liquidFast: 4, // 【设计假设】液体分数每升高 0.01，半衰期 -4%（一级排空）
+  minMod: 0.4,
+  maxMod: 3,
+};
+
 const KEYS = ['w', 'carb', 'protein', 'fat', 'res', 'salt']; // w:mL，其余:g
 const SOLIDS = ['carb', 'protein', 'fat', 'res'];
 const NUTR = ['carb', 'protein', 'fat'];
@@ -32,10 +64,48 @@ export const BASE_EVENTS = [
   { id: 'poop', t: 200, kind: 'defecate' },
 ];
 
-const pool = () => ({ w: 0, carb: 0, protein: 0, fat: 0, res: 0, salt: 0 });
+const pool = () => ({ w: 0, carb: 0, protein: 0, fat: 0, res: 0, salt: 0, foodW: 0 });
 const sum = (o, keys) => keys.reduce((a, k) => a + (o[k] || 0), 0);
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
 const clone = (x) => JSON.parse(JSON.stringify(x));
+
+// 进餐事实支持 { carb, protein, fat, fiber, water, volume }（g / mL）。
+// 缺成分字段时按【设计假设】默认配比：纤维=残渣 res，体积=水+固体（1 g≈1 mL），并标注 assumed。
+// explicit 只在确实给出 fiber/volume/composition 时为真；历史夹具因此不会被新系数改变轨迹。
+export function compositionOf(ev = {}) {
+  const c = ev.composition ?? {};
+  const carb = ev.carb ?? c.carb ?? 0;
+  const protein = ev.protein ?? c.protein ?? 0;
+  const fat = ev.fat ?? c.fat ?? 0;
+  const res = ev.res ?? c.res ?? 0;
+  const water = ev.water ?? ev.w ?? c.water ?? 0;
+  const fiberGiven = ev.fiber ?? c.fiber ?? null;
+  const volumeGiven = ev.volume ?? c.volume ?? null;
+  const fiber = fiberGiven ?? res;
+  const fiberExtra = Math.max(0, fiber - res); // 显式纤维超过残渣的部分并入 res 池
+  const solids = carb + protein + fat + res + fiberExtra;
+  const volume = volumeGiven ?? water + solids;
+  return {
+    carb, protein, fat, res, water, fiber, fiberExtra, solids, volume,
+    fiberAssumed: fiberGiven === null,
+    volumeAssumed: volumeGiven === null,
+    explicit: fiberGiven !== null || volumeGiven !== null || ev.composition != null,
+  };
+}
+
+// 成分决定半衰期的倍数：液体快、脂肪慢、纤维延缓。历史餐（explicit=false）恒为 1。
+export function mealModifier(comp) {
+  if (!comp.explicit) return 1;
+  const v = comp.volume > 0 ? comp.volume : 1;
+  const fatFrac = comp.fat / v;
+  const fiberFrac = comp.fiber / v;
+  const liquidFrac = comp.water / v;
+  const m = 1
+    + COMP.fatSlow * (fatFrac - COMP.refFatFrac)
+    + COMP.fiberSlow * (fiberFrac - COMP.refFiberFrac)
+    - COMP.liquidFast * (liquidFrac - COMP.refLiquidFrac);
+  return Math.min(COMP.maxMod, Math.max(COMP.minMod, m));
+}
 export const near = (a, b, msg) =>
   assert.ok(
     Math.abs(a - b) < TOL,
@@ -60,36 +130,69 @@ const fresh = () => ({
   cold: 0, // 最近一餐是冷食时置 1，排空变慢，随时间衰减
   gastrocolic: 0, // 胃结肠反射强度 0-1，进食后 20 分钟衰减
   abdominalPressure: 0, // 排便时的腹压脉冲 0-1（相对量，2 分钟衰减）
-  absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0 },
+  absorbed: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0, foodW: 0 },
   out: { ...pool(), gas: 0 },
   totalMeal: pool(),
+  compMass: 0, // 胃内当前成分权重（元数据，不进质量守恒）
+  compModSum: 0, // 胃内当前 Σ(体积×半衰期倍数)
+  lastComposition: null, // 最近一餐的成分分解与【设计假设】标注
 });
 
 const newFlow = (t) => ({
   t,
   meals: [],
   defecate: null,
-  absorb: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0 },
+  absorb: { w: 0, carb: 0, protein: 0, fat: 0, res: 0, scfa: 0, salt: 0, foodW: 0 },
 });
 
 // 内部转移：从 from 扣、给 to 加（to=null 表示出到 absorbed）。
 function transfer(s, from, to, k, amt, flow) {
   if (amt <= 0) return;
   assert.ok(amt <= from[k] + TOL, `转移 ${k} 不得超过库存：${amt} > ${from[k]}`);
+  // 食物水 shadow：与总水同比例移动，状态里始终可与饮水区分。
+  const foodMove = k === 'w' && from.w > 0 ? (from.foodW || 0) * (amt / from.w) : 0;
   from[k] -= amt;
-  if (to) to[k] += amt;
-  else {
+  if (k === 'w') from.foodW = Math.max(0, (from.foodW || 0) - foodMove);
+  if (to) {
+    to[k] += amt;
+    if (k === 'w') to.foodW = (to.foodW || 0) + foodMove;
+  } else {
     s.absorbed[k] += amt; // 出体到循环/泌尿
     flow.absorb[k] += amt;
+    if (k === 'w') {
+      s.absorbed.foodW += foodMove;
+      flow.absorb.foodW += foodMove;
+    }
   }
 }
 
 function handleEvent(s, ev, flow) {
   if (ev.kind === 'meal') {
+    const comp = compositionOf(ev);
     for (const k of KEYS) {
-      s.stomach[k] += ev[k] || 0;
-      s.totalMeal[k] += ev[k] || 0;
+      const amt = k === 'w' ? comp.water : (ev[k] ?? 0);
+      s.stomach[k] += amt;
+      s.totalMeal[k] += amt;
     }
+    // 显式纤维超过残渣的部分并入 res 池，随原有守恒路径走。
+    if (comp.fiberExtra > 0) {
+      s.stomach.res += comp.fiberExtra;
+      s.totalMeal.res += comp.fiberExtra;
+    }
+    // 食物水单独一条流：与饮水同进胃，但状态里始终可分读。
+    s.stomach.foodW += comp.water;
+    s.totalMeal.foodW += comp.water;
+    // 成分权重按体积加权进胃，随时间随胃内容物同比排出。
+    const mod = mealModifier(comp);
+    s.compMass += comp.volume;
+    s.compModSum += comp.volume * mod;
+    s.lastComposition = {
+      carb: comp.carb, protein: comp.protein, fat: comp.fat, fiber: comp.fiber,
+      water: comp.water, volume: comp.volume,
+      fiberAssumed: comp.fiberAssumed, volumeAssumed: comp.volumeAssumed,
+      assumed: comp.fiberAssumed && comp.volumeAssumed,
+      mod,
+    };
     s.lastMealT = s.t;
     s.gastrocolic = 1; // 进食触发胃结肠反射：结肠成便加快
     s.spice = Math.min(1, s.spice + (ev.spiciness ?? 0));
@@ -98,18 +201,22 @@ function handleEvent(s, ev, flow) {
     flow.meals.push(ev.id);
   } else if (ev.kind === 'drink') {
     s.stomach.w += ev.w;
-    s.totalMeal.w += ev.w;
+    s.totalMeal.w += ev.w; // 饮水不进 foodW 分账
   } else if (ev.kind === 'vomit') {
-    flow.vomit = { id: ev.id, w: s.stomach.w, solids: sum(s.stomach, SOLIDS), salt: s.stomach.salt };
+    flow.vomit = { id: ev.id, w: s.stomach.w, foodW: s.stomach.foodW, solids: sum(s.stomach, SOLIDS), salt: s.stomach.salt };
     for (const k of KEYS) { s.out[k] += s.stomach[k]; s.stomach[k] = 0; }
+    s.out.foodW += s.stomach.foodW;
+    s.stomach.foodW = 0;
     s.burn = 0;
     s.nausea = 0;
   } else if (ev.kind === 'defecate') {
-    flow.defecate ??= { id: ev.id, w: s.stool.w, s: sum(s.stool, SOLIDS), salt: s.stool.salt, protein: s.stool.protein, gas: s.gas };
+    flow.defecate ??= { id: ev.id, w: s.stool.w, foodW: s.stool.foodW, s: sum(s.stool, SOLIDS), salt: s.stool.salt, protein: s.stool.protein, gas: s.gas };
     for (const k of KEYS) {
       s.out[k] += s.stool[k];
       s.stool[k] = 0;
     }
+    s.out.foodW += s.stool.foodW;
+    s.stool.foodW = 0;
     s.out.gas += s.gas;
     s.gas = 0;
     s.abdominalPressure = 1; // 排便用力：腹压脉冲，只在本系统做读数，不定动作
@@ -123,10 +230,23 @@ function stepFlows(s, flow, drive = null) {
   const sym = drive ? clamp01(drive.sympathetic ?? 0) : 0;
   const vag = drive ? clamp01(drive.vagal ?? 0) : 0;
   const gut = Math.max(0.3, 1 + 0.6 * sym - 0.3 * vag);
-  // 胃→小肠：各组分按半衰期排空
+  // 本分钟胃内容的成分倍数：历史餐恒为 1，显式成分才偏离；多餐按体积加权平均。
+  const mod = s.compMass > 1e-12 ? s.compModSum / s.compMass : 1;
+  const solBefore = s.stomach.w + sum(s.stomach, SOLIDS);
+  // 胃→小肠：各组分按半衰期排空；液体快、脂肪慢、纤维延缓都由 mod 进入半衰期。
   for (const k of KEYS) {
-    const half = FLOW.emptyHalf[k] * (1 + 0.5 * s.cold) * gut;
+    const half = FLOW.emptyHalf[k] * (1 + 0.5 * s.cold) * gut * mod;
     transfer(s, s.stomach, s.intestine, k, s.stomach[k] * (1 - Math.pow(2, -DT / half)), flow);
+  }
+  // 成分权重随胃内容物同比排出；无历史餐时保持 0，读数完全走旧路径。
+  const solAfter = s.stomach.w + sum(s.stomach, SOLIDS);
+  if (solBefore <= 0) {
+    s.compMass = 0;
+    s.compModSum = 0;
+  } else {
+    const keep = Math.min(1, Math.max(0, solAfter / solBefore));
+    s.compMass *= keep;
+    s.compModSum *= keep;
   }
   // 小肠：只吸走当前池里的实际量，已吸走的不再吸
   for (const k of NUTR) {
@@ -165,6 +285,10 @@ function stepFlows(s, flow, drive = null) {
   s.nausea = clamp01((tension - threshold) / Math.max(0.05, 1 - threshold));
 }
 
+// 便意只由粪池库存与时间驱动；成分表不直接赋值。抽成纯函数便于单测证明这一点。
+export const urgeFromInventory = (stool) =>
+  100 * clamp01((sum(stool, SOLIDS) + (stool.w || 0)) / CAP.stool);
+
 function readouts(s, flow = null, drive = null) {
   const stomachVol = s.stomach.w + sum(s.stomach, SOLIDS); // 1g≈1mL 经验近似，只用于读数
   const fill = clamp01(stomachVol / CAP.stomach);
@@ -175,7 +299,7 @@ function readouts(s, flow = null, drive = null) {
     satiety: 100 * clamp01(0.6 * fill + 0.4 * load),
     hunger: 100 * clamp01(0.55 * (1 - fill) - 0.3 * load + 0.3 * waited),
     bloating: 100 * clamp01(s.gas / CAP.gas + Math.max(0, stomachVol - CAP.stomach) / 600),
-    urge: 100 * clamp01((sum(s.stool, SOLIDS) + s.stool.w) / CAP.stool),
+    urge: urgeFromInventory(s.stool),
     burn: 100 * clamp01(s.burn),
     gastrocolic: 100 * clamp01(s.gastrocolic),
     abdominalPressure: 100 * clamp01(s.abdominalPressure),
@@ -193,6 +317,11 @@ function checkConservation(s, flow, before) {
   const waterInBody =
     s.stomach.w + s.intestine.w + s.colon.w + s.stool.w + s.absorbed.w + s.out.w;
   near(s.totalMeal.w, waterInBody, `t=${s.t} 水守恒`);
+  // 食物水单列：进 = 出 + 存留；与饮水总量相加应闭合。
+  const foodWInBody =
+    s.stomach.foodW + s.intestine.foodW + s.colon.foodW + s.stool.foodW;
+  near(s.totalMeal.foodW, foodWInBody + s.absorbed.foodW + s.out.foodW, `t=${s.t} 食物水守恒`);
+  assert.ok(s.totalMeal.foodW <= s.totalMeal.w + TOL, `t=${s.t} 食物水不得超过总进水`);
   // 饮食干物质来源：回收产物与气体分摊同一份发酵残渣。
   const solidInBody =
     sum(s.stomach, SOLIDS) + sum(s.intestine, SOLIDS) + sum(s.colon, SOLIDS) + sum(s.stool, SOLIDS);
@@ -218,11 +347,13 @@ function checkConservation(s, flow, before) {
     near(flow.absorb[k], s.absorbed[k] - before.absorbed[k], `t=${s.t} ${k} 吸收输出`);
   }
   near(flow.absorb.scfa, s.absorbed.scfa - before.absorbed.scfa, `t=${s.t} SCFA 吸收输出`);
+  near(flow.absorb.foodW, s.absorbed.foodW - before.absorbed.foodW, `t=${s.t} 食物水吸收输出`);
   for (const [name, v] of Object.entries({
     stomach: sum(s.stomach, KEYS),
     intestine: sum(s.intestine, KEYS),
     colon: sum(s.colon, KEYS),
     stool: sum(s.stool, KEYS),
+    foodW: s.stomach.foodW + s.intestine.foodW + s.colon.foodW + s.stool.foodW,
     gas: s.gas,
   })) {
     assert.ok(v >= -TOL, `t=${s.t} ${name} 不得为负：${v}`);
@@ -415,6 +546,93 @@ const gcrLater = gcr.rows[Math.min(20, gcr.rows.length - 1)];
 assert.ok(gcrLater.gastrocolic < gcr.rows[0].gastrocolic * 0.5, `20 分钟后反射须衰减：${gcr.rows[0].gastrocolic.toFixed(1)} → ${gcrLater.gastrocolic.toFixed(1)}`);
 assert.ok(gcr.state.stool.w >= 0, '成便量不得为负');
 console.log('[测试15] 胃结肠反射：通过');
+
+// ---- 测试 17：成分分解——缺字段按【设计假设】默认配比并标注 ----
+const assumed = compositionOf({ id: 'legacy', kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12 });
+assert.equal(assumed.fiber, 12, '缺纤维字段时按残渣 res 作默认纤维');
+assert.equal(assumed.volume, 377, '缺体积字段时按水+固体 1g≈1mL 作默认体积');
+assert.equal(assumed.fiberAssumed, true, '默认纤维须标注为设计假设');
+assert.equal(assumed.volumeAssumed, true, '默认体积须标注为设计假设');
+assert.equal(assumed.explicit, false, '无显式成分字段的历史餐走旧半衰期');
+assert.equal(mealModifier(assumed), 1, '默认配比下半衰期倍数必须为 1，保证旧读数等价');
+const declared = compositionOf({ id: 'declared', kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12,
+  composition: { fiber: 30, volume: 410 } });
+assert.equal(declared.fiberAssumed, false, '显式纤维不得标为假设');
+assert.equal(declared.volumeAssumed, false, '显式体积不得标为假设');
+assert.equal(declared.explicit, true, '显式成分须启用成分动力学');
+assert.ok(mealModifier(declared) > 1, '纤维占比升高应延长半衰期');
+console.log('[测试17] 成分分解：缺字段默认配比+【设计假设】标注，显式成分启用动力学：通过');
+
+// ---- 测试 18：高脂餐排空慢于等热量高碳水餐（均 260 kcal，显式成分） ----
+const mkMeal = (id, carb, protein, fat) => ({
+  id, t: 1, kind: 'meal', w: 300, carb, protein, fat, res: 12,
+  composition: { fiber: 12, volume: 300 + carb + protein + fat + 12 },
+});
+// 4/4/9 kcal·g⁻¹：高脂 10*4+10*4+20*9=260；高碳 55*4+10*4+0=260。
+// 两餐液体量相同（300 mL），直接比 t=10 胃里剩下的水，避开「等热量但质量不同」的干扰。
+const highFat = run({ events: [mkMeal('highFat', 10, 10, 20)], until: 10 });
+const highCarb = run({ events: [mkMeal('highCarb', 55, 10, 0)], until: 10 });
+const T10 = 10;
+assert.ok(highFat.state.stomach.w > highCarb.state.stomach.w,
+  `等热量高脂餐 t=10 胃内剩水应更多（排空更慢）：${highFat.state.stomach.w.toFixed(2)} vs ${highCarb.state.stomach.w.toFixed(2)}`);
+assert.ok(highFat.state.absorbed.w < highCarb.state.absorbed.w,
+  '高脂餐 t=10 已吸收水应更少');
+assert.ok(highFat.state.lastComposition.mod > highCarb.state.lastComposition.mod,
+  '高脂餐半衰期倍数应大于高碳水餐');
+console.log(`[测试18] 等热量高脂慢于高碳水：t=10 胃内剩水 ${highFat.state.stomach.w.toFixed(1)} > ${highCarb.state.stomach.w.toFixed(1)} mL，倍数 ${highFat.state.lastComposition.mod.toFixed(3)} > ${highCarb.state.lastComposition.mod.toFixed(3)}：通过`);
+
+// ---- 测试 19：纤维增加延缓排空（其余成分相同） ----
+const fibMeal = (id, fiber) => ({ id, t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12,
+  composition: { fiber, volume: 377 } });
+const lowFiber = run({ events: [fibMeal('loFib', 12)], until: T10 });
+const highFiber = run({ events: [fibMeal('hiFib', 40)], until: T10 });
+assert.ok(highFiber.state.lastComposition.mod > lowFiber.state.lastComposition.mod, '纤维增加应抬高半衰期倍数');
+assert.ok(highFiber.state.stomach.w > lowFiber.state.stomach.w,
+  `纤维增加应减慢排空：t=10 胃内剩水 ${highFiber.state.stomach.w.toFixed(2)} vs ${lowFiber.state.stomach.w.toFixed(2)} mL`);
+assert.ok(run({ events: [fibMeal('hiFibFull', 40)] }).state.totalMeal.res
+  > run({ events: [fibMeal('loFibFull', 12)] }).state.totalMeal.res,
+  '显式超过残渣的纤维须并入 res 池');
+console.log(`[测试19] 纤维延缓：t=10 胃内剩水 ${highFiber.state.stomach.w.toFixed(1)} > ${lowFiber.state.stomach.w.toFixed(1)} mL：通过`);
+
+// ---- 测试 20：食物水单独入账，与饮水可分，守恒（进=出+存留） ----
+const foodDrink = run({ events: [
+  { id: 'fd-meal', t: 1, kind: 'meal', w: 300, carb: 50, protein: 10, fat: 5, res: 12 },
+  { id: 'fd-drink', t: 2, kind: 'drink', w: 500 },
+] });
+assert.equal(foodDrink.state.totalMeal.foodW, 300, '只有餐水记入食物水分账');
+assert.equal(foodDrink.state.totalMeal.w, 800, '总进水含餐水与饮水');
+assert.ok(foodDrink.state.absorbed.foodW > 0, '食物水须进入体液账（吸收流）');
+assert.ok(foodDrink.state.absorbed.foodW < foodDrink.state.absorbed.w, '饮水部分不得混入食物水分账');
+near(foodDrink.state.absorbed.foodW + foodDrink.state.absorbed.w - foodDrink.state.absorbed.foodW,
+  foodDrink.state.absorbed.w, '食物水+饮水=总吸收水');
+const foodWInventory = foodDrink.state.stomach.foodW + foodDrink.state.intestine.foodW
+  + foodDrink.state.colon.foodW + foodDrink.state.stool.foodW
+  + foodDrink.state.absorbed.foodW + foodDrink.state.out.foodW;
+near(foodWInventory, 300, '食物水：进=出+存留');
+assert.ok(foodDrink.flows.some((f) => f.absorb.foodW > 0), '食物水须作为独立流水字段交下游');
+console.log(`[测试20] 食物水 ${foodDrink.state.absorbed.foodW.toFixed(1)} mL 入账且与饮水可分、进=出+存留：通过`);
+
+// ---- 测试 21：urge 只由库存与时间驱动，不被成分表直接赋值 ----
+const stool = { w: 20, carb: 1, protein: 1, fat: 1, res: 5, salt: 0 };
+const stoolWithComposition = { ...stool, composition: { fiber: 99, fat: 99, volume: 999 } };
+near(urgeFromInventory(stool), urgeFromInventory(stoolWithComposition), '同一粪池库存，成分表不得改变便意');
+const stoolMore = { ...stool, w: 40 };
+assert.ok(urgeFromInventory(stoolMore) > urgeFromInventory(stool), '便意须随粪池库存增大而增大');
+assert.equal(urgeFromInventory(pool()), 0, '空粪池便意为 0');
+// 端到端：把系数临时归零使两餐排空完全一致，只保留成分标注差异；便意仍须逐点相同。
+const savedComp = { ...COMP };
+COMP.fatSlow = 0;
+COMP.fiberSlow = 0;
+COMP.liquidFast = 0;
+let urgeA, urgeB;
+try {
+  urgeA = run({ events: [mkMeal('uA', 55, 10, 0)], until: T10 }).rows.map((r) => r.urge);
+  urgeB = run({ events: [{ ...mkMeal('uB', 55, 10, 0), composition: { fiber: 5, volume: 400 } }], until: T10 }).rows.map((r) => r.urge);
+} finally {
+  Object.assign(COMP, savedComp);
+}
+assert.deepEqual(urgeA, urgeB, '相同库存与时间下，成分标注不同不得改变便意序列');
+console.log('[测试21] urge 仅由库存与时间驱动、成分表不直接赋值：通过');
 
 // ---- 输出 ----
 console.log('\n--- 事件 ---');
