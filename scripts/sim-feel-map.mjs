@@ -82,7 +82,9 @@ export function fatigueFeel(fatigue) {
   const s = strengthOf(fatigue, TH.fatigueFaint, TH.fatigueClear, TH.fatigueStrong);
   return s ? [felt('tired', '困', s, `疲劳 ${fatigue.toFixed(3)}`)] : [];
 }
-export function tenseFeel(hr, restingHr) {
+export function tenseFeel(hr, restingHr, active = false) {
+  // 活动中的高心率是运动生理反应，不是她心里的紧张（2026-12-05 修：09:00 心率 130 是走路抬起来的）。
+  if (active) return [];
   const s = strengthOf(hr - restingHr, TH.hrFaint, TH.hrClear, TH.hrStrong);
   return s ? [felt('worry', '紧张', s, `心率 ${hr.toFixed(1)} bpm（静息 ${restingHr.toFixed(1)}）`)] : [];
 }
@@ -98,7 +100,7 @@ export function mapReadouts(r, restingHr) {
     ...feverFeel(r.coreTempC),
     ...lowGlucoseFeels(glucoseMmol),
     ...fatigueFeel(r.fatigue),
-    ...tenseFeel(r.hr, restingHr),
+    ...tenseFeel(r.hr, restingHr, r.active === true),
     ...restedFeel(r.sleepDebt),
   ].sort((a, b) => b.weight - a.weight || a.kind.localeCompare(b.kind));
   return { glucoseMmol, feels, primary: feels[0] ?? null };
@@ -123,28 +125,49 @@ export async function collectReadouts() {
       hr: s.body.readouts.hr,
       fatigue: s.fatigue,
       sleepDebt: s.sleep.debt,
+      activityMinutes: s.activity.minutes,
     });
   } });
   const restingHr = Math.min(...[...byMinute.values()].map((r) => r.hr));
   const flag = process.env.QQBOT_FEEL_GLUCOSE_MMOL;
   const injected = flag !== undefined && flag !== '' && Number.isFinite(Number(flag)) ? Number(flag) : null;
   const minutes = [...byMinute.keys()].filter((m) => m % 60 === 0).sort((a, b) => a - b);
-  return { restingHr, injected, rows: minutes.map((minute) => ({ minute, time: clock(minute), raw: byMinute.get(minute) })) };
+  // 本分钟是否在活动：活动剂量累计值比上一分钟增加即为在活动（s.activity.minutes，sim-body-day.mjs:893）。
+  const activeMinutes = new Set();
+  let prevAct = null;
+  for (const t of [...byMinute.keys()].sort((a, b) => a - b)) {
+    const act = byMinute.get(t).activityMinutes;
+    if (prevAct !== null && act > prevAct) activeMinutes.add(t);
+    prevAct = act;
+  }
+  return {
+    restingHr,
+    injected,
+    rows: minutes.map((minute) => ({
+      minute, time: clock(minute), active: activeMinutes.has(minute), raw: byMinute.get(minute),
+    })),
+  };
 }
 
 async function main() {
   const isJson = process.argv.includes('--json');
   const { restingHr, injected, rows } = await collectReadouts();
-  const out = rows.map(({ minute, time, raw }) => {
+  const hrFlag = process.env.QQBOT_FEEL_HR;
+  const hrInjected = hrFlag !== undefined && hrFlag !== '' && Number.isFinite(Number(hrFlag)) && Number(hrFlag) > 0
+    ? Number(hrFlag) : null;
+  const out = rows.map(({ minute, time, active, raw }) => {
     const glucoseMmol = injected ?? glucoseToMmol(raw.glucoseG);
-    const mapped = mapReadouts({ ...raw, glucoseMmol }, restingHr);
+    // 自测注入只作用在「不在活动」的时刻：用来证明真紧张不会被门控吃掉。
+    const hr = hrInjected !== null && !active ? hrInjected : raw.hr;
+    const mapped = mapReadouts({ ...raw, glucoseMmol, hr, active }, restingHr);
     return {
       minute,
       time,
       coreTempC: +raw.coreTempC.toFixed(2),
       glucoseMmol: +mapped.glucoseMmol.toFixed(2),
       glucoseG: +raw.glucoseG.toFixed(3),
-      hr: +raw.hr.toFixed(1),
+      hr: +hr.toFixed(1),
+      active,
       fatigue: +raw.fatigue.toFixed(3),
       sleepDebt: +raw.sleepDebt.toFixed(4),
       feels: mapped.feels.map((f) => ({ kind: f.kind, label: f.label, strength: f.strength, weight: f.weight, level: f.level })),
@@ -156,11 +179,12 @@ async function main() {
     process.stdout.write(JSON.stringify(out, null, 2) + '\n');
   } else {
     console.log(`# 感觉层映射原型 | 真跑 sim-body-day.mjs | 静息心率(全天最低)=${restingHr.toFixed(1)} bpm`
-      + (injected !== null ? ` | 血糖自测注入=${injected} mmol/L` : ''));
-    console.log('时刻\t体温(°C)\t血糖(mmol/L)\t疲劳\t心率(bpm)\t睡眠债\tfeel');
+      + (injected !== null ? ` | 血糖自测注入=${injected} mmol/L` : '')
+      + (hrInjected !== null ? ` | 心率自测注入=${hrInjected} bpm（只作用在非活动时刻）` : ''));
+    console.log('时刻\t体温(°C)\t血糖(mmol/L)\t疲劳\t心率(bpm)\t睡眠债\t活动\tfeel');
     for (const r of out) {
       console.log(`${r.time}\t${r.coreTempC.toFixed(2)}\t${r.glucoseMmol.toFixed(2)}\t${r.fatigue.toFixed(3)}\t`
-        + `${r.hr.toFixed(1)}\t${r.sleepDebt.toFixed(4)}\t`
+        + `${r.hr.toFixed(1)}\t${r.sleepDebt.toFixed(4)}\t${r.active ? '是' : '否'}\t`
         + (r.feels.length ? r.feels.map((f) => `${f.label}(${f.kind}/${f.level})`).join(' + ') : '无'));
     }
   }
