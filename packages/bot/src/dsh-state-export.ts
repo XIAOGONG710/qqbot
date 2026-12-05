@@ -32,6 +32,7 @@ export function renderDshState(state: DshState, at = Date.now(), readingInterest
             ...(safe.trends ? { trends: { windowMinutes: safe.trends.windowMinutes, values: { ...safe.trends.values } } } : {}),
             ...(safe.recentEvents?.length ? { recentEvents: [...safe.recentEvents] } : {}),
             ...(safe.photoDrafts ? { photoDrafts: { ...safe.photoDrafts } } : {}),
+            ...(safe.bodyReadouts ? { bodyReadouts: { ...safe.bodyReadouts } } : {}),
         },
     };
     return `${JSON.stringify(output, null, 2)}\n`;

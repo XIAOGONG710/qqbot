@@ -4,6 +4,7 @@ import type { Executor } from './executor/executor.ts';
 import { humanStateAt } from './human-projection.ts';
 import type { loadNeedsAnchor } from './life/needs.ts';
 import { sharedReadingProgress, type ReadingBook } from './life/her-days.ts';
+import { regulationAt } from './life/regulation.ts';
 import type { currentTierHistory } from './memory/tier-record.ts';
 import type { Contact } from './platform/config.ts';
 import type { Log } from './platform/log.ts';
@@ -72,7 +73,16 @@ export function dshStateSource({ dshEnabled, needsAnchor, sharedWorld, deviceOwn
             const state = dshState();
             const at = worldNow();
             const reading = state && readingBook && sharedWorld ? sharedReadingProgress(readingBook, sharedWorld.events(), new Date(at)) : undefined;
-            if (state) writeDshState(dshStateFile, state, at, reading);
+            if (state) {
+                // 只读身体读数，不进提示词。arousal 用 needs 现算；sleepDebt 要 lastNight() 的作息与聊天输入，
+                // 这个出口拿不到，就整个字段省略，不填 0 冒充。
+                if (state.needs) {
+                    state.bodyReadouts = {
+                        arousal: regulationAt({ at: state.at, energy: state.needs.energy, hunger: state.needs.hunger, stress: state.needs.stress }).arousal,
+                    };
+                }
+                writeDshState(dshStateFile, state, at, reading);
+            }
             else exec.files.remove(dshStateFile);
         } catch (error) {
             log(`DSH：状态快照没写出去（${error instanceof Error ? error.message : String(error)}）`);

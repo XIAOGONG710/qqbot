@@ -21,6 +21,8 @@ export interface DshState {
         lastKind?: 'cat' | 'food' | 'desk' | 'view';
         lastStatus?: 'pending_review' | 'approved' | 'rejected';
     };
+    /** 只读身体读数，供 DSH 面板展示；缺数据时整个字段省略。 */
+    bodyReadouts?: { arousal?: number; sleepDebt?: number };
 }
 
 export interface DshAdviceRequest {
@@ -204,6 +206,7 @@ export function sanitizeDshState(state: DshState): DshState {
         ...(trends ? { trends } : {}),
         ...(recentEvents.length ? { recentEvents } : {}),
         ...(photoDrafts ? { photoDrafts } : {}),
+        ...(state?.bodyReadouts ? { bodyReadouts: state.bodyReadouts } : {}),
     };
 }
 

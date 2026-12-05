@@ -42,6 +42,8 @@ import { describeBooks, sharedReadingProgress } from '../src/life/her-days.ts';
 import { actionQueue, settlingWorld } from '../src/world/action-queue.ts';
 import { lifeExecutor } from '../src/world/life-selector.ts';
 import { worldState, type World } from '../src/world/world.ts';
+import { readLifeEvents } from '../src/world/life-events.ts';
+import { loadNeedsAnchor, needsAt } from '../src/life/needs.ts';
 import { renderDshState } from '../src/dsh-state-export.ts';
 import { emptyTakesState, saveTakesState } from '../src/life/reading-takes.ts';
 import { groupLog } from '../src/social/group-chat.ts';
@@ -1647,6 +1649,58 @@ describe('编排（app.ts）', () => {
         // 启动时写当天摘要读过一次世界：排到了现在（这一刻正在上课一半、赶路时跳到下一个边界，可能还没有一件）
         const queue = join(cfg.dataDir, 'world', 'action-queue.json');
         if (existsSync(queue)) assert.ok(JSON.parse(readFileSync(queue, 'utf8')).items.every((item: { id: string }) => item.id.startsWith('life:')));
+    });
+
+    test('安静的一天：没有消息时后台仍记下行动，重启不重记并继续推进', async t => {
+        const start = new Date(2026, 10, 4, 6, 0);
+        const clock = new VirtualClock(start, () => start.getTime());
+        t.mock.timers.enable({ apis: ['setInterval'] });
+        const cfg = config({
+            herDays: true, schedule: true, autonomousLife: true,
+            contacts: [{ qq: 10002, name: '合成联系人', tier: 'boyfriend' }],
+        });
+        let generated = 0;
+        const generate = () => { generated++; return '合成回复'; };
+        const readEvents = () => readLifeEvents(join(cfg.dataDir, 'world', 'events.json'), assert.fail);
+        const advance = async (steps: number) => {
+            for (let i = 0; i < steps; i++) {
+                clock.advance(10 * 60_000);
+                t.mock.timers.tick(10 * 60_000);
+                await new Promise<void>(resolve => setImmediate(resolve));
+            }
+        };
+
+        const first = setup(cfg, {}, { clock, generate });
+        const atStart = new Set(readEvents().map(e => e.id));
+        await advance(24);
+        // 只读落盘的事实：不通过 status() 或 receive() 间接触发补算。
+        const morning = readEvents().filter(e => !atStart.has(e.id));
+        assert.ok(morning.length > 0, '没有 QQ 消息也应结算生活行动');
+        assert.ok(morning.every(e => Date.parse(e.endedAt) <= clock.now()));
+        const beforeRestart = readEvents();
+        assert.ok(morning.some(e => e.source === 'simulation' && e.result === 'succeeded'),
+            '这应是已发生的模拟行动，不只是时间标签');
+        const anchor = loadNeedsAnchor(join(cfg.dataDir, 'world', 'needs-anchor.json'), start);
+        const now = new Date(clock.now());
+        const withDay = needsAt(anchor, beforeRestart, now);
+        const onlyTime = needsAt(anchor, [], now);
+        assert.notDeepEqual(withDay, onlyTime, '行动应留下区别于单纯时间流逝的需要值');
+        t.diagnostic('上午落账：' + morning.map(e => e.kind).join('、')
+            + '；精力/饥饿/压力：'
+            + [withDay.energy, withDay.hunger, withDay.stress].join('/')
+            + '，只走时钟时：' + [onlyTime.energy, onlyTime.hunger, onlyTime.stress].join('/'));
+        assert.deepEqual([first.sent.length, first.images.length, first.asked.length], [0, 0, 0]);
+        await first.app.stop();
+
+        const second = setup(cfg, {}, { clock, generate });
+        assert.deepEqual(readEvents(), beforeRestart, '同一时刻重启不可重记已落盘事实');
+        await advance(24);
+        const later = readEvents();
+        const known = new Set(beforeRestart.map(e => e.id));
+        assert.ok(later.some(e => !known.has(e.id)), '重启后仍会继续新增生活事实');
+        assert.equal(new Set(later.map(e => e.id)).size, later.length, '生活事实不能重复');
+        assert.deepEqual(later.filter(e => known.has(e.id)), beforeRestart);
+        assert.deepEqual([second.sent.length, second.images.length, second.asked.length, generated], [0, 0, 0, 0]);
     });
 
     test('世界影子闭环（ADR 0338）：随自主生活记录初始世界快照但不发送消息', () => {
