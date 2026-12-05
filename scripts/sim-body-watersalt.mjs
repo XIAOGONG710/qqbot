@@ -60,8 +60,11 @@ export function simulate({
   voidFraction = 1,
   fixedKidney = false,
   absorbStream = null, // opt-in：数组，索引 t-1 为该分钟上游消化已吸收的水(mL)；null 保持原路径
+  centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标
+  trace = false, // opt-in：返回逐分钟 ADH 与中心目标；不改变 rows，也不改默认返回形状
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
+  assert.ok(centralMode === 'fixed' || centralMode === 'pool', 'centralMode 须为 fixed 或 pool');
   assert.ok(Number.isInteger(duration) && duration >= 0, '结算窗须为非负整数分钟');
   assert.ok(Number.isFinite(urineScale) && urineScale > 0, '产尿响应倍率须为有限正数');
   for (const event of [...drinks, meal, sweat].filter(Boolean)) {
@@ -97,6 +100,8 @@ export function simulate({
   let maxErrPool = 0;
   let maxErrBladder = 0;
 
+  const feedbackTrace = trace ? [] : null;
+
   const rows = [];
   const producedPerMinute = [];
   const voidsLog = [];
@@ -123,6 +128,7 @@ export function simulate({
     fixedKidney ? FIXED_WATER_RATE : urineScale * GFR * (1 - reabsAt(adhNorm)),
     fixedKidney ? FIXED_SALT_RATE : K_SALT_EXC * Math.max(0, availableSalt - SALT_CONC_BASE * availableWater)
   );
+  feedbackTrace?.push({ t: 0, adhTarget: adhNorm, adhNorm });
 
   for (let t = 1; t <= duration; t += DT) {
     // 1) 各流量随发生时刻处理：汗（始终）→ 饮/餐（仅原路径）
@@ -183,11 +189,18 @@ export function simulate({
     centralSalt += emptyS * K_SHARE;
     peripheralSalt += emptyS * (1 - K_SHARE);
 
-    // 3) 再分布：中心池相对基线的偏差按半衰期等量移向其余池，只转移不增减
-    const redW = (centralWater - PLASMA_ML) * (1 - Math.pow(2, -DT / T_REBALANCE));
+    // 3) 再分布：中心池相对目标的偏差按半衰期等量移向其余池，只转移不增减。
+    // fixed：目标为固定库存 PLASMA_ML / PLASMA_SALT0。
+    // pool（opt-in）：目标与当前可用池成比例，用于结构对照，不写回默认。
+    const centralTargetWater = centralMode === 'pool' ? PLASMA_ML * (availableWater / W0) : PLASMA_ML;
+    const centralTargetSalt = centralMode === 'pool' ? PLASMA_SALT0 * (availableSalt / S0) : PLASMA_SALT0;
+    if (centralMode === 'pool') {
+      assert.ok(centralTargetWater > 0 && centralTargetSalt > 0, '池比例中心目标须为正');
+    }
+    const redW = (centralWater - centralTargetWater) * (1 - Math.pow(2, -DT / T_REBALANCE));
     centralWater -= redW;
     peripheralWater += redW;
-    const redS = (centralSalt - PLASMA_SALT0) * (1 - Math.pow(2, -DT / T_REBALANCE));
+    const redS = (centralSalt - centralTargetSalt) * (1 - Math.pow(2, -DT / T_REBALANCE));
     centralSalt -= redS;
     peripheralSalt += redS;
 
@@ -279,6 +292,7 @@ export function simulate({
       assert.ok(v >= -TOL, `t=${t} ${name} 不得为负：${v}`);
     }
 
+    feedbackTrace?.push({ t, adhTarget, adhNorm, centralTargetWater, centralTargetSalt });
     putRow(t, osm, urineRate, saltRate);
   }
 
@@ -303,6 +317,7 @@ export function simulate({
     maxErrWhole,
     maxErrPool,
     maxErrBladder,
+    ...(feedbackTrace && { feedbackTrace }),
   };
 }
 
