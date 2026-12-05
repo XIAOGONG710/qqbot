@@ -60,12 +60,15 @@ export function simulate({
   voidFraction = 1,
   fixedKidney = false,
   absorbStream = null, // opt-in：数组，索引 t-1 为该分钟上游消化已吸收的水(mL)；null 保持原路径
-  centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标
+  centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标；'lagged-pool' 锚定与每分钟平滑后的可用池信号成比例的中心目标
   feedbackOsmSeries = null, // 独立诊断：分钟索引对应 ADH 渗透反馈输入，缺值使用模型信号
   trace = false, // opt-in：返回逐分钟 ADH 与中心目标；不改变 rows，也不改默认返回形状
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
-  assert.ok(centralMode === 'fixed' || centralMode === 'pool', 'centralMode 须为 fixed 或 pool');
+  assert.ok(
+    centralMode === 'fixed' || centralMode === 'pool' || centralMode === 'lagged-pool',
+    'centralMode 须为 fixed、pool 或 lagged-pool'
+  );
   assert.ok(Number.isInteger(duration) && duration >= 0, '结算窗须为非负整数分钟');
   assert.ok(Number.isFinite(urineScale) && urineScale > 0, '产尿响应倍率须为有限正数');
   for (const event of [...drinks, meal, sweat].filter(Boolean)) {
@@ -81,6 +84,9 @@ export function simulate({
   let giSalt = 0;
   let availableWater = W0;
   let availableSalt = S0;
+  // lagged-pool 专用估计量（不是库存，不进任何守恒账）：从 W0/S0 起，每分钟平滑可用池信号一次。
+  let lagWater = W0;
+  let lagSalt = S0;
   let centralWater = PLASMA_ML;
   let centralSalt = PLASMA_SALT0;
   let peripheralWater = W0 - PLASMA_ML;
@@ -190,18 +196,24 @@ export function simulate({
     centralSalt += emptyS * K_SHARE;
     peripheralSalt += emptyS * (1 - K_SHARE);
 
-    // 3) 再分布：中心池相对目标的偏差按半衰期等量移向其余池，只转移不增减。
-    // fixed：目标为固定库存 PLASMA_ML / PLASMA_SALT0。
-    // pool（opt-in）：目标与当前可用池成比例，用于结构对照，不写回默认。
-    const centralTargetWater = centralMode === 'pool' ? PLASMA_ML * (availableWater / W0) : PLASMA_ML;
-    const centralTargetSalt = centralMode === 'pool' ? PLASMA_SALT0 * (availableSalt / S0) : PLASMA_SALT0;
-    if (centralMode === 'pool') {
-      assert.ok(centralTargetWater > 0 && centralTargetSalt > 0, '池比例中心目标须为正');
+    // 3) 再分布只在中心和外围之间搬运存量。滞后信号是目标估计量，不计入库存。
+    const exchangeFraction = 1 - Math.pow(2, -DT / T_REBALANCE);
+    const useLag = centralMode === 'lagged-pool';
+    if (useLag) {
+      lagWater += (availableWater - lagWater) * exchangeFraction;
+      lagSalt += (availableSalt - lagSalt) * exchangeFraction;
     }
-    const redW = (centralWater - centralTargetWater) * (1 - Math.pow(2, -DT / T_REBALANCE));
+    const targetPoolWater = useLag ? lagWater : availableWater;
+    const targetPoolSalt = useLag ? lagSalt : availableSalt;
+    const centralTargetWater = centralMode === 'fixed' ? PLASMA_ML : PLASMA_ML * (targetPoolWater / W0);
+    const centralTargetSalt = centralMode === 'fixed' ? PLASMA_SALT0 : PLASMA_SALT0 * (targetPoolSalt / S0);
+    if (centralMode !== 'fixed') {
+      assert.ok(centralTargetWater > 0 && centralTargetSalt > 0, '比例中心目标须为正');
+    }
+    const redW = (centralWater - centralTargetWater) * exchangeFraction;
     centralWater -= redW;
     peripheralWater += redW;
-    const redS = (centralSalt - centralTargetSalt) * (1 - Math.pow(2, -DT / T_REBALANCE));
+    const redS = (centralSalt - centralTargetSalt) * exchangeFraction;
     centralSalt -= redS;
     peripheralSalt += redS;
 
