@@ -38,7 +38,7 @@ import {
   initial as endocrineInitial, advance as endocrineAdvance, readouts as endocrineReadouts, P as ENDO,
 } from './sim-body-endocrine.mjs';
 import {
-  initial as neuralInitial, advance as neuralAdvance, readouts as neuralReadouts,
+  initial as neuralInitial, advanceSegments as neuralAdvanceSegments, readouts as neuralReadouts,
 } from './sim-body-neural.mjs';
 
 // ---------------------------------------------------------------------------
@@ -212,7 +212,7 @@ function precisionGap(fact) {
   return [{
     id: fact.id,
     note: fact.kind === K.SLEEP || fact.kind === K.WAKE
-      ? '睡醒事件保留发生秒；活动疲劳、神经/激素的睡醒输入仍按各自步长更新'
+      ? '睡醒事件保留发生秒，神经张力按发生秒切段；活动疲劳与激素仍按各自步长更新'
       : digestiveLedgerKinds.has(fact.kind) || minuteBoundaryKinds.has(fact.kind) || fact.kind === K.REQUEST
         ? `发生时刻 ${fact.hhmm ?? fact.at} 的非整秒 ${fact.second}s 到首个分钟边界结算，流率仍为分钟近似`
         : `发生时刻 ${fact.hhmm ?? fact.at} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
@@ -307,7 +307,46 @@ function advancePose(pose, facts, fromSec, toSec) {
   return { rising, posture };
 }
 
-function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts) {
+// 神经按发生秒消费本分钟：睡醒切换和活动起止落在各自秒上，其余输入本分钟保持。
+// 与睡眠债的分段口径一致（见 precisionGap），整分钟仍是 60 个整秒一段。
+function neuralSegmentsOf(t, movement, localEvents, asleepAtStart, asleepAtEnd, baseInput) {
+  // 整分钟边界的睡醒沿沿用原口径（整分钟同一状态）；只有带发生秒的切换才按实际秒切段。
+  const base = (t - 1) * 60;
+  const cuts = [];
+  let probe = asleepAtStart;
+  for (const f of [...localEvents].sort((a, b) => localMinute(a) - localMinute(b))) {
+    if (f.kind !== K.SLEEP && f.kind !== K.WAKE) continue;
+    if ((f.second ?? 0) === 0) continue;
+    const next = f.kind === K.SLEEP;
+    if (next === probe) continue;
+    cuts.push({ sec: Math.round(localMinute(f) * 60) - base, kind: f.kind });
+    probe = next;
+  }
+  const asleep = new Array(60);
+  if (cuts.length === 0) {
+    asleep.fill(asleepAtEnd);
+  } else {
+    let state = asleepAtStart;
+    let ci = 0;
+    for (let sec = 1; sec <= 60; sec++) {
+      while (ci < cuts.length && cuts[ci].sec <= sec) { state = cuts[ci].kind === K.SLEEP; ci++; }
+      asleep[sec - 1] = state;
+    }
+  }
+  const segments = [];
+  let i = 0;
+  while (i < 60) {
+    const a = asleep[i], e = movement.perSecond[i];
+    let j = i + 1;
+    while (j < 60 && asleep[j] === a && movement.perSecond[j] === e) j++;
+    const act = Math.min(1, e / 2);
+    segments.push({ seconds: j - i, input: { ...baseInput, asleep: a, stress: act * 0.6, motorCommand: act } });
+    i = j;
+  }
+  return segments;
+}
+
+function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts, neuralTiming) {
   const b = snap.body;
   const intensity = movement.dose;
   const act = Math.min(1, intensity / 2);
@@ -401,16 +440,18 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     fatInflux: b.gut ? b.gut.fatInflux : 0,
   };
   b.endocrine = endocrineAdvance(b.endocrine, input);
-  b.neural = neuralAdvance(b.neural, {
-    stress: activityStress, exertionFeedback: opts.connectExertion === false ? null : exertionFeedback,
+  const baseNeuralInput = {
+    exertionFeedback: opts.connectExertion === false ? null : exertionFeedback,
     hr: lastCirc.hr, spo2: lastResp.spo2, glucose,
     brainSupply: lastCirc.brainFlow / 735 * (lastResp.spo2 / 98),
     osmolality, bladderWater: snap.fluid.bladder.water,
     hunger: b.gut?.hunger,
     coreTemp: b.thermal.core / THERM.C_CORE,
-    asleep: snap.sleep.state === 'asleep', sleepDebt: b.sleepPhase.S, motorCommand: act,
+    sleepDebt: b.sleepPhase.S,
     gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
-  });
+  };
+  b.neural = neuralAdvanceSegments(b.neural, neuralSegmentsOf(t, movement,
+    neuralTiming.localEvents, neuralTiming.asleepAtStart, snap.sleep.state === 'asleep', baseNeuralInput));
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
   if (t % 1440 === 0) b.reproductive = reproductiveAdvance(b.reproductive, t * 60000, {});
@@ -758,6 +799,7 @@ function settleTo(snap, target, opts = {}) {
 
     // 5) 睡眠债与运动疲劳走同一份已确认的睡醒区间。
     const localEvents = localEventsBetween(snap.facts, snap.t, t);
+    const asleepAtStart = snap.sleep.state === 'asleep';
     advanceSleepAndRest(snap, localEvents, t, clamp(cycle?.sleepQualityPenalty ?? 0, 0, 1), movement);
     const poseFlow = advancePose(snap.pose, snap.facts, snap.t * 60, t * 60);
     snap.body.sensory.local = advanceLocal(snap.body.sensory.local, localEvents);
@@ -765,7 +807,8 @@ function settleTo(snap, target, opts = {}) {
     snap.body.immune = runIllness(1 / 60, [], snap.body.immune);
     const illnessAtBoundary = due.filter((f) => f.kind === K.ILL);
     if (illnessAtBoundary.length) snap.body.immune = runIllness(0, illnessAtBoundary, snap.body.immune);
-    const { secreted, breathingWater } = stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts);
+    const { secreted, breathingWater } = stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle,
+      connectAdaptation, opts, { localEvents, asleepAtStart });
 
     // 汗由热模型定量，体液账只扣一次。蒸发和滴落只消耗体表余额。
     if (secreted > 0) {
@@ -1032,6 +1075,9 @@ settleTo(baseSnap, END, {
         cortisol: s.body.readouts.cortisol,
         arousal: s.body.readouts.arousal,
         sleepDebtNeural: s.body.readouts.sleepDebtNeural,
+        perceivedThirst: s.body.readouts.perceivedThirst,
+        perceivedVoidUrge: s.body.readouts.perceivedVoidUrge,
+        perceivedHunger: s.body.readouts.perceivedHunger,
         sleepPhaseS: s.body.sleepPhase.S,
       });
     }
@@ -1614,6 +1660,8 @@ console.log(`  身体读数：心率 ${ro.hr.toFixed(1)} bpm，平均动脉压 $
 console.log(`  静脉血气：PvO2 ${ro.venousPo2.toFixed(1)} mmHg，SvO2 ${ro.venousSo2.toFixed(1)}%`);
 console.log(`  生殖读数：周期第 ${ro.cycleDay} 天（${ro.cyclePhase}），痛经 ${ro.dysmenorrheaPain.toFixed(1)}/100，血清素下落 ${ro.serotoninDip.toFixed(2)}，体温偏移 +${ro.bbtShift.toFixed(2)} °C`);
 console.log(`  内分泌/神经读数：胰岛素 ${ro.insulin.toFixed(1)} mU/L，皮质醇 ${ro.cortisol.toFixed(1)} nmol/L，觉醒度 ${ro.arousal.toFixed(3)}，神经睡眠债 ${ro.sleepDebtNeural.toFixed(4)}（合成量）`);
+console.log(`  神经五读数(全精度)：arousal=${ro.arousal} sleepDebtNeural=${ro.sleepDebtNeural} perceivedThirst=${ro.perceivedThirst} perceivedVoidUrge=${ro.perceivedVoidUrge} perceivedHunger=${ro.perceivedHunger}`);
+console.log(`  神经五读数采样：${[...erAt].map(([t, r]) => `t=${t} a=${r.arousal} d=${r.sleepDebtNeural} th=${r.perceivedThirst} vo=${r.perceivedVoidUrge} hu=${r.perceivedHunger}`).join(' | ')}`);
 console.log(`  公开快照：基线 v${state.public.version} → 迟到更正 v${lateState.public.version}；回放中草稿作废后旧版始终可读`);
 console.log(`  缺口 ${baseSnap.gaps.length} 条：${baseSnap.gaps.map((g) => g.note).join('；')}`);
 console.log(`  覆盖：${state.public.coverage.integrated.join('、')}；未接入：${state.public.coverage.notIntegrated.join('、')}`);
@@ -1754,6 +1802,17 @@ for (const s of [timingReplay.public, timingRestart]) {
   assert.deepEqual(s.sleep, withSeconds.sleep);
   assert.deepEqual(s.body.sleepPhase, withSeconds.body.sleepPhase);
 }
+// 神经张力按同一发生秒口径切段：241:40 醒来，242 分钟内前 39 秒仍按睡、后 21 秒按醒。
+const neuralCut = {};
+localDay([F('neural-sleep', K.SLEEP, 1, { second: 10 }), F('neural-wake', K.WAKE, 241, { second: 40 })], 243, {
+  onMinute(s, t) { if (t === 242) neuralCut.split = s.body.readouts.arousal; },
+});
+localDay([F('neural-sleep-whole', K.SLEEP, 1), F('neural-wake-whole', K.WAKE, 241)], 243, {
+  onMinute(s, t) { if (t === 242) neuralCut.whole = s.body.readouts.arousal; },
+});
+assert.ok(Number.isFinite(neuralCut.split) && Number.isFinite(neuralCut.whole));
+assert.ok(Math.abs(neuralCut.split - neuralCut.whole) > 1e-6,
+  `睡醒按发生秒切段，神经觉醒度不同于整分钟口径：${neuralCut.split} vs ${neuralCut.whole}`);
 console.log('[睡眠债] 边沿分段、整分钟回归、乱序与跨进程重放：通过。');
 
 // Discrete slow solver must not expose input before the actual event.
