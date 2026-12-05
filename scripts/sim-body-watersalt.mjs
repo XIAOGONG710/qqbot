@@ -61,6 +61,7 @@ export function simulate({
   fixedKidney = false,
   absorbStream = null, // opt-in：数组，索引 t-1 为该分钟上游消化已吸收的水(mL)；null 保持原路径
   centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标
+  feedbackOsmSeries = null, // 独立诊断：分钟索引对应 ADH 渗透反馈输入，缺值使用模型信号
   trace = false, // opt-in：返回逐分钟 ADH 与中心目标；不改变 rows，也不改默认返回形状
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
@@ -209,8 +210,12 @@ export function simulate({
     const osm = OSM_BASE * (centralSalt / PLASMA_SALT0) / (centralWater / PLASMA_ML);
     const volumeExpansion = clamp01((centralWater - PLASMA_ML) / PLASMA_ML);
     const gutDistension = clamp01(giWater / GUT_FULL_ML);
+    const feedbackOsm = feedbackOsmSeries?.[t] ?? osm;
+    if (feedbackOsmSeries !== null) {
+      assert.ok(Number.isFinite(feedbackOsm) && feedbackOsm > 0, `t=${t} 渗透反馈输入须为有限正数`);
+    }
     const adhTarget =
-      adhOsmAt(osm) * clamp01(1 - W_VOLUME * volumeExpansion) * (1 - W_GUT * gutDistension);
+      adhOsmAt(feedbackOsm) * clamp01(1 - W_VOLUME * volumeExpansion) * (1 - W_GUT * gutDistension);
     adhNorm += (adhTarget - adhNorm) * (DT / ADH_TAU);
     const urineRate = fixedKidney ? FIXED_WATER_RATE : urineScale * GFR * (1 - reabsAt(adhNorm));
     // 排盐独立：钠库存相对「当前可用容量在基线浓度下应有的钠」的超出量
