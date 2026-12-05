@@ -27,11 +27,13 @@ import { simulate as respSim } from './sim-body-respiration.mjs';
 import {
   initial as reproductiveInitial, advance as reproductiveAdvance, readouts as reproductiveReadouts,
 } from './sim-body-reproductive.mjs';
-import { simulate as thermSim, emptyLedger, P as THERM } from './sim-body-thermal-motion.mjs';
-import { advanceS } from './sim-body-sleep-phase.mjs';
+import { simulate as thermSim, emptyLedger, heatCapacity, P as THERM } from './sim-body-thermal-motion.mjs';
+import { advanceDebtMinutes } from './sim-body-sleep-phase.mjs';
 import { runIllness, applyAll as advanceInjury } from './sim-body-recovery.mjs';
 import { adaptRun, intensityCap } from './sim-body-adaptation.mjs';
 import { appearanceRun, thermalRun } from './sim-body-sensory.mjs';
+import { initial as localInitial, apply as localApply, read as localRead,
+  onSleep as localSleep, onWake as localWake, kind as localKind } from './sim-body-local-signals.mjs';
 import {
   initial as endocrineInitial, advance as endocrineAdvance, readouts as endocrineReadouts, P as ENDO,
 } from './sim-body-endocrine.mjs';
@@ -60,7 +62,7 @@ const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午�
 const K = {
   MEAL: '进餐', DRINK: '饮水', ACT: '活动', POSE: '姿势', ILL: '生病',
   INJURY: '确认崴脚', REQUEST: '尝试请求', HEAT_CONTACT: '触热观测', HEAT_RELEASE: '确认脱离触热',
-  SLEEP: '确认入睡', WAKE: '确认醒来', MSG: '消息', POOP: '排便', VOID: '排尿',
+  SLEEP: '确认入睡', WAKE: '确认醒来', REST_START: '确认清醒休息开始', REST_END: '确认清醒休息结束', MSG: '消息', POOP: '排便', VOID: '排尿',
 };
 const F = (id, kind, min, extra = {}) => ({ id, kind, at: min, ...extra });
 const FACTS = [
@@ -106,13 +108,114 @@ const canonFact = (f) => {
 const sameFact = (a, b) => canonFact(a) === canonFact(b);
 
 const byOccurrence = (a, b) => a.at - b.at || (a.second ?? 0) - (b.second ?? 0)
+  || (a.sourceOrder ?? Infinity) - (b.sourceOrder ?? Infinity)
   || (a.seq ?? Infinity) - (b.seq ?? Infinity) || a.id.localeCompare(b.id);
 
+const localObservationKinds = new Set(Object.values(localKind));
+const isRestFact = (kind) => kind === K.REST_START || kind === K.REST_END;
+const isLocalFact = (kind) => kind === K.SLEEP || kind === K.WAKE || isRestFact(kind) || localObservationKinds.has(kind);
+const localMinute = (f) => f.at + (f.second ?? 0) / 60;
+// Commutative ledger inputs use a stable tie-break to avoid accumulating
+// different floating-point residues solely due to receipt order.
+const byLedgerOccurrence = (a, b) => localMinute(a) - localMinute(b)
+  || (a.sourceOrder ?? Infinity) - (b.sourceOrder ?? Infinity) || a.id.localeCompare(b.id);
+const digestiveLedgerKinds = new Set([K.MEAL, K.DRINK, K.POOP, K.VOID]);
+// A slow ledger publishes only on a minute boundary. Never round an input
+// down to a snapshot where it has not physically occurred yet.
+const ledgerMinute = (f) => digestiveLedgerKinds.has(f.kind) ? Math.ceil(localMinute(f)) : f.at;
+// A movement at hh:mm:ss affects the interval beginning at that second.
+// Row second N describes the completed interval [N-1, N).
+const minuteBoundaryKinds = new Set([K.POSE, K.ILL, K.INJURY, K.HEAT_CONTACT, K.HEAT_RELEASE]);
+// Attempts use a full minute starting no earlier than the confirmed request.
+const effectMinute = (f) => {
+  if (f.kind === K.ACT) return f.at + 1;
+  if (f.kind === K.REQUEST) return Math.ceil(localMinute(f)) + 1;
+  if (isLocalFact(f.kind) || minuteBoundaryKinds.has(f.kind)) return Math.ceil(localMinute(f));
+  return ledgerMinute(f);
+};
+function localEventsBetween(facts, from, to) {
+  // Explicitly linked ends follow their starts at a tied boundary (zero duration).
+  const dependentLast = (f) => Number(f.kind === localKind.face || f.kind === K.REST_END);
+  return facts.filter((f) => isLocalFact(f.kind) && localMinute(f) > from && localMinute(f) <= to)
+    .sort((a, b) => localMinute(a) - localMinute(b) || dependentLast(a) - dependentLast(b) || byOccurrence(a, b));
+}
+
+function advanceSleepAndRest(snap, events, to, penalty, movement) {
+  let cursor = snap.t;
+  let { state, confirmedAt, debt } = snap.sleep;
+  let phaseDebt = snap.body.sleepPhase.S;
+  const restEvents = events.filter((f) => isRestFact(f.kind));
+  let restCursor = snap.t;
+  let nextRest = 0;
+  function recordRestTo(end, asleep) {
+    if (!asleep && snap.awakeRest?.activeIds.length) {
+      const fromSecond = Math.round((restCursor - snap.t) * 60);
+      const toSecond = Math.round((end - snap.t) * 60);
+      for (let i = fromSecond; i < toSecond; i++) {
+        if (movement.perSecond[i] === 0) snap.awakeRest.confirmedSeconds++;
+      }
+    }
+    restCursor = end;
+  }
+  function accrue(end) {
+    const elapsed = end - cursor;
+    const asleep = state === 'asleep';
+    debt = advanceDebtMinutes(debt, elapsed, asleep);
+    phaseDebt = advanceDebtMinutes(phaseDebt, elapsed, asleep, penalty);
+    while (nextRest < restEvents.length && localMinute(restEvents[nextRest]) <= end) {
+      const rest = restEvents[nextRest++];
+      recordRestTo(localMinute(rest), asleep);
+      if (rest.kind === K.REST_START) {
+        snap.awakeRest ??= { activeIds: [], confirmedSeconds: 0 };
+        snap.awakeRest.activeIds.push(rest.id);
+      } else if (snap.awakeRest) {
+        snap.awakeRest.activeIds = snap.awakeRest.activeIds.filter((id) => id !== rest.startId);
+      }
+    }
+    recordRestTo(end, asleep);
+    if (asleep) {
+      snap.fatigue = Math.max(0, snap.fatigue - 0.002 * elapsed);
+    } else {
+      const startSecond = Math.round((cursor - snap.t) * 60);
+      const endSecond = Math.round((end - snap.t) * 60);
+      const dose = elapsed === 1 ? movement.dose : movement.perSecond.slice(startSecond, endSecond)
+        .reduce((sum, value) => sum + value, 0) / 60;
+      snap.fatigue = Math.min(1, snap.fatigue + 0.0001 * elapsed + 0.0015 * dose);
+    }
+    cursor = end;
+  }
+  for (const f of events) {
+    if (f.kind !== K.SLEEP && f.kind !== K.WAKE) continue;
+    const next = f.kind === K.SLEEP ? 'asleep' : 'awake';
+    if (next === state) continue;
+    accrue(localMinute(f));
+    state = next;
+    confirmedAt = cursor;
+  }
+  accrue(to);
+  snap.sleep = { state, confirmedAt, debt };
+  snap.body.sleepPhase.S = phaseDebt;
+}
+
+function advanceLocal(state, events) {
+  for (const f of events) {
+    const at = localMinute(f);
+    if (f.kind === K.SLEEP) state = localSleep(state, at);
+    else if (f.kind === K.WAKE) state = localWake(state, at, f.id);
+    else state = localApply(state, { ...f, at });
+  }
+  return state;
+}
+
 function precisionGap(fact) {
-  if (!fact.second || fact.kind === K.ACT) return [];
+  if (!fact.second || isRestFact(fact.kind) || fact.kind === K.ACT || fact.kind === K.POSE || localObservationKinds.has(fact.kind)) return [];
   return [{
     id: fact.id,
-    note: `发生时刻 ${fact.hhmm} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
+    note: fact.kind === K.SLEEP || fact.kind === K.WAKE
+      ? '睡醒事件保留发生秒；活动疲劳、神经/激素的睡醒输入仍按各自步长更新'
+      : digestiveLedgerKinds.has(fact.kind) || minuteBoundaryKinds.has(fact.kind) || fact.kind === K.REQUEST
+        ? `发生时刻 ${fact.hhmm ?? fact.at} 的非整秒 ${fact.second}s 到首个分钟边界结算，流率仍为分钟近似`
+        : `发生时刻 ${fact.hhmm ?? fact.at} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
   }];
 }
 
@@ -126,7 +229,7 @@ function ingest(snap, fact) {
   }
   const copy = { ...fact, seq: snap.facts.length };
   snap.facts.push(copy);
-  snap.factIds[copy.id] = canonFact(copy);
+  Object.defineProperty(snap.factIds, copy.id, { value: canon, enumerable: true });
   snap.gaps.push(...precisionGap(fact));
   return true;
 }
@@ -175,31 +278,50 @@ function initialBody() {
     ankle: { injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
       bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] },
     adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
-    sensory: { appearance: null },
-    endocrine: endocrineInitial(),
+    sensory: { appearance: null, local: localInitial() },
+    endocrine: endocrineInitial({ pancreatic: false }),
     neural: neuralInitial(),
     reproductive: reproductiveInitial(0, -1),
     readouts: {},
   };
 }
 
-function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
+function advancePose(pose, facts, fromSec, toSec) {
+  const atSecond = (f) => 60 * f.at + (f.second ?? 0);
+  const events = facts.filter((f) => f.kind === K.POSE && atSecond(f) > fromSec && atSecond(f) <= toSec)
+    .sort(byOccurrence);
+  const rising = new Set();
+  const posture = new Map();
+  let cursor = 0;
+  for (let sec = fromSec + 1; sec <= toSec; sec++) {
+    while (cursor < events.length && atSecond(events[cursor]) === sec) {
+      const f = events[cursor++];
+      const standing = f.phase === '起身';
+      if (standing && !pose.standing) rising.add(sec);
+      pose.standing = standing;
+      pose.changedAt = sec / 60;
+      pose.changed = { phase: f.phase, at: sec / 60, posture: f.posture };
+    }
+    posture.set(sec, pose.standing ? '站' : '静坐');
+  }
+  return { rising, posture };
+}
+
+function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts) {
   const b = snap.body;
   const intensity = movement.dose;
   const act = Math.min(1, intensity / 2);
-  const restingPosture = snap.pose.standing ? '站' : '静坐';
+  // Read the completed-motion fatigue state; no second fatigue balance.
+  const exertionFeedback = clamp(snap.fatigue, 0, 1);
   const effortAt = (sec) => movement.perSecond[sec - (t - 1) * 60 - 1];
-  // 本分钟内的起身：姿势事实的秒级时刻落在本分钟，只在这一分钟触发一次等量转移。
-  const rising = snap.pose.changed && snap.pose.changed.at === t && snap.pose.changed.phase === '起身';
-  const standAt = rising ? (t - 1) * 60 + 1 : 0;
 
   // 循环：本分钟 60 秒，姿势与活动由已结算的实际量决定
   const volumeScale = opts.connectVolume === false ? 1
-    : clamp(1 + 0.30 * (snap.fluid.available.water / RENAL_START.water - 1), 0.72, 1.12);
+    : clamp(1 + 0.30 * (openingWater / RENAL_START.water - 1), 0.72, 1.12);
   const circ = circSim({
-    from: b.circulation, until: t * 60, standAt, dayMode: true, volumeScale,
+    from: b.circulation, until: t * 60, standAtSecond: (sec) => poseFlow.rising.has(sec), dayMode: true, volumeScale,
     activityOf: (sec) => clamp(effortAt(sec) / 2, 0, 1),
-    postureOf: (sec) => effortAt(sec) > 0 ? '走动' : restingPosture,
+    postureOf: (sec) => effortAt(sec) > 0 ? '走动' : poseFlow.posture.get(sec),
   });
   b.circulation = circ.state;
 
@@ -209,7 +331,7 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
   assert.ok(renalBufferDelta >= -1e-9, '肾补碱移交游标不得回退');
   const resp = respSim({
     from: b.respiration, duration: t * 60, circulationOf: (sec) => circMap.get(sec),
-    walkingOf: (sec) => effortAt(sec) > 0,
+    activityOf: (sec) => clamp(effortAt(sec) / 2, 0, 1),
     renalBufferDelta: opts.connectAcid === false ? 0 : Math.max(0, renalBufferDelta),
     renalCursor: opts.connectAcid === false || renalBufferDelta <= 0 ? null : snap.fluid.sources.buffer,
     renalVentilation: true,
@@ -229,25 +351,6 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
   b.thermal = therm.state;
   const thermalRow = therm.rows.at(-1);
 
-  // 睡眠相位：按清醒/睡眠确认状态推进 1 分钟。
-  // 黄体期 sleepQualityPenalty 只减慢已确认入睡期间的债恢复，不触碰睡/醒事实本身。
-  const prevS = b.sleepPhase.S;
-  let nextS = advanceS(prevS, [{
-    from: (t - 1) / 60, to: t / 60,
-    state: snap.sleep.state === 'asleep' ? 'sleep' : 'awake',
-  }]);
-  const qPenalty = cycle && snap.sleep.state === 'asleep'
-    ? clamp(cycle.sleepQualityPenalty ?? 0, 0, 1) : 0;
-  if (qPenalty > 0) nextS = prevS + (nextS - prevS) * (1 - qPenalty);
-  b.sleepPhase.S = nextS;
-
-  // 免疫：每小时推进 1 小时；病程事实按 onset 进入 course，缺席时保持健康读数
-  if (t % 60 === 0) {
-    const ill = snap.facts
-      .filter((f) => f.kind === K.ILL && f.at <= t)
-      .map((f) => ({ id: f.id, onset: f.onset }));
-    b.immune = runIllness(1, ill, b.immune);
-  }
   // 日界结算本日已完成剂量的增量，随后窗口才消费新能力。
   if (t % 1440 === 0) {
     const events = [];
@@ -285,31 +388,29 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
     }
   }
 
-  // 内分泌与神经：每 5 分钟推 5 步（全天运行超过 30 s，按任务书降频）。
-  // 输入全取当天已有的读数/事实，不新增事实类型。血糖用能量模块的 glucosePool
-  // （合成映射）；渗透压用可用池水盐浓度代理，应激来自活动强度与疲劳。
-  if (t % 5 === 0) {
-    const glucose = snap.energy.circulation.glucosePool;
-    const concentration = snap.fluid.available.salt / Math.max(1, snap.fluid.available.water);
-    const osmolality = clamp(290 * concentration / (RENAL_START.salt / RENAL_START.water), 280, 320);
-    const stress = clamp(act * 0.6 + snap.fatigue * 0.4, 0, 1);
-    const hour = (t / 60) % 24;
-    const input = {
-      glucose, stress, osmolality, renin: b.renin, asleep: snap.sleep.state === 'asleep', hour,
-      proteinInflux: b.gut ? b.gut.proteinInflux : 0,
-      fatInflux: b.gut ? b.gut.fatInflux : 0,
-    };
-    b.endocrine = endocrineAdvance(b.endocrine, input, 5);
-    b.neural = neuralAdvance(b.neural, {
-      stress, hr: lastCirc.hr, spo2: lastResp.spo2, glucose,
-      brainSupply: lastCirc.brainFlow / 735 * (lastResp.spo2 / 98),
-      osmolality, bladderWater: snap.fluid.bladder.water,
-      hunger: b.gut?.hunger,
-      coreTemp: b.thermal.core / THERM.C_CORE,
-      asleep: snap.sleep.state === 'asleep', motorCommand: act,
-      gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
-    }, 5);
-  }
+  // 神经和激素各消费本分钟一次。产尿等下个窗口才读取新激素状态。
+  const glucose = snap.energy.circulation.glucosePool;
+  const concentration = snap.fluid.available.salt / Math.max(1, snap.fluid.available.water);
+  const osmolality = clamp(290 * concentration / (RENAL_START.salt / RENAL_START.water), 280, 320);
+  const activityStress = act * 0.6;
+  const stress = clamp(activityStress + exertionFeedback * 0.4, 0, 1);
+  const hour = (t / 60) % 24;
+  const input = {
+    stress, osmolality, renin: b.renin, asleep: snap.sleep.state === 'asleep', hour,
+    proteinInflux: b.gut ? b.gut.proteinInflux : 0,
+    fatInflux: b.gut ? b.gut.fatInflux : 0,
+  };
+  b.endocrine = endocrineAdvance(b.endocrine, input);
+  b.neural = neuralAdvance(b.neural, {
+    stress: activityStress, exertionFeedback: opts.connectExertion === false ? null : exertionFeedback,
+    hr: lastCirc.hr, spo2: lastResp.spo2, glucose,
+    brainSupply: lastCirc.brainFlow / 735 * (lastResp.spo2 / 98),
+    osmolality, bladderWater: snap.fluid.bladder.water,
+    hunger: b.gut?.hunger,
+    coreTemp: b.thermal.core / THERM.C_CORE,
+    asleep: snap.sleep.state === 'asleep', sleepDebt: b.sleepPhase.S, motorCommand: act,
+    gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
+  });
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
   if (t % 1440 === 0) b.reproductive = reproductiveAdvance(b.reproductive, t * 60000, {});
@@ -328,12 +429,14 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
     skinTemp: b.thermal.skin / THERM.C_SKIN,
     sleepDebt: b.sleepPhase.S,
     immuneCourse: b.immune.course,
-    adaptation: b.adaptation.adaptation,
+    adaptation: b.adaptation.adaptation, exertionFeedback,
+    ...localRead(b.sensory.local, t, { phase: rp.phase }),
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
     venousPo2: lastResp.venousPo2,
     venousSo2: lastResp.venousSo2,
-    insulin: er.insulin,
+    insulin: snap.energy.endocrine.insulin,
+    glucagon: snap.energy.endocrine.glucagon,
     cortisol: er.cortisol,
     arousal: nr.arousal,
     sleepDebtNeural: nr.sleepDebt,
@@ -354,7 +457,9 @@ function stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts) {
     hunger: b.readouts.perceivedHunger,
     dyspnea: lastResp.breathlessness,
   }, 1);
-  return thermalRow.sec;
+  if (opts.onBodyFlow) opts.onBodyFlow(t, circ.rows, resp.rows);
+  const breathingWater = resp.rows.reduce((sum, row) => sum + row.insensibleWater / 60, 0);
+  return { secreted: thermalRow.sec, breathingWater };
 }
 
 // 接收先前日界长时状态。保留跨天限制，不把日尺度指数写进克数或体液库存。
@@ -391,15 +496,15 @@ function initialSnapshot(history = null) {
       integrated: ['消化逐分钟吸收', '肾账体液', '血糖/活动/疲劳', '睡眠确认事实',
         '循环', '呼吸', '运动与体温', '神经/内感受/外观', '时间节律/睡眠相位', '免疫', '生殖与长期适应'],
       notIntegrated: [],
-      claim: '七个系统读数已进同一份快照，91 一·五 的六条耦合已接线驱动；其余下游仍未被读数驱动，不宣称全身已联通',
+      claim: '九个系统均有代表读数进入同一份离线快照；记录到快照不等于所有下游已接，不宣称全身已联通',
     },
   };
 }
 
 // 同一份摄入事实登记胃肠库存，消化流水决定何时离开胃肠。
 function digestionEvents(snap) {
-  return snap.facts.flatMap((f) => {
-    const event = { id: f.id, t: f.at };
+  return [...snap.facts].sort(byLedgerOccurrence).flatMap((f) => {
+    const event = { id: f.id, t: ledgerMinute(f) };
     switch (f.kind) {
       case K.MEAL:
         return [{ ...event, kind: 'meal', w: f.water, carb: f.carb, protein: f.protein,
@@ -420,7 +525,6 @@ function settleActivity(activity, due, staminaCap, longTermCap) {
     .sort((a, b) => (a.second ?? 0) - (b.second ?? 0));
   let previous = 0;
   let doseSeconds = 0;
-  let activeSeconds = 0;
   const perSecond = Array(60).fill(0);
   for (const fact of [...changes, { second: 60 }]) {
     const second = fact.second ?? 0;
@@ -431,7 +535,6 @@ function settleActivity(activity, due, staminaCap, longTermCap) {
     perSecond.fill(actual, previous, second);
     doseSeconds += elapsed * actual;
     if (elapsed > 0 && actual > 0) {
-      activeSeconds += elapsed;
       const action = activity.action;
       activity.byAction[action] = (activity.byAction[action] ?? 0) + elapsed / 60;
       if (action === '爬楼') activity.climbed += elapsed * actual / 4;
@@ -448,7 +551,7 @@ function settleActivity(activity, due, staminaCap, longTermCap) {
   }
   const dose = doseSeconds / 60;
   activity.minutes += dose;
-  return { dose, activeFraction: activeSeconds / 60, perSecond };
+  return { dose, perSecond };
 }
 
 // 分钟步进：先发生序取事实，再走各子系统流量，每一步守恒由各子系统自身断言。
@@ -456,12 +559,11 @@ function settleTo(snap, target, opts = {}) {
   while (snap.t < target) {
     if (opts.shouldAbort && opts.shouldAbort(snap, snap.t + 1)) return false;
     const t = snap.t + 1;
-    const due = snap.facts.filter((f) => f.at === t).sort((a, b) => a.seq - b.seq);
+    const due = snap.facts.filter((f) => effectMinute(f) === t).sort(byOccurrence);
+    const openingWater = snap.fluid.available.water;
     const immune = opts.connectIllness === false ? null : snap.body.immune;
     const cycle = opts.connectCycle === false ? null : snap.body.reproductive;
     const connectAdaptation = opts.connectAdaptation !== false;
-    const injuries = due.filter((fact) => fact.kind === K.INJURY).map((fact) => ({ type: 'injure', id: fact.id }));
-    if (injuries.length) snap.body.ankle = advanceInjury(snap.body.ankle, injuries);
 
     // 1) 真实逐分钟消化吸收（复用 sim-body-digestion.run）
     const devents = digestionEvents(snap);
@@ -479,8 +581,8 @@ function settleTo(snap, target, opts = {}) {
     const drow = digest.rows[digest.rows.length - 1];
     if (drow) {
       snap.body.gut = {
-        proteinInflux: drow.proteinInflux,
-        fatInflux: drow.fatInflux,
+        proteinInflux: flow.absorb.protein,
+        fatInflux: flow.absorb.fat,
         vagalAfferent: drow.vagalAfferent,
         hunger: drow.hunger * (immune?.appetite ?? 1),
       };
@@ -488,7 +590,7 @@ function settleTo(snap, target, opts = {}) {
     assert.ok(flow && flow.t === t, `t=${t} 消化流水缺失`);
 
     // 2) 外部进餐饮水只从事实记一次（肾账 applyEvent 自带 id 幂等）
-    for (const f of due) {
+    for (const f of due.filter(({ kind }) => digestiveLedgerKinds.has(kind)).sort(byLedgerOccurrence)) {
       if (f.kind === K.MEAL) {
         snap.fluid = renalApply(snap.fluid, {
           id: `renal-${f.id}`, kind: 'meal', water: f.water, salt: f.salt, nitrogen: f.protein * LIVER.AA_N_PER_PROTEIN_G,
@@ -530,19 +632,8 @@ function settleTo(snap, target, opts = {}) {
       ? 1 : clamp(priorResp.muscleDelivery / (0.65 * priorResp.muscleDemand), 0, 1);
     const bearing = snap.body.ankle.bearingCap;
     const physicalCap = Math.min(oxygenCap, bearing, clamp(immune?.staminaCap ?? 1, 0, 1));
-    let protection = snap.choices.contact?.unobservedAfterWindow ? snap.choices.contact : null;
-    for (const fact of due) {
-      if (fact.kind === K.HEAT_CONTACT) {
-        assert.ok(Number.isInteger(fact.observedSeconds) && fact.observedSeconds >= 1 && fact.observedSeconds <= 60);
-        const blocked = fact.blocked === true;
-        const last = thermalRun({ blocked, ticks: fact.observedSeconds }).rows.at(-1);
-        protection = { id: fact.id, ...last, blocked, unobservedAfterWindow: last.exposed };
-        snap.choices.contact = protection;
-      } else if (fact.kind === K.HEAT_RELEASE && snap.choices.contact?.id === fact.contactId) {
-        snap.choices.contact = { ...snap.choices.contact, exposed: false, unobservedAfterWindow: false };
-        protection = null;
-      }
-    }
+    const contact = snap.choices.contact;
+    const protection = contact?.unobservedAfterWindow || contact?.settledAt === snap.t ? contact : null;
     const confirmed = due.some((fact) => fact.kind === K.ACT);
     const decisions = [];
     let voluntary = null;
@@ -552,10 +643,15 @@ function settleTo(snap, target, opts = {}) {
       const unsupported = fact.action !== '走路' && fact.action !== '爬楼';
       const busy = confirmed || snap.activity.intensity > 0 || voluntary !== null || unsupported;
       const requested = fact.intensity / 2;
+      const thermalCap = heatCapacity(snap.body.thermal.core / THERM.C_CORE);
+      const capacity = busy ? 0 : requested * physicalCap * adaptCap * thermalCap;
       const decision = chooseAction({
         request: { id: fact.id, requested },
         constraints: {
-          intensityCap: busy ? 0 : requested * physicalCap * adaptCap,
+          intensityCap: capacity,
+          // Fatigue defines a physical cap. The choice module then only uses
+          // uncertainty from the corresponding sensation, not its level again.
+          staminaCap: capacity * (1 - snap.fatigue),
           ...(snap.body.ankle.injuryId && { bearingCap: requested * bearing }),
           blocked: protection?.blocked,
         },
@@ -586,16 +682,37 @@ function settleTo(snap, target, opts = {}) {
         id: decision.requestId, completed: actual > 0, actualIntensity: actual,
       }, { accountCost: false });
       snap.choices.ledger = feedback.ledger;
-      snap.choices.results[decision.requestId] = { ...decision, actualIntensity: actual, status: feedback.lastFeedback.status };
+      Object.defineProperty(snap.choices.results, decision.requestId, {
+        value: { ...decision, actualIntensity: actual, status: feedback.lastFeedback.status },
+        enumerable: true,
+      });
     }
-    const { dose: intensity, activeFraction } = movement;
+    const { dose: intensity } = movement;
     if (snap.body.ankle.injuryId) {
       // 修复只接实际负重剂量。活动已在统一糖量账计费。
       const loads = intensity > 0 ? [{ type: 'load', id: `ankle-load-${t}`, amount: intensity / 60 }] : [];
       snap.body.ankle = advanceInjury(snap.body.ankle, [...loads, { type: 'tick', dt: 1 / 60 }]);
     }
+    // An explicitly linked release closes its contact even if delivered first
+    // at the same second. This must not reorder facts from different seconds.
+    const heatEvents = due.filter(({ kind }) => kind === K.HEAT_CONTACT || kind === K.HEAT_RELEASE);
+    const heatPhase = (f) => Number(f.kind === K.HEAT_RELEASE);
+    heatEvents.sort((a, b) => localMinute(a) - localMinute(b) || heatPhase(a) - heatPhase(b) || byOccurrence(a, b));
+    for (const fact of heatEvents) {
+      if (fact.kind === K.HEAT_CONTACT) {
+        assert.ok(Number.isInteger(fact.observedSeconds) && fact.observedSeconds >= 1 && fact.observedSeconds <= 60);
+        const blocked = fact.blocked === true;
+        const last = thermalRun({ blocked, ticks: fact.observedSeconds }).rows.at(-1);
+        snap.choices.contact = { id: fact.id, ...last, blocked, unobservedAfterWindow: last.exposed, settledAt: t };
+      } else if (fact.kind === K.HEAT_RELEASE && snap.choices.contact?.id === fact.contactId) {
+        snap.choices.contact = { ...snap.choices.contact, exposed: false, unobservedAfterWindow: false, settledAt: null };
+      }
+    }
+    // 本分钟的已发生运动先结算。新伤情从确认后的边界开始限下个窗口。
+    const injuries = due.filter((fact) => fact.kind === K.INJURY).map((fact) => ({ type: 'injure', id: fact.id }));
+    if (injuries.length) snap.body.ankle = advanceInjury(snap.body.ankle, injuries);
     // 肝碳分流使用真实吸收；氮入账只写同一份肾账。
-    const split = liverAdvance(snap.liver.state, flow, t, () => activeFraction, true, snap.liver.totals, { exportGlucose: true });
+    const split = liverAdvance(snap.liver.state, flow, t, () => clamp(intensity / 2, 0, 1), true, snap.liver.totals, { exportGlucose: true });
     if (split.nIn > 1e-12) {
       snap.fluid = renalApply(snap.fluid, { id: `amino-${t}`, kind: 'absorb',
         nitrogen: Math.min(split.nIn, snap.fluid.gi.nitrogen) });
@@ -639,40 +756,16 @@ function settleTo(snap, target, opts = {}) {
       * LIVER.GLC_C_PER_G;
     assert.ok(Math.abs(receivedC - split.exportedC) < 1e-9, `t=${t} 肝移出碳当量等于糖池收到`);
 
-    // 5) 疲劳与睡眠债（睡眠确认状态先用于本分钟递推，确认在分钟后落账）。
-    if (snap.sleep.state === 'asleep') {
-      snap.fatigue = Math.max(0, snap.fatigue - 0.002);
-      snap.sleep.debt *= Math.exp(-1 / 1080);
-    } else {
-      snap.fatigue = Math.min(1, snap.fatigue + 0.0001 + intensity * 0.0015);
-      snap.sleep.debt += (1 - snap.sleep.debt) / 720;
-    }
-
-    // 6) 睡眠确认与消息：三种不同类型；消息绝不确认醒来。
-    for (const f of due) {
-      if (f.kind === K.SLEEP) {
-        // 重复/迟到确认不翻转状态：只在真正醒着时落账入睡。
-        if (snap.sleep.state === 'awake') {
-          snap.sleep.state = 'asleep';
-          snap.sleep.confirmedAt = t;
-        }
-      } else if (f.kind === K.WAKE) {
-        // 迟到更正把醒来提前；原时刻的重复确认成为幂等空操作。
-        if (snap.sleep.state === 'asleep') {
-          snap.sleep.state = 'awake';
-          snap.sleep.confirmedAt = t;
-        }
-      } else if (f.kind === K.MSG) {
-        // 消息是独立类型：既不确认入睡也不确认醒来，只作为事实留痕。
-      } else if (f.kind === K.POSE) {
-        // 姿势事实：只改当前姿态，起身的秒级转移由 stepBody 在本分钟触发。
-        snap.pose.standing = f.phase === '起身';
-        snap.pose.changedAt = t;
-        snap.pose.changed = { phase: f.phase, at: t, posture: f.posture };
-      }
-    }
-    // 7) 身体读数：循环/呼吸/体温/睡眠相位/免疫/适应/外观（分钟级投影）
-    const secreted = stepBody(snap, t, movement, immune, cycle, connectAdaptation, opts);
+    // 5) 睡眠债与运动疲劳走同一份已确认的睡醒区间。
+    const localEvents = localEventsBetween(snap.facts, snap.t, t);
+    advanceSleepAndRest(snap, localEvents, t, clamp(cycle?.sleepQualityPenalty ?? 0, 0, 1), movement);
+    const poseFlow = advancePose(snap.pose, snap.facts, snap.t * 60, t * 60);
+    snap.body.sensory.local = advanceLocal(snap.body.sensory.local, localEvents);
+    // 7) 旧病程先走完本分钟，边界上才登记新发病。下一分钟消费新的病程状态。
+    snap.body.immune = runIllness(1 / 60, [], snap.body.immune);
+    const illnessAtBoundary = due.filter((f) => f.kind === K.ILL);
+    if (illnessAtBoundary.length) snap.body.immune = runIllness(0, illnessAtBoundary, snap.body.immune);
+    const { secreted, breathingWater } = stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts);
 
     // 汗由热模型定量，体液账只扣一次。蒸发和滴落只消耗体表余额。
     if (secreted > 0) {
@@ -682,16 +775,15 @@ function settleTo(snap, target, opts = {}) {
     }
 
     // 7c) 呼吸不显性失水：从可用体液出体，与体温账蒸发分开记。
-    const lastRespRow = snap.body.lastResp;
-    if (lastRespRow && (lastRespRow.insensibleWater ?? 0) > 0) {
+    if (breathingWater > 0) {
       snap.fluid = renalApply(snap.fluid, {
-        id: `insensible-${t}`, kind: 'insensible', water: lastRespRow.insensibleWater,
+        id: `insensible-${t}`, kind: 'insensible', water: breathingWater,
       });
     }
 
-    // 活动窗口是 [t, t+1)，在右端发布已结算读数。
-    if (MORNING_CUTS.has(t + 1)) {
-      snap.morningResults[t + 1] = {
+    // 活动窗口是 [t-1, t)，t 是刚结算完的真实分钟边界。
+    if (MORNING_CUTS.has(t)) {
+      snap.morningResults[t] = {
         climbed: snap.activity.climbed, water: snap.fluid.available.water,
         spent: snap.energy.totals.utilization,
         glucose: snap.energy.circulation.glucosePool, glycogen: snap.energy.reserve.liverGlycogen,
@@ -712,19 +804,20 @@ function buildFull(checkpoint, facts, target, opts = {}) {
   snap.gaps = snap.facts.flatMap(precisionGap);
   for (const f of snap.facts) {
     assert.ok(!Object.prototype.hasOwnProperty.call(snap.factIds, f.id), `重放事实 id 重复：${f.id}`);
-    snap.factIds[f.id] = canonFact(f);
+    Object.defineProperty(snap.factIds, f.id, { value: canonFact(f), enumerable: true });
   }
   const ok = settleTo(snap, target, opts);
   return { ok, snapshot: snap };
 }
 
-// 安全检查点必须是事实前缀、且早于全部待回放事实。
-function findReplayBase(facts, history, eventAt) {
-  return history
-    .filter((h) => h.t < eventAt
-      && h.facts.every((f, i) => f.at <= h.t && facts[i] && sameFact(f, facts[i]))
-      && facts.slice(h.facts.length).every((f) => f.at > h.t))
-    .sort((a, b) => b.t - a.t)[0];
+// A checkpoint contains precisely the facts whose effects were consumed.
+function findReplayBase(facts, history, firstEffect) {
+  return history.filter((h) => {
+    if (h.t >= firstEffect) return false;
+    const consumed = facts.filter((f) => effectMinute(f) <= h.t);
+    const saved = [...h.facts].sort(byOccurrence);
+    return consumed.length === saved.length && consumed.every((f, i) => sameFact(f, saved[i]));
+  }).sort((a, b) => b.t - a.t)[0];
 }
 
 function publish(state, snapshot) {
@@ -746,7 +839,7 @@ function applyLate(state, lateFacts, opts = {}) {
   }
   if (pending.size === 0) return { published: false, reason: 'duplicate', oldPublic };
   const allFacts = [...known.values(), ...pending.values()].sort(byOccurrence);
-  const firstPendingAt = Math.min(...Array.from(pending.values(), (f) => f.at));
+  const firstPendingAt = Math.min(...Array.from(pending.values(), effectMinute));
   const keepPending = () => {
     const merged = new Map(state.pendingQueue.map((fact) => [fact.id, fact]));
     for (const [id, fact] of pending) if (!merged.has(id)) merged.set(id, fact);
@@ -773,7 +866,7 @@ function applyLate(state, lateFacts, opts = {}) {
 // 独立进程重启：JSON 序列化仅模拟进程重启，不是实盘持久化。
 // ---------------------------------------------------------------------------
 const [restartFlag, statePath, resultPath] = process.argv.slice(2);
-if (restartFlag === '--day-restart') {
+if (import.meta.main && restartFlag === '--day-restart') {
   const saved = JSON.parse(readFileSync(statePath, 'utf8'));
   const built = buildFull(saved.checkpoint, saved.facts, saved.target);
   assert.ok(built.ok, '子进程重放须完成');
@@ -789,6 +882,137 @@ if (restartFlag === '--day-restart') {
 // 红阶段：断言先于输出（本文件自包含，故与实现同文件，仍先断言后打印样例）。
 // ---------------------------------------------------------------------------
 
+function bodySampler(sampleMinutes) {
+  const wanted = new Set(sampleMinutes);
+  const rows = [];
+  return { rows, onMinute(s, minute) {
+    if (!wanted.has(minute)) return;
+    const r = s.body.readouts;
+    rows.push({
+      minute, asleep: s.sleep.state === 'asleep', sleepDebt: s.sleep.debt,
+      movementDose: s.activity.minutes,
+      ...(s.awakeRest && { awakeRest: { confirmedSeconds: s.awakeRest.confirmedSeconds, recoveryRate: null } }),
+      systems: {
+        神经: { arousal: r.arousal, thirst: r.perceivedThirst },
+        内分泌: { insulin: r.insulin, glucagon: r.glucagon, cortisol: r.cortisol },
+        循环: { heartRateBpm: r.hr, meanArterialPressureMmHg: r.map },
+        呼吸: { spo2: r.spo2, paCO2: r.paCO2 },
+        消化: { hunger: s.body.gut.hunger },
+        泌尿: { voidUrge: r.perceivedVoidUrge, bladderMl: s.fluid.bladder.water },
+        免疫: { course: r.immuneCourse },
+        运动: { exertion: r.exertionFeedback },
+        生殖: { simulatedCycleDay: r.cycleDay, pain: r.dysmenorrheaPain },
+      },
+      water: { drunkMl: s.fluid.external.drink.water, respiratoryLossMl: s.fluid.external.insensible.water },
+      appearance: { eyePuffiness: r.eyePuffiness, wakeFace: r.wakeFace, skinRedness: r.skinRedness },
+      localSensation: { handSmoothness: r.handSmoothness, sneezeWetness: r.sneezeWetness, menstrualTightness: r.menstrualTightness },
+      minutesApproximation: s.gaps.filter(g => {
+        const fact = s.facts.find(f => f.id === g.id);
+        return fact && localMinute(fact) <= minute;
+      }).length,
+    });
+  } };
+}
+
+// Isolated probes for synthetic scenarios; no checked-in fixture facts are run.
+export function sampleSyntheticBody(facts, until, sampleMinutes) {
+  const snap = initialSnapshot();
+  for (const f of facts) ingest(snap, f);
+  const sampler = bodySampler(sampleMinutes);
+  settleTo(snap, until, sampler);
+  return sampler.rows;
+}
+
+export function replaySyntheticBody(facts, until, sampleMinutes, checkpointMinute, lateFacts) {
+  assert.ok(lateFacts.every(f => effectMinute(f) <= until), 'late fact has not reached its effective minute');
+  const live = initialSnapshot();
+  for (const f of facts) ingest(live, f);
+  const before = bodySampler(sampleMinutes);
+  settleTo(live, checkpointMinute, before);
+  const checkpoint = clone(live);
+  checkpoint.facts = checkpoint.facts.filter(f => effectMinute(f) <= checkpointMinute);
+  settleTo(live, until, before);
+  const state = { snapshot: live, history: [checkpoint], public: clone(live), pendingQueue: [] };
+  const after = bodySampler(sampleMinutes);
+  const result = applyLate(state, lateFacts, after);
+  const samples = result.published
+    ? [...before.rows.filter(row => row.minute <= checkpointMinute), ...after.rows] : before.rows;
+  const changedSampleMinutes = samples.filter((row, i) => stable(row) !== stable(before.rows[i]))
+    .map(row => row.minute);
+  return {
+    samples,
+    replay: {
+      checkpointMinute,
+      status: result.published ? 'published' : result.reason === 'no-checkpoint' ? 'needs_checkpoint' : result.reason,
+      previousVersion: result.oldPublic.version,
+      version: state.public.version,
+      previousSamples: before.rows,
+      changedSampleMinutes,
+      pendingFactIds: state.pendingQueue.map(f => f.id),
+    },
+  };
+}
+
+if (import.meta.main) runDayAcceptance();
+
+function runDayAcceptance() {
+const [lightLactate, fullLactate] = [0.5, 2].map((intensity) => {
+  const snap = initialSnapshot();
+  ingest(snap, F('lactate-dose', K.ACT, 0, { phase: '开始', action: '走路', intensity }));
+  settleTo(snap, 1);
+  return snap.liver.totals.lactateMade;
+});
+assert.ok(lightLactate > 0 && fullLactate === lightLactate * 4,
+  '同样活动时长，乳酸碳按实际强度而不是是否活动进入肝账');
+console.log('[运动→肝] 同样持续时间、四倍实做强度，乳酸碳剂量按比例结算。');
+const [freshAttempt, tiredAttempt] = [0, 0.6].map((fatigue) => {
+  const snap = initialSnapshot();
+  ingest(snap, F('fatigue-cap', K.REQUEST, 1, { action: '走路', intensity: 1, context: { canWait: false } }));
+  settleTo(snap, 1);
+  snap.body.sensation = null;
+  snap.fatigue = fatigue;
+  settleTo(snap, 2);
+  return snap.choices.results['fatigue-cap'];
+});
+assert.ok(freshAttempt.actualIntensity > 0 && Math.abs(tiredAttempt.actualIntensity / freshAttempt.actualIntensity - 0.4) < 1e-9,
+  '同一可供能力下，当天疲劳只压一次实际尝试上限');
+const sameSecondContact = [
+  F('same-second-heat', K.HEAT_CONTACT, 2, { second: 10, observedSeconds: 10, blocked: true }),
+  F('same-second-release', K.HEAT_RELEASE, 2, { second: 10, contactId: 'same-second-heat' }),
+];
+const [contactChronological, contactOutOfOrder] = [sameSecondContact, sameSecondContact.toReversed()].map((facts) =>
+  localDay([...facts, F('after-same-second-release', K.REQUEST, 3, {
+    action: '走路', intensity: 1, context: { canWait: false },
+  })], 4));
+assert.deepEqual(contactChronological.choices, contactOutOfOrder.choices, '绑定同一次触热的脱离不随投递次序丢失');
+assert.ok(contactOutOfOrder.activity.minutes > 0);
+console.log('[触热因果] 同秒乱序交付不丢失绑定的确认脱离。');
+
+const [normalHeat, moderateHeat, limitHeat] = [
+  THERM.T_CORE0, THERM.HEAT_LIMIT - THERM.HEAT_MARGIN / 2, THERM.HEAT_LIMIT,
+].map((temperature) => {
+  const snap = initialSnapshot();
+  ingest(snap, F('heat-limited-attempt', K.REQUEST, 1, { action: '爬楼', intensity: 1, context: { canWait: false } }));
+  settleTo(snap, 1);
+  snap.body.thermal.core = temperature * THERM.C_CORE;
+  snap.body.sensation = null;
+  settleTo(snap, 2);
+  return snap;
+});
+assert.ok(normalHeat.activity.climbed > 0 && Math.abs(moderateHeat.activity.climbed / normalHeat.activity.climbed - 0.5) < 1e-9,
+  '同一请求的实际位移接受一次当前核心热限幅');
+assert.equal(limitHeat.activity.climbed, 0);
+assert.equal(limitHeat.activity.minutes, 0);
+assert.ok(moderateHeat.energy.totals.utilization < normalHeat.energy.totals.utilization);
+ingest(limitHeat, F('after-cooling-attempt', K.REQUEST, 31, {
+  action: '爬楼', intensity: 1, context: { canWait: false },
+}));
+settleTo(limitHeat, 31);
+assert.equal(limitHeat.activity.climbed, 0, '等待和散热没有提前爬升');
+assert.ok(limitHeat.body.thermal.core / THERM.C_CORE < THERM.HEAT_LIMIT);
+settleTo(limitHeat, 32);
+assert.ok(limitHeat.activity.climbed > 0, '核心温度降低后同一动作可以重新尝试');
+console.log('[热限幅] 和疲劳合成一次，结果进入相同的位移与耗能账。');
 // 基线：一次无重启、按发生序投入。
 const baselineFacts = [...FACTS].sort(byOccurrence);
 const baseSnap = initialSnapshot();
@@ -813,7 +1037,7 @@ settleTo(baseSnap, END, {
     }
     if (MILESTONES.includes(t)) {
       const cp = clone(s);
-      cp.facts = cp.facts.filter((f) => f.at <= t);
+      cp.facts = cp.facts.filter((f) => effectMinute(f) <= t);
       history.push(cp);
     }
   },
@@ -963,7 +1187,7 @@ function restartReplay(replay) {
     const persistedFacts = [...replay.snapshot.facts, ...replay.pendingQueue]
       .sort(byOccurrence);
     writeFileSync(rStatePath, JSON.stringify({
-      checkpoint: findReplayBase(persistedFacts, replay.history, Math.min(...replay.pendingQueue.map((f) => f.at))),
+      checkpoint: findReplayBase(persistedFacts, replay.history, Math.min(...replay.pendingQueue.map(effectMinute))),
       facts: persistedFacts,
       target: replay.snapshot.t,
       version: replay.public.version,
@@ -1090,7 +1314,7 @@ console.log(`[周期下游] 核心温 ${cycleOpen.body.readouts.coreTemp.toFixed
 const oxygenComparison = [false, true].map((connected) => {
   const snap = initialSnapshot();
   snap.body.lastResp = { muscleDemand: 500, muscleDelivery: 130 };
-  ingest(snap, F('oxygen-walk', K.ACT, 1, { phase: '开始', action: '走路', intensity: 1 }));
+  ingest(snap, F('oxygen-walk', K.ACT, 0, { phase: '开始', action: '走路', intensity: 1 }));
   settleTo(snap, 1, { connectMuscleOxygen: connected });
   return snap;
 });
@@ -1156,8 +1380,10 @@ const requestComparison = [false, true].map((injured) => {
   return snap;
 });
 const [requestHealthy, requestInjured] = requestComparison;
-assert.equal(requestHealthy.choices.results[request.id].decision, 'accept');
+assert.ok(requestHealthy.choices.results[request.id].actualIntensity > 0, '无崴脚时请求可以执行');
 assert.equal(requestInjured.choices.results[request.id].decision, 'reduce');
+assert.ok(requestInjured.choices.results[request.id].reasons.some(({ factor }) => factor === '承重'),
+  '受伤减量须有独立的承重约束');
 assert.ok(requestInjured.activity.minutes < requestHealthy.activity.minutes);
 assert.equal(requestHealthy.choices.ledger.log.length, 1);
 assert.equal(requestInjured.choices.ledger.spent, 0, '请求反馈和糖量账不能重复收费');
@@ -1181,6 +1407,10 @@ const vagueChoices = [false, true].map((canWait) => {
   snap.body.sensation = senseBody(null, vagueInput, 45);
   ingest(snap, F('same-body', K.REQUEST, 1, { action: '走路', intensity: 1, context: { canWait } }));
   settleTo(snap, 1);
+  assert.equal(Object.hasOwn(snap.choices.results, 'same-body'), false, '请求时刻还未执行动作');
+  // 两条对照在实际执行窗口开始时持有同一份模糊不适样本。
+  snap.body.sensation = senseBody(null, vagueInput, 45);
+  settleTo(snap, 2);
   assert.equal(snap.facts.length, 1, '内感受与动作选择不追加确认事实');
   return snap;
 });
@@ -1206,9 +1436,11 @@ ingest(afterContact, F('hot-cup', K.HEAT_CONTACT, 2, { observedSeconds: 10, bloc
 ingest(afterContact, { ...request, id: 'contact-unresolved', at: 3 });
 ingest(afterContact, F('released', K.HEAT_RELEASE, 4, { contactId: 'hot-cup' }));
 ingest(afterContact, { ...request, id: 'after-release', at: 5 });
-settleTo(afterContact, 5);
+settleTo(afterContact, 6);
 assert.equal(afterContact.choices.results['contact-unresolved'].decision, 'pause');
-assert.equal(afterContact.choices.results['after-release'].decision, 'accept');
+const afterRelease = afterContact.choices.results['after-release'];
+assert.ok(afterRelease.actualIntensity > 0, '确认脱离解除触热阻断');
+assert.ok(!afterRelease.reasons.some(({ factor }) => factor.startsWith('保护反射')), '实际剂量仍受其他身体约束');
 assert.equal(afterContact.choices.contact.dose, contactResults[1].dose, '缺观测区间不虚构持续暴露剂量');
 
 console.log(`[保护反射] 触热脱离 / 受阻剂量 ${contactResults[0].dose} / ${contactResults[1].dose}，两条路径都暂停请求。`);
@@ -1386,3 +1618,238 @@ console.log(`  公开快照：基线 v${state.public.version} → 迟到更正 v
 console.log(`  缺口 ${baseSnap.gaps.length} 条：${baseSnap.gaps.map((g) => g.note).join('；')}`);
 console.log(`  覆盖：${state.public.coverage.integrated.join('、')}；未接入：${state.public.coverage.notIntegrated.join('、')}`);
 console.log('  ' + state.public.coverage.claim + '。');
+
+const nineSystemReadouts = {
+  神经: [baseSnap.body.readouts.arousal, baseSnap.body.readouts.sleepDebtNeural],
+  内分泌: [baseSnap.body.readouts.insulin, baseSnap.body.readouts.aldosterone],
+  循环: [baseSnap.body.readouts.hr, baseSnap.body.readouts.renalPerfusion],
+  呼吸: [baseSnap.body.readouts.spo2, baseSnap.body.readouts.venousPo2],
+  消化: [baseSnap.body.gut.hunger, baseSnap.body.gut.vagalAfferent],
+  泌尿: [baseSnap.fluid.bladder.water, baseSnap.body.readouts.perceivedVoidUrge],
+  免疫: [baseSnap.body.readouts.immuneCourse, baseSnap.body.readouts.cytokineAppetiteSuppress],
+  运动: [baseSnap.body.readouts.exertionFeedback, baseSnap.activity.minutes],
+  生殖: [baseSnap.body.readouts.cycleDay, baseSnap.body.readouts.dysmenorrheaPain],
+};
+for (const [system, values] of Object.entries(nineSystemReadouts)) {
+  assert.ok(values.every(Number.isFinite), system + ' 的代表读数已填写');
+}
+assert.equal(baseSnap.body.readouts.exertionFeedback, baseSnap.fatigue);
+assert.ok(oxygenComparison[1].body.readouts.exertionFeedback < oxygenComparison[0].body.readouts.exertionFeedback);
+
+function localDay(facts, target, opts) {
+  const s = initialSnapshot();
+  for (const f of facts) ingest(s, f);
+  settleTo(s, target, opts);
+  return s;
+}
+const localFacts = [
+  F('local-sleep', K.SLEEP, 1), F('not-wake', K.MSG, 200), F('local-wake', K.WAKE, 241),
+  F('wake-again', K.WAKE, 242),
+];
+const together = [
+  F('face', localKind.face, 241, { wakeId: 'local-wake', contactDose: 1, fullScaleContactDose: 5, relativeEyeOpening: 0.8, relativeEyeHighlight: 0.65 }),
+  F('hand', localKind.touch, 241, { region: '左手', wetness: 50, drySmoothness: 20, wetSmoothness: 60 }),
+  F('redness', localKind.skinStimulus, 241, { region: '左前臂', strength: 20, sensitivity: 1.5, halfLifeMin: 10 }),
+  F('nasal', localKind.sneeze, 241, { region: '鼻周' }),
+  F('nasal-wet', localKind.touch, 242, { region: '鼻周', surfaceWater: 3, wettedArea: 5, referenceWaterPerArea: 1, sneezeId: 'nasal' }),
+  F('nasal-dry', localKind.dry, 243, { region: '鼻周' }),
+  F('lower-tension', localKind.tension, 241, { load: 19, restingLoad: 1, fullScaleDelta: 100 }),
+];
+const exact = {};
+const dayWithLocal = localDay([...together, ...localFacts, together[1]], 361, { onMinute(s, t) {
+  if ([200, 241, 242, 243, 251].includes(t)) exact[t] = clone(s.body.readouts);
+} });
+const dayWithoutLocal = localDay(localFacts, 361);
+assert.equal(exact[200].eyePuffiness, null);
+assert.equal(exact[241].eyePuffiness, 80);
+assert.deepEqual(exact[241].wakeFace, { pressureMark: 20, eyeBrightness: 52 });
+assert.equal(exact[241].handSmoothness.左手, 40);
+assert.equal(exact[241].skinRedness.左前臂, 30);
+assert.equal(exact[241].menstrualTightness, 18);
+assert.equal(exact[241].sneezeWetness, null);
+assert.equal(exact[242].sneezeWetness, 60);
+assert.equal(exact[243].sneezeWetness, 0);
+assert.equal(exact[251].skinRedness.左前臂, 15);
+assert.equal(dayWithLocal.body.readouts.eyePuffiness.toFixed(2), '7.26');
+assert.deepEqual(dayWithLocal.fluid, dayWithoutLocal.fluid, '外部局部观察没有第二次计水');
+assert.deepEqual(dayWithLocal.energy, dayWithoutLocal.energy);
+assert.deepEqual(dayWithLocal.body.immune, dayWithoutLocal.body.immune);
+assert.deepEqual(dayWithLocal.body.reproductive, dayWithoutLocal.body.reproductive);
+assert.deepEqual(dayWithLocal.body.neural, dayWithoutLocal.body.neural);
+assert.equal(dayWithLocal.facts.filter((f) => f.id === 'hand').length, 1);
+
+const lateLocal = [...together, localFacts[2]];
+const deferred = localDay(localFacts.filter((f) => f.id !== 'local-wake'), 361);
+const lateLocalState = { snapshot: deferred, history: [initialSnapshot()], pendingQueue: [], public: clone(deferred) };
+assert.equal(applyLate(lateLocalState, lateLocal).published, true);
+const restartedLocal = restartReplay({ snapshot: deferred, public: deferred,
+  history: [initialSnapshot()], pendingQueue: lateLocal });
+for (const s of [lateLocalState.public, restartedLocal]) {
+  assert.deepEqual(s.body.sensory.local, dayWithLocal.body.sensory.local);
+  assert.deepEqual(s.body.readouts, dayWithLocal.body.readouts);
+  assert.deepEqual(s.fluid, dayWithLocal.fluid);
+}
+
+const steadyWalk = [F('exertion-walk', K.ACT, 1, { phase: '开始', action: '走路', intensity: 1 })];
+const [noFeedback, feedback] = [false, true].map((connectExertion) =>
+  localDay(steadyWalk, 5, { connectExertion }));
+assert.equal(feedback.body.neural.motorCommand, noFeedback.body.neural.motorCommand);
+assert.equal(feedback.fatigue, noFeedback.fatigue);
+assert.deepEqual(feedback.body.endocrine, noFeedback.body.endocrine, '只切断运动到神经，不误切激素输入');
+assert.ok(feedback.body.neural.sym > noFeedback.body.neural.sym);
+console.log('[身体底层] 九系统代表读数、B01–B06 全天接线、复算/重启、运动反馈断开对照：通过');
+
+const subminuteBase = [
+  F('seconds-sleep', K.SLEEP, 1, { second: 10 }),
+  F('seconds-message', K.MSG, 241, { second: 20 }),
+];
+const subminuteWake = [
+  F('seconds-face', localKind.face, 241, { second: 40, wakeId: 'seconds-wake', pressureMark: 22 }),
+  F('seconds-wake', K.WAKE, 241, { second: 40 }),
+  F('seconds-wet', localKind.touch, 242, { second: 55, region: '左手', wetness: 60, smoothness: 30 }),
+  F('seconds-dry', localKind.dry, 242, { second: 58, region: '左手' }),
+];
+const subminuteReadouts = {};
+const withSeconds = localDay([...subminuteBase, ...subminuteWake.toReversed()], 243, {
+  onMinute(s, t) { if (t >= 241) subminuteReadouts[t] = clone(s.body.readouts); },
+});
+assert.equal(subminuteReadouts[241].eyePuffiness, null, '边界之前不预读未来醒转');
+assert.equal(subminuteReadouts[242].wakeFace.pressureMark, 22, '和醒转同秒的观测不用投递先后');
+const wantAt242 = 79.83333333333333 * Math.exp(-(20 / 60) / 50);
+assert.ok(Math.abs(subminuteReadouts[242].eyePuffiness - wantAt242) < 1e-9, '睡眠时长与醒后衰减均保留秒');
+assert.equal(subminuteReadouts[243].wakeFace.pressureMark, null, '瞬时观测不冒充下一步的现时读数');
+assert.equal(subminuteReadouts[243].handSmoothness.左手, null, '按发生秒，不按到达序，先湿后擦');
+const beforeSeconds = localDay(subminuteBase, 243);
+const timingReplay = { snapshot: beforeSeconds, public: beforeSeconds,
+  history: [initialSnapshot()], pendingQueue: [] };
+assert.equal(applyLate(timingReplay, subminuteWake).published, true);
+const timingRestart = restartReplay({ snapshot: beforeSeconds, public: beforeSeconds,
+  history: [initialSnapshot()], pendingQueue: subminuteWake });
+for (const s of [timingReplay.public, timingRestart]) {
+  assert.deepEqual(s.body.sensory.local, withSeconds.body.sensory.local);
+  assert.deepEqual(s.body.readouts, withSeconds.body.readouts);
+}
+assert.equal(withSeconds.gaps.some((gap) => gap.id === 'seconds-face'), false);
+assert.equal(withSeconds.gaps.some((gap) => gap.id === 'seconds-wake'), true, '疲劳与神经激素仍按各自步长，不能冒充全面精确');
+console.log('[秒级局部观测] 按时/乱序/迟到/重启一致，边界不会提前看到醒转。');
+
+// At t=2 there have been 1m10s awake and 50s asleep, not one minute each.
+const debtReadouts = {};
+localDay([...subminuteBase, ...subminuteWake], 243, { onMinute(s, t) {
+  if ([2, 241, 242].includes(t)) debtReadouts[t] = { ledger: s.sleep.debt, phase: s.body.sleepPhase.S };
+} });
+const awakeDebt = (s, min) => 1 - (1 - s) * (1 - 1 / 720) ** min;
+const sleepingDebt = (s, min) => s * Math.exp(-min / 1080);
+const want2 = sleepingDebt(awakeDebt(0.8, 70 / 60), 50 / 60);
+const want242 = awakeDebt(sleepingDebt(awakeDebt(0.8, 70 / 60), 240.5), 20 / 60);
+for (const [minute, wanted] of [[2, want2], [242, want242]]) {
+  assert.ok(Math.abs(debtReadouts[minute].ledger - wanted) < 1e-12, '账本债按确认边沿和实际时长');
+  assert.ok(Math.abs(debtReadouts[minute].phase - wanted) < 1e-12, '未施加周期调制时，两路债积分相同');
+}
+assert.ok(debtReadouts[241].ledger > debtReadouts[242].ledger, '最后一分钟先睡40秒、再醒20秒');
+const whole = localDay([F('sleep-whole', K.SLEEP, 1), F('wake-whole', K.WAKE, 4)], 5);
+const wholeExpected = awakeDebt(sleepingDebt(awakeDebt(0.8, 1), 3), 1);
+assert.ok(Math.abs(whole.sleep.debt - wholeExpected) < 1e-12, '整分钟旧公式不变');
+for (const s of [timingReplay.public, timingRestart]) {
+  assert.deepEqual(s.sleep, withSeconds.sleep);
+  assert.deepEqual(s.body.sleepPhase, withSeconds.body.sleepPhase);
+}
+console.log('[睡眠债] 边沿分段、整分钟回归、乱序与跨进程重放：通过。');
+
+// Discrete slow solver must not expose input before the actual event.
+const boundaryDrink = F('boundary-drink', K.DRINK, 2, { second: 30, water: 200 });
+const waterByBoundary = {};
+const quantized = localDay([boundaryDrink], 4, { onMinute(s, t) {
+  waterByBoundary[t] = [s.digestion.stomach.w, s.fluid.external.drinks?.water ?? s.fluid.gi.water];
+} });
+const noBoundaryDrink = localDay([], 2);
+assert.deepEqual(waterByBoundary[2], [noBoundaryDrink.digestion.stomach.w,
+  noBoundaryDrink.fluid.external.drinks?.water ?? noBoundaryDrink.fluid.gi.water],
+  '02:00 的胃肠和体液快照不能先看见 02:30 的饮水');
+assert.ok(waterByBoundary[3].every((amount, i) => amount > waterByBoundary[2][i] + 100));
+const boundaryWithout = localDay([], 4);
+const boundaryReplay = { snapshot: boundaryWithout, public: boundaryWithout, history: [initialSnapshot()], pendingQueue: [] };
+assert.equal(applyLate(boundaryReplay, [boundaryDrink]).published, true);
+assert.deepEqual(boundaryReplay.public.fluid, quantized.fluid);
+assert.deepEqual(boundaryReplay.public.digestion, quantized.digestion);
+console.log('[摄入边界] 不提前记账，胃肠与体液同一结算边界；迟到回放一致。');
+
+const flowFacts = [
+  F('mid-walk', K.ACT, 2, { second: 15, phase: '开始', action: '走路', intensity: 1 }),
+  F('mid-stop', K.ACT, 2, { second: 18, phase: '停止', action: '走路', intensity: 0 }),
+  F('mid-rise', K.POSE, 2, { second: 20, phase: '起身', posture: '站' }),
+  F('duplicate-rise', K.POSE, 2, { second: 23, phase: '起身', posture: '站' }),
+  F('mid-sit', K.POSE, 2, { second: 40, phase: '坐下', posture: '静坐' }),
+];
+const circTrace = new Map();
+let integratedBreathingWater = 0;
+let lastSecondProxy = 0;
+const flowCorrect = localDay(flowFacts.toReversed(), 4, {
+  onBodyFlow(t, circ, resp) {
+    for (const row of circ) circTrace.set(row.t, row);
+    integratedBreathingWater += resp.reduce((sum, r) => sum + r.insensibleWater / 60, 0);
+    lastSecondProxy += resp.at(-1).insensibleWater;
+    assert.equal(resp.length, 60);
+  },
+});
+assert.equal(circTrace.get(139)?.posture, '静坐', '起身前不能用未来姿态');
+assert.ok(circTrace.get(139).central - circTrace.get(140).central > 200, '确认起身当秒才发生转移');
+assert.ok(Math.abs(circTrace.get(142).central - circTrace.get(143).central) < 100, '同一站立段重复确认不重复转移');
+assert.equal(circTrace.get(160).posture, '静坐', '同分钟的坐下保留');
+assert.ok(Math.abs(integratedBreathingWater - lastSecondProxy) > 1e-4, '对照必须能区分积分与用末秒外推');
+assert.ok(Math.abs(flowCorrect.fluid.external.insensible.water - integratedBreathingWater) < 1e-9);
+const noPose = localDay(flowFacts.slice(0, 2), 4);
+const flowReplay = { snapshot: noPose, public: noPose, history: [initialSnapshot()], pendingQueue: [] };
+assert.equal(applyLate(flowReplay, flowFacts.slice(2)).published, true);
+const flowRestart = restartReplay({ ...flowReplay, snapshot: noPose, public: noPose, pendingQueue: flowFacts.slice(2) });
+for (const state of [flowReplay.public, flowRestart]) {
+  assert.deepEqual(state.pose, flowCorrect.pose);
+  assert.deepEqual(state.fluid, flowCorrect.fluid);
+  assert.deepEqual(state.body.circulation, flowCorrect.body.circulation);
+}
+console.log('[循环—呼吸—体液] 姿势按发生秒、呼吸失水按逐秒积分，迟到和重启一致。');
+
+const clockFacts = [
+  F('clock-start', K.ACT, 2, { second: 15, phase: '开始', action: '走路', intensity: 1 }),
+  F('clock-stop', K.ACT, 3, { second: 5, phase: '停止', action: '走路' }),
+];
+const timeline = [new Map(), new Map()];
+const clockCuts = new Map();
+const aligned = localDay(clockFacts.toReversed(), 5, {
+  onBodyFlow(_t, circ, resp) {
+    for (const r of circ) timeline[0].set(r.t, r.activity > 0);
+    for (const r of resp) timeline[1].set(r.t, r.muscleDemand > 75);
+  },
+  onMinute(s, t) { clockCuts.set(t, { dose: s.activity.minutes, used: s.energy.totals.utilization }); },
+});
+assert.equal(clockCuts.get(2).dose, 0, '02:15 的活动不得在 02:00 快照提前入账');
+assert.equal(clockCuts.get(2).used, localDay([], 2).energy.totals.utilization);
+assert.ok(Math.abs(clockCuts.get(3).dose - 45 / 60) < 1e-9);
+assert.ok(Math.abs(clockCuts.get(4).dose - 50 / 60) < 1e-9);
+assert.ok(clockCuts.get(3).used > localDay([], 3).energy.totals.utilization);
+for (const [second, active] of [[135, false], [136, true], [185, true], [186, false]]) {
+  assert.equal(timeline[0].get(second), active, '循环流水按同一个秒窗');
+  assert.equal(timeline[1].get(second), active, '呼吸流水按同一个秒窗');
+}
+const beforeClock = localDay([], 5);
+const clockReplay = { snapshot: beforeClock, public: beforeClock, history: [initialSnapshot()], pendingQueue: [] };
+assert.equal(applyLate(clockReplay, clockFacts).published, true);
+const clockRestart = restartReplay({ snapshot: beforeClock, public: beforeClock, history: [initialSnapshot()], pendingQueue: clockFacts });
+for (const state of [clockReplay.public, clockRestart]) {
+  assert.deepEqual(state.activity, aligned.activity);
+  assert.deepEqual(state.fluid, aligned.fluid);
+  assert.deepEqual(state.energy, aligned.energy);
+  assert.deepEqual(state.body.circulation, aligned.body.circulation);
+  assert.deepEqual(state.body.respiration, aligned.body.respiration);
+}
+const atOrigin = F('clock-origin', K.ACT, 0, { phase: '开始', action: '走路', intensity: 1 });
+const originBase = localDay([], 1);
+const originReplay = { snapshot: originBase, public: originBase, history: [initialSnapshot()], pendingQueue: [] };
+assert.equal(applyLate(originReplay, [atOrigin]).published, true, '零点发生的活动从初始帧重放');
+assert.deepEqual(originReplay.public.activity, localDay([atOrigin], 1).activity);
+const checkpointAt2 = localDay([], 2);
+const checkpointReplay = { snapshot: beforeClock, public: beforeClock, history: [checkpointAt2], pendingQueue: [] };
+assert.equal(applyLate(checkpointReplay, clockFacts).published, true, '分钟边界的检查点可重放尚未生效的活动');
+assert.deepEqual(checkpointReplay.public.energy, aligned.energy);
+console.log('[活动同轴] 活动不透支未来，心肺、耗能、迟到回放和重启同轴。');
+}

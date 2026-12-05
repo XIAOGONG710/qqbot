@@ -75,6 +75,15 @@ function segmentsOf(ep) {
 }
 
 // S 按清醒/睡眠总时长推进（与第四节同式，逐分钟）。分期不改 S。
+// Fractional continuation of the existing one-minute recurrence, with the
+// same unit-step quality adjustment. Does not alter sleep staging or constants.
+export function advanceDebtMinutes(s, minutes, asleep, qualityPenalty = 0) {
+  if (minutes === 0) return s;
+  if (!asleep) return 1 - (1 - s) * (1 - 1 / (TAU_UP_H * 60)) ** minutes;
+  const factor = 1 + Math.expm1(-1 / (TAU_DOWN_H * 60)) * (1 - qualityPenalty);
+  return s * factor ** minutes;
+}
+
 export function advanceS(S, segs) {
   let s = S;
   for (const seg of segs) {

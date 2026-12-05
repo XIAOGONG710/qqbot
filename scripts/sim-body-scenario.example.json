@@ -1,0 +1,56 @@
+{
+  "mode": "synthetic",
+  "untilMinute": 245,
+  "sampleMinutes": [
+    120,
+    121,
+    241,
+    242,
+    243,
+    245
+  ],
+  "facts": [
+    {
+      "id": "bed",
+      "kind": "确认入睡",
+      "at": 1
+    },
+    {
+      "id": "cup",
+      "kind": "饮水",
+      "at": 120,
+      "second": 15,
+      "water": 120
+    },
+    {
+      "id": "wake",
+      "kind": "确认醒来",
+      "at": 241,
+      "second": 30
+    },
+    {
+      "id": "rise",
+      "kind": "姿势",
+      "phase": "起身",
+      "at": 242,
+      "second": 20
+    },
+    {
+      "id": "walk",
+      "kind": "活动",
+      "phase": "开始",
+      "action": "走路",
+      "intensity": 1,
+      "at": 243,
+      "second": 15
+    },
+    {
+      "id": "stop",
+      "kind": "活动",
+      "phase": "停止",
+      "action": "走路",
+      "at": 244,
+      "second": 5
+    }
+  ]
+}

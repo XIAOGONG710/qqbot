@@ -24,24 +24,26 @@ const cloneVec = (v) => ({ ...v });
 const SEEN_CHUNK = 64;
 const seenFind = (s, id) => {
   for (const c of s.chunks) {
-    if (Object.prototype.hasOwnProperty.call(c, id)) return { found: true, canon: c[id] };
+    // Numeric _n is bookkeeping in earlier checkpoints, never an event receipt.
+    if (Object.hasOwn(c, id) && typeof c[id] === 'string') return { found: true, canon: c[id] };
   }
   return { found: false };
 };
 const seenAdd = (s, id, canon) => {
   const chunks = s.chunks.slice();
   const last = chunks[chunks.length - 1];
-  if (last && (last._n ?? 0) < SEEN_CHUNK) {
-    const copy = { ...last, [id]: canon };
-    copy._n = (last._n ?? 0) + 1;
-    chunks[chunks.length - 1] = copy;
+  const hasLegacyCount = typeof last?._n === 'number';
+  const count = last ? Object.keys(last).length - Number(hasLegacyCount) : 0;
+  if (last && count < SEEN_CHUNK) {
+    const copy = { ...last };
+    if (hasLegacyCount) delete copy._n;
+    chunks[chunks.length - 1] = { ...copy, [id]: canon };
   } else {
-    chunks.push({ [id]: canon, _n: 1 });
+    chunks.push({ [id]: canon });
   }
   return { chunks };
 };
-// 浅拷贝：逐层拷数值与子账，seen/applied 只拷引用层（事件已是字符串摘要），
-// 避免 JSON 全量深拷贝在全天循环里平方级增长。
+// 逐层拷贝可变数值子账；去重分块和事件回执在成功提交时替换。
 const clone = (s) => ({
   ...s,
   gi: cloneVec(s.gi), tissue: cloneVec(s.tissue), available: cloneVec(s.available),
@@ -52,7 +54,6 @@ const clone = (s) => ({
     defecate: cloneVec(s.external.defecate), insensible: cloneVec(s.external.insensible),
   },
   sources: { ...s.sources },
-  // seen/applied 只在 validate 通过后才写入；失败前不碰，因此可以共享引用，避免每笔事件复制几千键。
   seen: s.seen,
   applied: s.applied,
 });
@@ -286,7 +287,7 @@ export function applyEvent(state, event) {
 
   validate(next); // 全过才提交
   next.seen = seenAdd(state.seen, event.id, canon);
-  next.applied.push(event.id);
+  next.applied = [...state.applied, event.id];
   return next;
 }
 

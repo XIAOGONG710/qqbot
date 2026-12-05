@@ -25,6 +25,11 @@ export const P = Object.freeze({
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
 
+// Both time scales expose the same core-temperature unit (°C).
+export function heatCapacity(coreTemp) {
+  return clamp((P.HEAT_LIMIT - coreTemp) / P.HEAT_MARGIN, 0, 1);
+}
+
 // ===========================================================================
 // 实现：纯函数，按秒推进；双热池 + 水账 + 动作账各自守恒
 // ===========================================================================
@@ -127,7 +132,7 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
 
     // 动作账：按 id 幂等；位移与产热只按实际完成努力出账，残余热/疲劳限幅
     const shiverUse = shivering ? Math.min(P.SHIVER_FUEL, fuel) : 0;
-    const thermalCap = clamp(1 - fatigue, 0, 1) * clamp((P.HEAT_LIMIT - Tcore) / P.HEAT_MARGIN, 0, 1);
+    const thermalCap = clamp(1 - fatigue, 0, 1) * heatCapacity(Tcore);
     const fuelCap = effort > 0 ? (fuel - shiverUse) / (P.FUEL_ACT * effort) : 1;
     const cap = ph.noGo ? 0 : Math.min(thermalCap, fuelCap);
     const d0 = led.displacement, e0 = led.effortTotal;

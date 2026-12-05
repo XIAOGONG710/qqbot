@@ -1,0 +1,42 @@
+{
+  "mode": "synthetic",
+  "untilMinute": 243,
+  "sampleMinutes": [
+    120,
+    121,
+    241,
+    242,
+    243
+  ],
+  "facts": [
+    {
+      "id": "bed",
+      "kind": "确认入睡",
+      "at": 1
+    },
+    {
+      "id": "message",
+      "kind": "消息",
+      "at": 241,
+      "second": 5
+    }
+  ],
+  "replay": {
+    "checkpointMinute": 60,
+    "lateFacts": [
+      {
+        "id": "water",
+        "kind": "饮水",
+        "at": 120,
+        "second": 15,
+        "water": 120
+      },
+      {
+        "id": "wake",
+        "kind": "确认醒来",
+        "at": 241,
+        "second": 30
+      }
+    ]
+  }
+}

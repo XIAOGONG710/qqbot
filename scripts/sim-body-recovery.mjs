@@ -36,17 +36,21 @@ export function runIllness(hours, events, init) {
     if (s.seen.includes(e.id)) continue;
     s.seen.push(e.id);
     s.energy = clamp(s.energy + (e.gain ?? 0) - (e.cost ?? 0), 0, 1);
-    if (e.onset != null) s.course = clamp(e.onset, 0, 1);
+    if (e.onset != null) {
+      s.course = clamp(e.onset, 0, 1);
+      s.tempTarget = 37 + P.TEMP_BIAS * s.course;
+    }
   }
   for (let h = 0; h < hours; h++) {
-    const course = s.course * Math.exp(-1 / P.COURSE_TAU);
+    const dt = Math.min(1, hours - h);
+    const course = s.course * Math.exp(-dt / P.COURSE_TAU);
     const tempTarget = 37 + P.TEMP_BIAS * course;
-    const appetite = s.appetite + ((1 - P.APP_SUPP * course) - s.appetite) * (1 - Math.exp(-1 / P.APP_TAU));
-    const staminaCap = s.staminaCap + ((1 - P.CAP_SUPP * course) - s.staminaCap) * (1 - Math.exp(-1 / P.CAP_TAU));
+    const appetite = s.appetite + ((1 - P.APP_SUPP * course) - s.appetite) * (1 - Math.exp(-dt / P.APP_TAU));
+    const staminaCap = s.staminaCap + ((1 - P.CAP_SUPP * course) - s.staminaCap) * (1 - Math.exp(-dt / P.CAP_TAU));
     // 抗体可检出程度随病程上升但滞后（不做滴度，只做 0–1 相对量）；淋巴回流随病程升高；组织负荷累积慢、恢复也慢
-    const antibody = (s.antibody ?? 0) + (clamp(course * 1.2, 0, 1) - (s.antibody ?? 0)) * (1 - Math.exp(-1 / P.ANTIBODY_TAU_H));
+    const antibody = (s.antibody ?? 0) + (clamp(course * 1.2, 0, 1) - (s.antibody ?? 0)) * (1 - Math.exp(-dt / P.ANTIBODY_TAU_H));
     const lymph = 1 + P.LYMPH_GAIN * course;
-    const tissueLoad = (s.tissueLoad ?? 0) + (course - (s.tissueLoad ?? 0)) * (1 - Math.exp(-1 / P.TISSUE_TAU_H));
+    const tissueLoad = (s.tissueLoad ?? 0) + (course - (s.tissueLoad ?? 0)) * (1 - Math.exp(-dt / P.TISSUE_TAU_H));
     s = { ...s, course, tempTarget, appetite, staminaCap, antibody, lymph, tissueLoad };
   }
   return s;

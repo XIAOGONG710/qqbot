@@ -52,7 +52,7 @@ function kidneyOnce() {
 export function simulate({
   ambient = 'fresh', profile = 'rest', acidAt = null,
   compensateAcid = false, kidney = false, duration = 90, circulation = null,
-  from = null, walkingOf = null, circulationOf = null,
+  from = null, walkingOf = null, circulationOf = null, activityOf = null,
   renalBufferDelta = 0, renalVentilation = false, renalCursor = null,
 } = {}) {
   const amb = P.AMBIENT[ambient];
@@ -100,7 +100,12 @@ export function simulate({
     if (circulation || circulationOf) assert.equal(flow?.t, t, '循环和气体交换须结算同一秒');
     const walking = walkingOf ? walkingOf(t)
       : flow ? flow.activity > 0 : profile === 'walk' && t > P.WALK_FROM && t <= P.WALK_TO;
-    let target = walking ? P.WALK : P.SIT;
+    const activity = activityOf ? activityOf(t) : Number(walking);
+    assert.ok(Number.isFinite(activity) && activity >= 0 && activity <= 1, '通气活动强度须在 [0,1]');
+    // 复用既有静息与活动锚点；合成中间强度按实做剂量插值。
+    const blend = (key) => P.SIT[key] + activity * (P.WALK[key] - P.SIT[key]);
+    let target = activity === 0 ? P.SIT : activity === 1 ? P.WALK
+      : { tidal: blend('tidal'), freq: blend('freq'), demand: blend('demand'), supply: blend('supply') };
     if (acidAt !== null && compensateAcid && t > acidAt && t <= acidAt + P.MET_WINDOW) {
       target = { tidal: P.COMP.tidal, freq: P.COMP.freq, demand: P.SIT.demand, supply: P.SIT.supply };
     }

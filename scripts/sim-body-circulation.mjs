@@ -59,7 +59,7 @@ export function simulate({
   compensation = true, tinyDip = false,
   from = null, until = DURATION,
   activityOf = activityAt, postureOf = postureAt,
-  standAt = STAND_AT, sitAt = SIT_AT, dayMode = false,
+  standAt = STAND_AT, standAtSecond = null, sitAt = SIT_AT, dayMode = false,
   volumeScale = from?.volumeScale ?? 1,
   exerciseResponse = from?.exerciseResponse ?? null,
 } = {}) {
@@ -94,8 +94,9 @@ export function simulate({
     let peripheral = totalVolume - central;
 
     // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
-    if (t === standAt) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
-    if (t > standAt) {
+    const rising = standAtSecond ? standAtSecond(t) : t === standAt;
+    if (rising) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
+    if (!rising && (standAtSecond ? dayMode : t > standAt)) {
       const sitting = dayMode ? posture === '静坐' : t >= sitAt;
       const target = tinyDip || sitting ? c0
         : c0 - P.STAND_TRANSFER * (1 - P.STAND_RETURN_FRAC);

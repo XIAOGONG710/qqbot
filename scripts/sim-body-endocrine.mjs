@@ -50,11 +50,10 @@ export function circadian(hour) {
   return -0.8;
 }
 
-export function initial() {
+export function initial({ pancreatic = true } = {}) {
   return {
     t: 0,
-    insulin: P.BASE.insulin,
-    glucagon: P.BASE.glucagon,
+    ...(pancreatic && { insulin: P.BASE.insulin, glucagon: P.BASE.glucagon }),
     epinephrine: P.BASE.epinephrine,
     adh: P.BASE.adh,
     aldosterone: P.BASE.aldosterone,
@@ -83,15 +82,18 @@ export function step(s, { glucose = null, stress = null, osmolality = null, cold
   if (cold != null) next.cold = clamp(cold, 0, 1);
   if (asleep != null) next.asleep = !!asleep;
 
-  // ---- 胰岛素：唯一降糖激素，一阶趋近餐后目标 ----
-  const insulinTarget = P.BASE.insulin + Math.max(0, next.glucose - 5.0) * P.K_INSULIN;
-  next.insulin += (insulinTarget - next.insulin) * rateFor(P.HL.insulin) * DT;
+  // 全天的血糖环已拥有胰岛控制。单独运行时才结算这里的胰岛子模型。
+  if (next.insulin !== undefined) {
+    // ---- 胰岛素：唯一降糖激素，一阶趋近餐后目标 ----
+    const insulinTarget = P.BASE.insulin + Math.max(0, next.glucose - 5.0) * P.K_INSULIN;
+    next.insulin += (insulinTarget - next.insulin) * rateFor(P.HL.insulin) * DT;
 
-  // ---- 胰高血糖素：低血糖升，但被胰岛素刺激（悖论式反馈，不归零） ----
-  const glucagonTarget = P.BASE.glucagon
-    + Math.max(0, 5.0 - next.glucose) * P.K_GLUCAGON
-    + next.insulin * 0.8;
-  next.glucagon += (glucagonTarget - next.glucagon) * rateFor(P.HL.glucagon) * DT;
+    // ---- 胰高血糖素：低血糖升，但被胰岛素刺激（悖论式反馈，不归零） ----
+    const glucagonTarget = P.BASE.glucagon
+      + Math.max(0, 5.0 - next.glucose) * P.K_GLUCAGON
+      + next.insulin * 0.8;
+    next.glucagon += (glucagonTarget - next.glucagon) * rateFor(P.HL.glucagon) * DT;
+  }
 
   // ---- 肾上腺素：秒级应激 ----
   const epiTarget = P.BASE.epinephrine + next.stress * P.K_EPI;

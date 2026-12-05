@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { simulate, TOL } from './sim-body-watersalt.mjs';
 
-// 中心目标再分配的结构对照：fixed（默认）/ pool（现有）/ lagged-pool（本次 opt-in）并列。
+// 中心目标再分配：固定／即时比例／滞后比例／库存约束下的滞后比例。
 // 两份协议配置从 sim-body-watersalt-berry.mjs 与 sim-body-watersalt-malmberg.mjs 原样抄短，不改旧驱动。
 // 不拟合系数、不探针、不挑最优；肾功能动力学与尿渗透压留空未知。
 // 跑法：node scripts/sim-body-watersalt-redistribution.mjs
-const MODES = ['fixed', 'pool', 'lagged-pool'];
+const MODES = ['fixed', 'pool', 'lagged-pool', 'capped-lagged-pool'];
 const rounded = (n) => {
   const v = +n.toFixed(2);
   return v === 0 ? 0 : v; // 避免 -0 误读；NaN 原样保留，不掩盖缺口
@@ -78,6 +78,21 @@ function runProtocol(spec) {
         `${spec.label}/${centralMode} t=${v.t} 窗内产盐`
       );
       previous = v.t;
+    }
+    // 上界使用产尿前库存，不能拿已经扣过产尿的快照比较。
+    if (centralMode === 'capped-lagged-pool') {
+      for (let i = 1; i < run.rows.length; i++) {
+        const row = run.rows[i];
+        const produced = run.producedPerMinute[i - 1];
+        const initial = run.rows[0];
+        const capWater = initial.centralWater / initial.availableWater * (row.availableWater + produced.water);
+        const capSalt = initial.centralSalt / initial.availableSalt * (row.availableSalt + produced.salt);
+        const f = feedbackTrace[i];
+        assert.ok(f.centralTargetWater <= capWater + TOL, '过期水盈余不进入中心交换目标');
+        assert.ok(f.centralTargetSalt <= capSalt + TOL, '过期盐盈余不进入中心交换目标');
+      }
+      assert.deepEqual(run.producedPerMinute,
+        simulate({ ...spec.options, centralMode, voids: [] }).producedPerMinute, '排空膀胱不改变上游产尿');
     }
     runs[centralMode] = { run, feedbackTrace };
   }
@@ -161,5 +176,5 @@ for (const spec of [berry, malmberg]) {
 
 console.log('\n说明：');
 console.log('  - 肾功能动力学（GFR/重吸收/排盐时间常数）与尿渗透压在本对照中留空未知，不拟合、不建立 pg/ml→ADH 映射。');
-console.log('  - 平滑后的可用水/盐只作中心目标估计量，不进守恒账；三口径均逐分钟水盐守恒，排尿窗子账逐笔匹配。');
-console.log('  - 只报三口径的原始结果，不探针系数、不挑选最优；验收失败如实标 FAIL。');
+console.log('  - 平滑后的可用水/盐只作中心目标估计量，不进守恒账；四口径均逐分钟水盐守恒，排尿窗子账逐笔匹配。');
+console.log('  - 只报四口径的原始结果，不探针系数、不挑选最优；验收失败如实标 FAIL。');

@@ -60,14 +60,15 @@ export function simulate({
   voidFraction = 1,
   fixedKidney = false,
   absorbStream = null, // opt-in：数组，索引 t-1 为该分钟上游消化已吸收的水(mL)；null 保持原路径
-  centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标；'lagged-pool' 锚定与每分钟平滑后的可用池信号成比例的中心目标
+  centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标；'lagged-pool' 平滑可用池信号；'capped-lagged-pool' 的信号不超过当分钟存量
   feedbackOsmSeries = null, // 独立诊断：分钟索引对应 ADH 渗透反馈输入，缺值使用模型信号
   trace = false, // opt-in：返回逐分钟 ADH 与中心目标；不改变 rows，也不改默认返回形状
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
   assert.ok(
-    centralMode === 'fixed' || centralMode === 'pool' || centralMode === 'lagged-pool',
-    'centralMode 须为 fixed、pool 或 lagged-pool'
+    centralMode === 'fixed' || centralMode === 'pool' || centralMode === 'lagged-pool'
+      || centralMode === 'capped-lagged-pool',
+    'centralMode 须为 fixed、pool、lagged-pool 或 capped-lagged-pool'
   );
   assert.ok(Number.isInteger(duration) && duration >= 0, '结算窗须为非负整数分钟');
   assert.ok(Number.isFinite(urineScale) && urineScale > 0, '产尿响应倍率须为有限正数');
@@ -198,10 +199,16 @@ export function simulate({
 
     // 3) 再分布只在中心和外围之间搬运存量。滞后信号是目标估计量，不计入库存。
     const exchangeFraction = 1 - Math.pow(2, -DT / T_REBALANCE);
-    const useLag = centralMode === 'lagged-pool';
+    const capLag = centralMode === 'capped-lagged-pool';
+    const useLag = capLag || centralMode === 'lagged-pool';
     if (useLag) {
       lagWater += (availableWater - lagWater) * exchangeFraction;
       lagSalt += (availableSalt - lagSalt) * exchangeFraction;
+    }
+    // 上升可滞后；下降时旧高值不再支撑中心池目标。只裁估计量，不裁真实库存。
+    if (capLag) {
+      lagWater = Math.min(lagWater, availableWater);
+      lagSalt = Math.min(lagSalt, availableSalt);
     }
     const targetPoolWater = useLag ? lagWater : availableWater;
     const targetPoolSalt = useLag ? lagSalt : availableSalt;

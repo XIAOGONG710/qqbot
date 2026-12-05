@@ -48,14 +48,18 @@ export function initial() {
 export function step(s, {
   stress = null, hr = null, spo2 = null, coreTemp = null, glucose = null,
   asleep = null, motorCommand = null, session = null, gutAfferent = null,
-  brainSupply = null, osmolality = null, bladderWater = null, hunger = null,
+  sleepDebt = null, brainSupply = null, osmolality = null, bladderWater = null, hunger = null, exertionFeedback = null,
 } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (asleep != null) next.asleep = !!asleep;
   if (motorCommand != null) next.motorCommand = clamp(motorCommand, 0, 1);
   if (gutAfferent != null) next.gutAfferent = gutAfferent;
 
-  const stressIn = stress ?? 0.2;
+  // The day simulator separates the pre-feedback stress from reported exertion.
+  // Older callers that pass a single stress reading retain their original path.
+  const stressIn = exertionFeedback == null
+    ? stress ?? 0.2
+    : clamp((stress ?? 0.2) + 0.4 * clamp(exertionFeedback, 0, 1), 0, 1);
   const spo2In = spo2 ?? 98;
   const coreIn = coreTemp ?? 37;
 
@@ -77,7 +81,9 @@ export function step(s, {
     - Math.max(glucoseLimit, perfusionLimit), 0, 1);
 
   // ---- 睡眠债：醒着累积、睡着消解；认知残留只缓慢回落 ----
-  if (next.asleep) {
+  if (sleepDebt != null) {
+    next.sleepDebt = clamp(sleepDebt, 0, 2);
+  } else if (next.asleep) {
     next.sleepDebt = clamp(next.sleepDebt * Math.exp(-DT / P.TAU_ASLEEP), 0, 2);
   } else {
     next.sleepDebt = clamp(next.sleepDebt + (1 - next.sleepDebt) * (1 - Math.exp(-DT / P.TAU_AWAKE)), 0, 2);
