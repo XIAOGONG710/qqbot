@@ -2,6 +2,15 @@
 // 合同见 docs/ai拟人化/身体框架/免疫系统/02-运作规格.md 第十三节。
 // 全部系数为【设计假设】纯示意值，无实测/临床含义；不做生理拟合、不接线上/真实资料。
 // 不宣称生产、闭环或全天跨系统事务；前序回归 scripts/sim-body-sleep-phase.mjs（本脚本不复制其断言）。
+// 2026-12-05 用户要求解冻「抗体/淋巴/病理分支」（原 2026-12-04 冻结，见 101 文档 §二/§六）：
+//   A 组补 IgM/IgG 分项、淋巴回流与淋巴结肿大、局部感染 vs 全身炎症两条路；原有对外读数保持等价。
+//   这里只补内部状态，不产生「发烧」这类主观标签——「免疫不发烧」是感知口径，不是状态口径。
+// 抗体分项的量级依据：IgM 血清半衰期约 5 d、IgG 约 21 d（教科书 Abbas《Cellular and Molecular Immunology》9e
+//   第 1 章；IgG 亦见 Morell 1970, J Clin Invest 49:673–680, DOI 10.1172/JCI106279）。
+//   半衰期取自上述来源；生成速率、类别转换滞后/上升段、抗原残留 τ、淋巴结肿大比例均为【设计假设】。
+//   淋巴结肿大随病原负荷/局部炎症增大是定性观察（Robbins《Basic Pathology》10e 第 6 章，反应性淋巴结病），
+//   本模型只把它压成 0–1 相对量，比例与时间常数仍是【设计假设】。
+//   仍只做 0–1 相对量，不做真实滴度。
 // TDD：断言先于实现写好（函数声明可提前调用）。
 // 跑法：node scripts/sim-body-recovery.mjs
 import assert from 'node:assert/strict';
@@ -12,6 +21,17 @@ const P = Object.freeze({
   APP_TAU: 12, CAP_TAU: 30,
   // A' 抗体可检出程度（滞后病程，不做滴度）、淋巴回流、组织负荷
   ANTIBODY_TAU_H: 336, LYMPH_GAIN: 0.4, TISSUE_TAU_H: 720,
+  // A'' 抗体分项 / 淋巴 / 病理分支（2026-12-05 解冻，0–1 相对量，不做滴度）
+  // 半衰期见文件头来源；以下速率与滞后全为【设计假设】纯示意值。
+  IGM_HALF_LIFE_H: 120, IGG_HALF_LIFE_H: 504,      // IgM ≈5 d、IgG ≈21 d（教科书量级）
+  IGM_GAIN: 0.012, IGG_GAIN: 0.008,                 // 产生速率常数（每 h，按 0–1 相对量标定）
+  ANTIGEN_TAU_H: 240,                               // 抗原残留/生发中心持续刺激 τ（10 d）
+  IGG_LAG_H: 72, IGG_SWITCH_TAU_H: 48,              // 类别转换滞后与上升段
+  RECALL_LAG_SCALE: 0.3,                            // 二次应答潜伏期缩短（02 规格第四节 0.2–0.5 取 0.3）
+  RECALL_IGM_GAIN: 1.5, RECALL_IGG_GAIN: 2,         // 二次应答更强【设计假设】
+  LOCAL_TAU_H: 24,                                  // 局部感染负荷消退 τ
+  LYMPH_FLOW_GAIN: 0.4,                             // 淋巴回流（相对静息 = 1）随总病原负荷
+  LYMPH_SWELL_SYSTEMIC: 0.8, LYMPH_SWELL_LOCAL: 1.1, LYMPH_SWELL_TAU_H: 18, // 淋巴结肿大（0–1）
   // B 局部修复
   REST_PAIN_TAU: 24, ACTIVITY_PAIN_TAU: 2, LOAD_TAU: 48, BASE_REPAIR: 0.5, OVERLOAD_PENALTY: 0.45,
   REPAIR_RATE: 0.008, PAIN_GAIN: 1.2,
@@ -20,6 +40,11 @@ const P = Object.freeze({
 });
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
+// 一阶生成-清除 dX/dt = source − λ·X 在 dt 内的精确解（source 视为本步常量）。
+const advanceLevel = (x, source, lambda, dt) => {
+  const kept = Math.exp(-lambda * dt);
+  return x * kept + (source / lambda) * (1 - kept);
+};
 
 // ===========================================================================
 // 红灯：断言先于实现（下列函数为函数声明，可提前调用）
@@ -30,17 +55,51 @@ const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}
 // ===========================================================================
 
 // A：course 固定衰减（开环，忽略任何 cure 输入）；三个读数各自滞后；能量只按事件、按 id 去重。
+// 病理分支（2026-12-05 解冻）：`path: 'local'` 只写局部负荷，不动 course/体温/食欲/体力，
+// 因此 day 的 cytokineAppetiteSuppress（= course×50）也不动；默认（无 path 或 'systemic'）走全身炎症，
+// 才动这三个对外读数。局部与全身都驱动淋巴与抗体产生。
 export function runIllness(hours, events, init) {
-  let s = { ...init, seen: [...init.seen] };
+  let s = {
+    ...init,
+    seen: [...init.seen],
+    localLoad: init.localLoad ?? 0, antigenLoad: init.antigenLoad ?? 0,
+    igm: init.igm ?? 0, igg: init.igg ?? 0, exposureHours: init.exposureHours ?? 0,
+    recall: init.recall ?? false, antigen: init.antigen ?? null,
+    memory: [...(init.memory ?? [])],
+    lymphFlow: init.lymphFlow ?? 1, lymphNodeSwelling: init.lymphNodeSwelling ?? 0,
+    path: init.path ?? null,
+  };
   for (const e of events) {
     if (s.seen.includes(e.id)) continue;
     s.seen.push(e.id);
     s.energy = clamp(s.energy + (e.gain ?? 0) - (e.cost ?? 0), 0, 1);
     if (e.onset != null) {
-      s.course = clamp(e.onset, 0, 1);
-      s.tempTarget = 37 + P.TEMP_BIAS * s.course;
+      const local = e.path === 'local';
+      if (local) {
+        s.localLoad = clamp(e.onset, 0, 1);
+      } else {
+        s.course = clamp(e.onset, 0, 1);
+        s.tempTarget = 37 + P.TEMP_BIAS * s.course;
+      }
+      s.exposureHours = 0;
+      if (e.antigen) {
+        s.recall = s.memory.includes(e.antigen);
+        s.antigen = e.antigen;
+        if (!s.recall) s.memory = [...s.memory, e.antigen];
+      } else {
+        s.recall = false;
+        s.antigen = null;
+      }
+      s.path = local
+        ? (s.course > 0 ? 'mixed' : 'local')
+        : (s.localLoad > 0 ? 'mixed' : 'systemic');
     }
   }
+  const igmLambda = Math.LN2 / P.IGM_HALF_LIFE_H;
+  const iggLambda = Math.LN2 / P.IGG_HALF_LIFE_H;
+  const iggLag = P.IGG_LAG_H * (s.recall ? P.RECALL_LAG_SCALE : 1);
+  const igmGain = P.IGM_GAIN * (s.recall ? P.RECALL_IGM_GAIN : 1);
+  const iggGain = P.IGG_GAIN * (s.recall ? P.RECALL_IGG_GAIN : 1);
   for (let h = 0; h < hours; h++) {
     const dt = Math.min(1, hours - h);
     const course = s.course * Math.exp(-dt / P.COURSE_TAU);
@@ -51,7 +110,21 @@ export function runIllness(hours, events, init) {
     const antibody = (s.antibody ?? 0) + (clamp(course * 1.2, 0, 1) - (s.antibody ?? 0)) * (1 - Math.exp(-dt / P.ANTIBODY_TAU_H));
     const lymph = 1 + P.LYMPH_GAIN * course;
     const tissueLoad = (s.tissueLoad ?? 0) + (course - (s.tissueLoad ?? 0)) * (1 - Math.exp(-dt / P.TISSUE_TAU_H));
-    s = { ...s, course, tempTarget, appetite, staminaCap, antibody, lymph, tissueLoad };
+    // 解冻新增：局部负荷按自己的 τ 消退；总病原负荷（全身+局部）驱动抗体产生与淋巴回流；
+    // IgG 另经「抗原残留 → 类别转换」两段滞后，所以峰值晚于 IgM、回落也慢。
+    const localLoad = s.localLoad * Math.exp(-dt / P.LOCAL_TAU_H);
+    const pathogenLoad = clamp(course + localLoad, 0, 2); // 两路各 ≤1，此处只防异常初值
+    const antigenLoad = s.antigenLoad + (pathogenLoad - s.antigenLoad) * (1 - Math.exp(-dt / P.ANTIGEN_TAU_H));
+    const igm = advanceLevel(s.igm, igmGain * pathogenLoad, igmLambda, dt);
+    const exposureHours = s.exposureHours + dt;
+    const classSwitch = 1 - Math.exp(-Math.max(0, exposureHours - iggLag) / P.IGG_SWITCH_TAU_H);
+    const igg = advanceLevel(s.igg, iggGain * antigenLoad * classSwitch, iggLambda, dt);
+    const lymphFlow = 1 + P.LYMPH_FLOW_GAIN * pathogenLoad;
+    const swellTarget = clamp(P.LYMPH_SWELL_SYSTEMIC * course + P.LYMPH_SWELL_LOCAL * localLoad, 0, 1);
+    const lymphNodeSwelling = s.lymphNodeSwelling
+      + (swellTarget - s.lymphNodeSwelling) * (1 - Math.exp(-dt / P.LYMPH_SWELL_TAU_H));
+    s = { ...s, course, tempTarget, appetite, staminaCap, antibody, lymph, tissueLoad,
+      localLoad, antigenLoad, exposureHours, igm, igg, lymphFlow, lymphNodeSwelling };
   }
   return s;
 }
@@ -157,6 +230,60 @@ assert.ok(illEnd.lymph > 1, '淋巴回流随病程升高');
 assert.ok(runIllness(24, [], ILL_INIT).tissueLoad > runIllness(6, [], ILL_INIT).tissueLoad, '组织负荷随病程累积');
 console.log('[A] 病程回落+食欲/体力各自滞后+退热不清零+实际出入账+无病程控制+抗体/淋巴/组织负荷读数：通过');
 
+// A'' 2026-12-05 解冻新增：IgM/IgG 分项、淋巴回流/淋巴结肿大、局部感染 vs 全身炎症两条路。
+const HEALTHY = Object.freeze({ course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] });
+const hourSteps = (s, hours) => {
+  let out = s;
+  for (let i = 0; i < hours; i++) out = runIllness(1, [], out);
+  return out;
+};
+// 初感染：同一抗原 0.9 负荷，逐小时走到 30 天，记录 IgM/IgG 峰值时刻。
+const naiveInit = runIllness(0, [{ id: 'expo-1', onset: 0.9, antigen: 'flu-a' }], HEALTHY);
+let naiveRun = naiveInit;
+let peakIgM = { h: 0, v: 0 };
+let peakIgG = { h: 0, v: 0 };
+for (let h = 1; h <= 720; h++) {
+  naiveRun = runIllness(1, [], naiveRun);
+  if (naiveRun.igm > peakIgM.v) peakIgM = { h, v: naiveRun.igm };
+  if (naiveRun.igg > peakIgG.v) peakIgG = { h, v: naiveRun.igg };
+}
+assert.ok(peakIgM.v > 0 && peakIgG.v > 0, '初感染 IgM 与 IgG 都产生可检出量');
+assert.ok(peakIgM.h < peakIgG.h, `IgM 峰值（${peakIgM.h} h）早于 IgG（${peakIgG.h} h）`);
+assert.ok(naiveRun.igg > 0.05 && naiveRun.igg > 5 * naiveRun.igm,
+  '病程结束后 IgG 仍高于基线而 IgM 回落');
+// 二次暴露：30 天后同一抗原再感染，潜伏期缩短、幅度更大（记忆性）。
+const recallInit = runIllness(0, [{ id: 'expo-2', onset: 0.9, antigen: 'flu-a' }], naiveRun);
+assert.ok(recallInit.recall, '同一抗原二次暴露命中记忆');
+assert.equal(recallInit.memory.filter((a) => a === 'flu-a').length, 1, '记忆只登记一次，不重复');
+const recall96 = hourSteps(recallInit, 96);
+const naive96 = hourSteps(naiveInit, 96);
+assert.ok(recall96.igg > 0.05 && recall96.igg > 10 * naive96.igg, '二次暴露 IgG 升得更快（记忆性）');
+// 局部感染：只动局部负荷与淋巴，不动全身病程/体温/食欲/体力。
+const localInit = runIllness(0, [{ id: 'skin-1', onset: 0.9, path: 'local' }], HEALTHY);
+const local24 = hourSteps(localInit, 24);
+const systemic24 = hourSteps(runIllness(0, [{ id: 'flu-24', onset: 0.9 }], HEALTHY), 24);
+const control24 = hourSteps(HEALTHY, 24);
+assert.equal(localInit.path, 'local', '局部感染记为局部路径');
+assert.equal(local24.course, 0, '局部感染不写全身病程');
+near(local24.tempTarget, 37, '局部感染不移动体温设定点');
+near(local24.appetite, 1, '局部感染不压食欲');
+near(local24.staminaCap, 1, '局部感染不改体力上限');
+assert.ok(local24.lymphNodeSwelling > 0.2, '局部感染仍引起局部淋巴结肿大');
+assert.ok(local24.lymphNodeSwelling > 0 && local24.tempTarget === 37, '淋巴结肿大不反写核心体温');
+assert.ok(systemic24.tempTarget > local24.tempTarget && systemic24.appetite < local24.appetite,
+  '只有全身炎症反应才动体温与食欲');
+near(control24.lymphNodeSwelling, 0, '无感染时淋巴结不肿');
+// 淋巴肿大随病原负荷单调；淋巴回流随总负荷上升。
+const swellAt = (load) => hourSteps(
+  runIllness(0, [{ id: `local-${load}`, onset: load, path: 'local' }], HEALTHY), 24).lymphNodeSwelling;
+const swell20 = swellAt(0.2);
+const swell50 = swellAt(0.5);
+const swell90 = swellAt(0.9);
+assert.ok(swell20 > 0 && swell20 < swell50 && swell50 < swell90, '淋巴结肿大随病原负荷单调上升');
+assert.ok(swell90 > 0 && swell90 <= 1, '淋巴结肿大保持在 0–1');
+assert.ok(local24.lymphFlow > 1, '局部感染也抬高淋巴回流（不反写体温）');
+console.log('[A\'\'] 解冻：IgM 先于 IgG+二次更快+病程后 IgG 残留+局部不改全身+全身才压食欲+淋巴结随负荷单调：通过');
+
 // B. 部位单写；疼痛/承重/修复速度分离；负重耗能只计一次；症状减轻不确认修复结束；无新伤不再次受伤；低负重对照。
 const INJ0 = Object.freeze({ injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 0, bearingCap: 0.25, distance: 0, spent: 0, charged: [], log: [] });
 const inj = applyAll(INJ0, [{ type: 'injure', id: 'ankle-1' }]);
@@ -228,6 +355,14 @@ console.log(`  course ${f(ILL_INIT.course, 2)}→${f(illEnd.course)}`
   + `  食欲 ${f(ILL_INIT.appetite)}→${f(illEnd.appetite)}`
   + `  体力上限 ${f(ILL_INIT.staminaCap)}→${f(illEnd.staminaCap)}`);
 console.log(`  能量账：无事件 ${f(0.7)}，摄入 +0.2 → ${f(0.9)}，重复同 id 仍 ${f(0.9)}，活动 −0.15 → ${f(0.55)}`);
+
+console.log('\n--- A″ 抗体分项、淋巴与病理分支（2026-12-05 用户解冻）---');
+console.log(`  IgM 峰 ${peakIgM.h} h（${f(peakIgM.v)}），IgG 峰 ${peakIgG.h} h（${f(peakIgG.v)}）；`
+  + `720 h IgM ${f(naiveRun.igm)} / IgG ${f(naiveRun.igg)}`);
+console.log(`  二次暴露 96 h IgG ${f(recall96.igg)} > 初感染 ${f(naive96.igg)}（记忆性）`);
+console.log(`  局部感染 24 h：全身病程 ${f(local24.course)}，体温目标 ${f(local24.tempTarget, 2)} °C，`
+  + `淋巴结肿大 ${f(local24.lymphNodeSwelling)}；全身炎症 24 h：体温目标 ${f(systemic24.tempTarget, 2)} °C，食欲 ${f(systemic24.appetite)}`);
+console.log(`  淋巴结肿大（局部负荷 0.2/0.5/0.9，24 h）：${f(swell20)} / ${f(swell50)} / ${f(swell90)}`);
 
 console.log('\n--- B 局部修复：崴脚过量 vs 低负重（同 96 h）---');
 console.log(`  受伤→休息 24 h：疼痛 ${f(0.8)}→${f(applyAll(inj, [{ type: 'tick', dt: 24 }]).pain)}`

@@ -97,15 +97,21 @@ test('101:34 生殖整块与生殖激素耦合没有进入读数', () => {
     ['gnrh_pulse', 'gonadotropin_level', 'genital_blood_flow', 'ovarian_hormone_feedback'], '喂入合成输入也不把暂挂项算作已接入');
 });
 
-test('101:34 抗体、淋巴与病理分支只保留相对量占位', () => {
-  // 101:34「抗体/淋巴/病理分支」；她 2026-12-04：「永远保持现状、不用再问的项」。
-  assert.ok(!Object.hasOwn(ill, 'pathology'), '病理分支仍没有字段');
-  // 101:34「抗体/淋巴/病理分支」；她 2026-12-04：「永远保持现状、不用再问的项」。
+test('101:34 抗体、淋巴与病理分支：2026-12-05 解冻后仍限定量纲', () => {
+  // 101:34 原文「抗体/淋巴/病理分支」；她 2026-12-04：「永远保持现状、不用再问的项」。
+  // 用户 2026-12-05 明确要求解冻并已实现（IgM/IgG 分项、淋巴回流与淋巴结肿大、
+  // 局部感染/全身炎症两条路，见 scripts/sim-body-recovery.mjs 的 A 组）。
+  // 解冻的是「有没有这块」，不是「可以写真实滴度」——下面守的仍是她说过的相对量口径。
+  assert.ok(!Object.hasOwn(ill, 'pathology'), '病理切片仍没有实现，只做 local/systemic 两条路');
   assert.ok(!Object.hasOwn(ill, 'antibodyTiter'), '抗体仍是 0–1 相对量，不做滴度');
-  // 101:34「抗体/淋巴/病理分支」；她 2026-12-04：「永远保持现状、不用再问的项」。
-  assert.ok(!Object.hasOwn(ill, 'igg'), '免疫球蛋白分项仍未建模');
-  // 101:34「抗体/淋巴/病理分支」；她 2026-12-04：「永远保持现状、不用再问的项」。
   assert.ok(ill.antibody >= 0 && ill.antibody <= 1, '抗体占位恒在 0–1，不冒出真实滴度量纲');
+  for (const key of ['igm', 'igg']) {
+    assert.ok(Object.hasOwn(ill, key), `${key} 分项已按 2026-12-05 解冻实现`);
+    assert.ok(ill[key] >= 0 && ill[key] <= 1, `${key} 仍是 0–1 相对量，不冒出真实滴度量纲`);
+  }
+  assert.ok(ill.path === null || ['local', 'systemic', 'mixed'].includes(ill.path),
+    '病理分支只取 local/systemic/mixed 或未指定');
+  assert.ok(ill.lymphNodeSwelling >= 0 && ill.lymphNodeSwelling <= 1, '淋巴结肿大是 0–1 相对量');
 });
 
 test('101:36 肌肉、消化、泌尿与呼吸的冻结项没有顺手实现', () => {
