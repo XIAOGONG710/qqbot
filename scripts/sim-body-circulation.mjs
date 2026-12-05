@@ -4,6 +4,19 @@
 // 数字全是【设计】低阶取值，非生理拟合、非临床；不接运行时/真实资料，不改既有脚本或断言。
 // 合同见 docs/ai拟人化/身体框架/循环系统/02-运作规格.md 第九节。
 // 跑法：node scripts/sim-body-circulation.mjs
+//
+// N2 公开公式来源（只作结构依据；系数为【设计】低阶取值与基线标定，非个体测量/非临床）：
+//  1. SV = f(前负荷, 后负荷, 收缩力)、Frank–Starling：JoVE《Regulation of Stroke Volume》Ch.23 §23.15
+//     https://app.jove.com/cn/science-education/v/15279/regulation-of-stroke-volume ；
+//     Davidson & Giraud, J Am Soc Echocardiogr 2012;25(8)（PMC3856917）：舒张末压≈前负荷、动脉压≈后负荷，收缩力独立。
+//  2. 静脉回流：Guyton 模型 VR=(Pmsf−RAP)/Rvr，稳态 VR=CO；Persichini et al.《Venous return and mean systemic
+//     filling pressure: physiology and clinical applications》(2022, PMC9128096) 与 Guyton, Physiol Rev 1955。
+//     本模型以中心血量作静脉回流充盈量代理，单位取 mL，一阶线性近似。
+//  3. 压力感受器反射：秒级负反馈缓冲 MAP，不决定长期血压；人 δHR/δMAP 约 1.2–2.1 bpm/mmHg
+//     （Shi et al., Med Sci Sports Exerc 1993;25:1024-1030）。本模型 K_ERR/HR_GAIN 是【设计】标定。
+//  4. Hct 区间与红细胞寿命：中华中医药学会科普（成人男 0.40–0.50、女 0.37–0.48，红细胞平均寿命约 120 天）、
+//     ScienceDirect《Red blood cells》（寿命约 110 天）。钳制区间覆盖成年参考区间并留余量。
+//     Hct 上升见于脱水（血浆容量下降而 RCV 不变），故这里让 PV 吸水盐变化、RCV 只慢变。
 import assert from 'node:assert/strict';
 
 // 【设计】低阶系数，量纲自洽；不是人体实测值
@@ -30,6 +43,17 @@ const P = Object.freeze({
   VOL_SCALE_MIN: 0.3, VOL_SCALE_MAX: 1.6,
   // 循环 → 泌尿：肾拿「脑心肌之外」供血的份额，静息约 1.1 L/min（占心输出量约 22%）
   RENAL_OTHER_SHARE: 0.36, RENAL_PERF_MAX: 1.2, // 与 GFR 的 clamp(...,0,1.2) 同口径
+  // N2 血量拆分：PV/RCV 基线合计 5000 mL，Hct0=0.45；均为【设计】标定，非个体测量。
+  PV_BASE: 2750, RCV_BASE: 2250,
+  HCT_MIN: 0.35, HCT_MAX: 0.52, // 覆盖成年参考区间并留余量，见文件头来源 4
+  RCV_HALF_LIFE_SEC: 120 * 86400, // 【设计】红细胞半衰期，来源区间 110–120 天
+  // N2 泵：SV = SV_PER_ML × preload × afterloadFactor × contractility。
+  // 基线指数/敏感度取 0、收缩力取 1，使公式逐位退化为原 0.07×central 代理，对外读数不变。
+  PV_PRELOAD_EXP: 0, // 前负荷对 PV 的弹性；0 时只用中心血量（静脉回流代理）
+  AFTERLOAD_SENS: 0, // 后负荷抑制；0 时关闭
+  CONTRACTILITY: 1,
+  // N2 器官电导：肾以外剩余电导里皮肤份额【设计】，余下归内脏。
+  SKIN_SHARE_OF_REST: 0.25,
 });
 const CAO2 = 1.34 * P.HB * P.SPO2 / 100 + 0.003 * P.PAO2; // mL O2/L ≈171，全程固定
 // 静息基线肾供血：由既有静息量推导，不另立一套真相。
@@ -62,11 +86,20 @@ export function simulate({
   standAt = STAND_AT, standAtSecond = null, sitAt = SIT_AT, dayMode = false,
   volumeScale = from?.volumeScale ?? 1,
   exerciseResponse = from?.exerciseResponse ?? null,
+  // N2 可注入的结构参数；默认值保证全天读数与改动前逐位等价。
+  preloadBias = 1, pvPreloadExp = P.PV_PRELOAD_EXP,
+  afterloadSensitivity = P.AFTERLOAD_SENS, contractility = P.CONTRACTILITY,
 } = {}) {
+  assert.ok(Number.isFinite(preloadBias) && preloadBias > 0, '前负荷偏置须为有限正数');
+  assert.ok(Number.isFinite(pvPreloadExp) && pvPreloadExp >= 0, 'PV 前负荷弹性须为有限非负数');
+  assert.ok(Number.isFinite(afterloadSensitivity) && afterloadSensitivity >= 0, '后负荷敏感度须为有限非负数');
+  assert.ok(Number.isFinite(contractility) && contractility > 0, '收缩力须为有限正数');
   // 体积代理：只缩放两池总量与回流目标，反射/分区系数一律不动。
   const vs = clamp(Number.isFinite(volumeScale) ? volumeScale : 1, P.VOL_SCALE_MIN, P.VOL_SCALE_MAX);
   const totalVolume = P.TOTAL * vs;
   const c0 = P.CENTRAL0 * vs;
+  // N2：RCV 是独立状态（半衰期 + 生成项），PV 是 BV 扣掉 RCV 后的剩余，吸水盐急性变化。
+  let rcv = from?.rcv ?? P.RCV_BASE * vs;
   let central = from ? from.central : c0;
   let drive = from ? from.drive : 0;
   let lowSec = from ? from.lowSec : 0;
@@ -107,8 +140,26 @@ export function simulate({
     }
     peripheral = totalVolume - central;
 
+    // N2 — 血量结构：BV 沿用原「可用水 → 血量代理」总量（逐位保持对外读数）。
+    // dRCV/dt = 生成 − 衰老 = (ln2/T½)(RCV* − RCV)，RCV* = RCV0 × 水量代理；
+    // 半衰期以天计，所以急性失水只压 PV、不压 RCV，Hct 上升。
+    const rcvTarget = P.RCV_BASE * vs;
+    const rcvLambda = Math.LN2 / P.RCV_HALF_LIFE_SEC;
+    rcv += rcvTarget * rcvLambda - rcv * rcvLambda;
+    const bv = totalVolume;
+    const hctRaw = rcv / bv;
+    const hct = clamp(hctRaw, P.HCT_MIN, P.HCT_MAX);
+    const rcvInHct = hct * bv; // 钳制后用于回报的 RCV；PV = BV − RCV 逐位守恒
+    const pv = bv - rcvInHct;
+
     // 2–3. 泵与血管（当秒用上一秒的 drive，滞后就在这里）
-    const sv = clamp(P.SV_PER_ML * central, 0, P.SV_MAX);
+    // N2 — SV = f(前负荷, 后负荷, 收缩力)：前负荷取中心血量（静脉回流充盈量代理）
+    // 再乘 PV 修正项；后负荷取上一秒 MAP 相对设定点；基线参数使本式逐位退化为 0.07×central。
+    const preload = central * Math.pow(pv / P.PV_BASE, pvPreloadExp) * preloadBias;
+    const prevMap = rows.length ? rows[rows.length - 1].map : (from?.lastMap ?? P.MAP_SET);
+    const afterload = clamp(prevMap / P.MAP_SET, 0.2, 2);
+    const afterloadFactor = 1 - afterloadSensitivity * (afterload - 1);
+    const sv = clamp(P.SV_PER_ML * preload * afterloadFactor * contractility, 0, P.SV_MAX);
     if (exerciseResponse) {
       const target = activity * exerciseResponse.gain;
       // 【设计假设】下降段 τ 可随强度变化；未给 fallSecondsOf 时沿用原常数 fallSeconds。
@@ -141,8 +192,22 @@ export function simulate({
     const muscleFlow = clamp(Math.min(muscleDemand, remaining - P.OTHER_MIN), 0, remaining);
     const otherFlow = remaining - muscleFlow;
 
+    // N2 — 器官灌注按电导（阻力倒数）分配：g_i 由脑自身调节、代谢扩张与基线份额给出，
+    // 流量 Q_i = CO × g_i / Σg，五器官合计受 CO 约束且守恒。肾/皮/内脏在剩余电导内再分。
+    // 基线构造使脑/心/肌/肾仍等于原约束算出的量，所以对外读数逐位不变。
+    const gBrain = brainFlow / total;
+    const gHeart = heartFlow / total;
+    const gMuscle = muscleFlow / total;
+    const gRest = 1 - gBrain - gHeart - gMuscle;
+    const gKidney = gRest * P.RENAL_OTHER_SHARE;
+    const gSkin = gRest * (1 - P.RENAL_OTHER_SHARE) * P.SKIN_SHARE_OF_REST;
+    const gViscera = gRest * (1 - P.RENAL_OTHER_SHARE) * (1 - P.SKIN_SHARE_OF_REST);
+    const gSum = gBrain + gHeart + gMuscle + gKidney + gSkin + gViscera;
+    const renalFlow = total * gKidney / gSum;
+    const skinFlow = total * gSkin / gSum;
+    const visceraFlow = total * gViscera / gSum;
+
     // 6b. 肾灌注：只报数，不改循环任何状态。实际区段供血 × 压力，无量纲相对基线并限幅。
-    const renalFlow = otherFlow * P.RENAL_OTHER_SHARE;
     const renalPerfusion = clamp((renalFlow / RENAL_FLOW0) * (map / P.MAP_SET), 0, P.RENAL_PERF_MAX);
 
     // 7. 头晕看脑流量持续不足，不看血氧
@@ -156,10 +221,17 @@ export function simulate({
       t, posture, activity, central, peripheral, sv, hr, exerciseHr, tone, co, tpr, map, drive,
       brainFlow, brainO2, total, heartFlow, muscleDemand, muscleFlow, remaining, otherFlow,
       renalFlow, renalPerfusion,
+      // N2 新增读数：血量结构、泵结构、器官电导与流量
+      bv, pv, rcv: rcvInHct, hct, preload, afterload, afterloadFactor, contractility,
+      gBrain, gHeart, gMuscle, gKidney, gSkin, gViscera, gSum,
+      skinFlow, visceraFlow,
       spo2: P.SPO2, low, dizzy,
     });
   }
-  return { rows, state: { t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs, exerciseHr, lastActivity, exerciseResponse } };
+  return { rows, state: {
+    t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs, exerciseHr, lastActivity, exerciseResponse,
+    rcv, lastMap: rows.length ? rows[rows.length - 1].map : P.MAP_SET,
+  } };
 }
 
 
@@ -276,6 +348,70 @@ assert.ok(rin > 0.1, `低肾灌注须抬升肾素驱动：${rin.toFixed(3)}`);
 for (let i = 0; i < 180; i++) rin = advanceRenin(rin, 1, 1);
 assert.ok(rin < 0.05, `灌注恢复后肾素须回落：${rin.toFixed(3)}`);
 console.log('[测试10] 低肾灌注抬肾素 + 超时恢复（跨脚本纯接口）：通过');
+
+// ===========================================================================
+// N2 新增白盒断言：血量拆分 / 泵结构 / 器官阻力分配 / 压力反射
+// ===========================================================================
+
+// 11. BV = PV + RCV = 中心 + 外周，逐秒守恒；Hct = RCV/BV 且落在钳制区间
+for (const r of main.rows) {
+  near(r.pv + r.rcv, r.bv, `t=${r.t} PV+RCV=BV`, 1e-9);
+  near(r.bv, r.central + r.peripheral, `t=${r.t} BV=中心+外周`, 1e-9);
+  near(r.hct, r.rcv / r.bv, `t=${r.t} Hct=RCV/BV`, 1e-9);
+  assert.ok(r.hct >= P.HCT_MIN - 1e-12 && r.hct <= P.HCT_MAX + 1e-12,
+    `t=${r.t} Hct 须在 [${P.HCT_MIN},${P.HCT_MAX}]：${r.hct}`);
+}
+console.log('[测试11] PV+RCV=BV=中心+外周 逐秒守恒 + Hct=RCV/BV 区间钳制：通过');
+
+// 12. 失水：沿用原有 RCV 状态、只压水量代理（与日整合的 from→volumeScale 同一路径）
+// —— PV 降、Hct 升，BV 仍守恒
+const dryBase = simulate({ until: 1 });
+const dryVol = simulate({ from: JSON.parse(JSON.stringify(dryBase.state)), volumeScale: 0.85, until: 2 });
+const wetRef = main.rows[1];
+assert.ok(dryVol.rows[0].pv < wetRef.pv,
+  `失水 PV 须降：${dryVol.rows[0].pv.toFixed(1)} < ${wetRef.pv.toFixed(1)} mL`);
+assert.ok(dryVol.rows[0].hct > wetRef.hct,
+  `失水 Hct 须升：${dryVol.rows[0].hct.toFixed(4)} > ${wetRef.hct.toFixed(4)}`);
+near(dryVol.rows[0].pv + dryVol.rows[0].rcv, dryVol.rows[0].bv, '失水后 BV 仍守恒', 1e-9);
+near(dryVol.rows[0].bv, P.TOTAL * 0.85, '失水后 BV 按水量代理缩放', 1e-9);
+console.log('[测试12] 失水时 PV 降、Hct 升、BV 守恒：通过');
+
+// 13. 器官电导份额之和为 1，五器官流量之和等于 CO（容差内）
+for (const r of main.rows) {
+  near(r.gBrain + r.gHeart + r.gMuscle + r.gKidney + r.gSkin + r.gViscera, 1,
+    `t=${r.t} 器官电导份额之和=1`, 1e-9);
+  near(r.brainFlow + r.heartFlow + r.muscleFlow + r.renalFlow + r.skinFlow + r.visceraFlow,
+    r.total, `t=${r.t} 五器官流量之和=CO`, 1e-6);
+}
+console.log('[测试13] 器官电导之和=1、五器官流量之和=CO（守恒）：通过');
+
+// 14. 前负荷方向：提高前负荷偏置抬 SV；PV 进入前负荷且方向正确
+const highPreload = simulate({ preloadBias: 1.05 });
+assert.ok(highPreload.rows[0].sv > main.rows[0].sv,
+  `前负荷升高须抬 SV：${highPreload.rows[0].sv.toFixed(2)} > ${main.rows[0].sv.toFixed(2)} mL`);
+const pvExp = simulate({ pvPreloadExp: 0.5, volumeScale: 0.9 });
+near(pvExp.rows[0].preload,
+  pvExp.rows[0].central * Math.sqrt(pvExp.rows[0].pv / P.PV_BASE),
+  'PV 前负荷弹性非零时前负荷含 PV 项', 1e-9);
+assert.ok(pvExp.rows[0].preload < simulate({ pvPreloadExp: 0.5 }).rows[0].preload,
+  'PV 下降须压低前负荷');
+console.log('[测试14] 前负荷（含 PV 项）改变时 SV 方向正确：通过');
+
+// 15. 后负荷方向：MAP 高于设定点时，后负荷抑制越强 SV 越低（首秒用设定点，故取 t=2）
+const highAfterload = simulate({ afterloadSensitivity: 0.1 });
+assert.ok(highAfterload.rows[1].afterload > 1 && highAfterload.rows[1].afterloadFactor < 1,
+  't=2 后负荷须高于设定点并产生抑制');
+assert.ok(highAfterload.rows[1].sv < main.rows[1].sv,
+  `后负荷升高须压 SV：${highAfterload.rows[1].sv.toFixed(3)} < ${main.rows[1].sv.toFixed(3)} mL`);
+console.log('[测试15] 后负荷升高时 SV 下降：通过');
+
+// 16. 压力感受器反射：MAP 下降时 drive/HR 上升；关掉代偿则 HR 不代偿
+const dip = STAND_AT + 2;
+assert.ok(noComp.rows[dip - 1].map < main.rows[dip - 1].map, '关代偿时 MAP 更低');
+assert.ok(main.rows[dip - 1].drive > 0, 'MAP 下降触发正 drive');
+assert.ok(main.rows[dip - 1].hr > noComp.rows[dip - 1].hr,
+  `MAP 下降须使 HR 上升：${main.rows[dip - 1].hr.toFixed(1)} > ${noComp.rows[dip - 1].hr.toFixed(1)} bpm`);
+console.log('[测试16] MAP 下降时压力感受器反射使 HR 上升：通过');
 
 // ===========================================================================
 // 实现：纯函数，按秒推进；容量两池 + 反射滞后量，其余现算
