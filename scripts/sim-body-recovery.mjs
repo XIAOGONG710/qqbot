@@ -174,6 +174,54 @@ export function applyAll(init, events) {
   }, init);
 }
 
+// ===========================================================================
+// N10 局部损伤分项（B 组 / injury 相关）：按部位各写一条链，不再用单一全局标量代表全身。
+// 既有 applyAll（单部位标量，day 对外读数）原样保留、逐位等价；这里是新增的按部位校准层。
+// 公开来源（只取「形状/方向」，系数与函数形式均为【设计假设】，无实测/临床含义）：
+//  · 离心收缩致肌损伤与 CK/肌联蛋白(titin) 标记、强度剂量-反应：Hody 等 2019,
+//    Front Physiol 10:536, DOI 10.3389/fphys.2019.00536；Chen 等 2020（离心强度
+//    10/50/100% MVC → CK 1049/1473/2104 IU·L⁻¹，剂量高则标记高），Eur J Appl Physiol
+//    120:267–279, DOI 10.1007/s00421-019-04272-w。
+//  · DOMS 时程 24–72 h 达峰、与乳酸无关：Cheung/Hume/Maxwell 2003,
+//    Sports Med 33:145–164, DOI 10.2165/00007256-200333020-00005；规格 01-概览.md 取 24–48 h。
+//  剂量→损伤饱和式、DOMS 钟形、恢复半衰期与剂量无关均为【设计假设】，文献未给该精确函数。
+// ===========================================================================
+export const PARTS = Object.freeze(['thigh', 'calf', 'shoulder']);
+export const PART = Object.freeze({
+  DOSE_TO_DAMAGE: 0.6,     // 离心剂量→损伤的饱和速率【设计假设】
+  DOMS_PEAK_H: 36,         // DOMS 峰值滞后（h），落在 24–48 h【设计假设】
+  DOMS_GAIN: 1,            // 损伤→DOMS 峰值幅度【设计假设】
+  REPAIR_HALF_LIFE_H: 48,  // 恢复半衰期（h），与剂量无关【设计假设】
+});
+
+// 每个部位独立状态：离心剂量、损伤（0–1）、DOMS 峰值幅度与峰值时刻。
+export function emptyPartInjury() {
+  return Object.fromEntries(PARTS.map((part) => [part,
+    { eccentricDose: 0, damage: 0, domsAmplitude: 0, domsPeakH: PART.DOMS_PEAK_H }]));
+}
+// 剂量（离心负荷）→ 损伤：饱和单调 1−exp(−k·dose)；只写指定部位，其余部位原样拷贝。
+export function applyEccentric(parts, part, dose) {
+  assert.ok(PARTS.includes(part), `未知部位：${part}`);
+  assert.ok(Number.isFinite(dose) && dose >= 0, '离心剂量须为有限非负数');
+  const next = Object.fromEntries(PARTS.map((p) => [p, { ...parts[p] }]));
+  const s = next[part];
+  s.eccentricDose += dose;
+  s.damage = 1 - Math.exp(-PART.DOSE_TO_DAMAGE * s.eccentricDose);
+  s.domsAmplitude = PART.DOMS_GAIN * s.damage;
+  return next;
+}
+// DOMS 时程：h=0 为 0，在 DOMS_PEAK_H（24–48 h）达峰，之后回落（钟形）。
+export function domsAt(parts, part, hours) {
+  const s = parts[part];
+  const h = Math.max(0, hours);
+  const peak = s.domsPeakH;
+  return s.domsAmplitude * (h / peak) * Math.exp(1 - h / peak);
+}
+// 恢复：损伤按固定半衰期指数衰减，半衰期只由 PART.REPAIR_HALF_LIFE_H 决定，与剂量无关。
+export function damageAfter(parts, part, hours) {
+  return parts[part].damage * Math.exp(-Math.LN2 * hours / PART.REPAIR_HALF_LIFE_H);
+}
+
 // C：急性（小时）与长期背景（天）各用一个时间常数；压力水平为 0 即自然回落。
 export function stressRun(s, hours, level) {
   for (let h = 0; h < hours; h++) {
@@ -329,6 +377,44 @@ const activityDecay = applyAll(afterLoad, [{ type: 'tick', dt: 2 }]);
 near(activityDecay.activityPain, afterLoad.activityPain * Math.exp(-1), '活动痛 2 小时衰减到约 1/e');
 near(afterLoad.restPain, inj.restPain, '静息痛不受 load 影响');
 console.log('[B] 单写+三字段分离+耗能一次+症状减轻≠修复完成+无新伤+低负重对照+疼痛拆项：通过');
+
+// ---- N10 新增（只加不改既有断言）：按部位分项的「剂量→损伤→DOMS→恢复」链 ----
+{
+  const base = emptyPartInjury();
+  assert.deepEqual(Object.keys(base).sort(), [...PARTS].sort(), '损伤状态按 thigh/calf/shoulder 三个部位分项');
+  assert.ok(!('injury' in base) && !('damage' in base), '不再用单一全局标量代表全身损伤');
+  // 1. 离心剂量越高损伤越高（单调、饱和 ≤1）
+  const d1 = applyEccentric(base, 'calf', 0.3);
+  const d2 = applyEccentric(base, 'calf', 1.2);
+  assert.ok(d2.calf.damage > d1.calf.damage, `离心剂量越高损伤越高：${d2.calf.damage} > ${d1.calf.damage}`);
+  assert.ok(d2.calf.damage <= 1, '损伤限幅 ≤1（饱和）');
+  // 2. 单部位损伤不改变其他部位
+  assert.deepEqual(d2.thigh, base.thigh, '只伤 calf 不改 thigh');
+  assert.deepEqual(d2.shoulder, base.shoulder, '只伤 calf 不改 shoulder');
+  const shoulderOnly = applyEccentric(base, 'shoulder', 1);
+  assert.deepEqual(shoulderOnly.calf, base.calf, '只伤 shoulder 不改 calf');
+  // 3. DOMS 峰值滞后于运动 24–48 h（h=0 为 0，36 h 达峰，12 h 与 72 h 都更低）
+  const dosed = applyEccentric(base, 'thigh', 1);
+  const doms0 = domsAt(dosed, 'thigh', 0);
+  const doms36 = domsAt(dosed, 'thigh', PART.DOMS_PEAK_H);
+  const doms12 = domsAt(dosed, 'thigh', 12);
+  const doms72 = domsAt(dosed, 'thigh', 72);
+  near(doms0, 0, '运动结束瞬间 DOMS 为 0');
+  assert.ok(PART.DOMS_PEAK_H >= 24 && PART.DOMS_PEAK_H <= 48, 'DOMS 峰值滞后落在 24–48 h');
+  assert.ok(doms36 > doms12 && doms36 > doms72, 'DOMS 在 36 h 达峰，12 h 与 72 h 都更低');
+  near(doms36, dosed.thigh.domsAmplitude, 'DOMS 峰值等于该部位损伤幅度');
+  // 4. 恢复半衰期与剂量无关：不同剂量在一个半衰期处都恰好减半
+  const lo = applyEccentric(base, 'calf', 0.2);
+  const hi = applyEccentric(base, 'calf', 2);
+  near(damageAfter(lo, 'calf', PART.REPAIR_HALF_LIFE_H), lo.calf.damage / 2, '低剂量：一个半衰期减半');
+  near(damageAfter(hi, 'calf', PART.REPAIR_HALF_LIFE_H), hi.calf.damage / 2, '高剂量：一个半衰期也减半');
+  near(damageAfter(lo, 'calf', 2 * PART.REPAIR_HALF_LIFE_H), lo.calf.damage / 4, '两个半衰期为 1/4');
+  assert.ok(damageAfter(hi, 'calf', 240) > 0, '恢复不提前归零');
+  // 5. 链：剂量→损伤→DOMS 幅度→随时间回落
+  assert.ok(dosed.thigh.domsAmplitude > d1.calf.domsAmplitude, '损伤越高 DOMS 峰值幅度越高');
+  assert.ok(domsAt(dosed, 'thigh', PART.DOMS_PEAK_H * 20) < doms36 * 0.01, '长期后 DOMS 基本消退');
+  console.log('[N10-局部损伤] 三部位分项+剂量单调+单部位隔离+DOMS 24–48h 达峰+半衰期与剂量无关+剂量→DOMS→恢复链：通过');
+}
 
 // C. 压力结束一天内急性回落、长期背景按日衰减；睡眠债取确认历史不二次加；参数纯示意。
 const STR0 = Object.freeze({ acute: 0, base: 0 });

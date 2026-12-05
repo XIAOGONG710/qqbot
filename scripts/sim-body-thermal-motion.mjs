@@ -6,6 +6,8 @@
 // 合同见 docs/ai拟人化/身体框架/运动系统/02-运作规格.md 第十三节。系数全为合成设定。
 // 跑法：node scripts/sim-body-thermal-motion.mjs
 import assert from 'node:assert/strict';
+// N10：供氧上限只读循环侧导出，不改 sim-body-circulation.mjs（其 import.meta.main 块不会在导入时执行）。
+import { simulate as circSimulate } from './sim-body-circulation.mjs';
 
 export const P = Object.freeze({
   C_CORE: 40, C_SKIN: 10, T_CORE0: 37, T_SKIN0: 33,
@@ -207,6 +209,81 @@ const HOT = [
 // 对照：同样三段（1..40 爬 / 41..70 休 / 71..100 再试），只把环境温度降到 18
 const COOL = HOT.map((p) => ({ ...p, env: 18 }));
 
+// ===========================================================================
+// N10 补充：肌肉力学近似 + 供氧上限（只读循环侧导出）。全部为【设计假设】合成近似，
+// 不做生理拟合、不接线上/真实资料；以下函数不改动 simulate/applyMove/heatCapacity 的默认路径。
+// 公开来源（只取「形状/方向」，不取其数值做个体标定；系数与函数形式均为【设计假设】）：
+//  · 力-速度（含「同负荷速度快则力量小」）：Hill 1938, Proc R Soc B 126:136–195,
+//    DOI 10.1098/rspb.1938.0050；肌纤维类型（慢肌 Vmax 低）与力-速度：
+//    Bottinelli 等 1996, J Physiol 495:573–586, DOI 10.1113/jphysiol.1996.sp021617。
+//  · 力-长度（最适长度处张力最大、两侧下降）：Gordon/Huxley/Julian 1966, J Physiol 184:170–192,
+//    DOI 10.1113/jphysiol.1966.sp007909。
+//  · 离心收缩致肌损伤与 CK/肌联蛋白(titin) 标记、强度剂量-反应：Hody 等 2019,
+//    Front Physiol 10:536, DOI 10.3389/fphys.2019.00536；Chen 等 2020（离心强度
+//    10/50/100% MVC → CK 1049/1473/2104 IU·L⁻¹），Eur J Appl Physiol 120:267–279,
+//    DOI 10.1007/s00421-019-04272-w；DOMS 时程 24–72 h 达峰、非乳酸：
+//    Cheung/Hume/Maxwell 2003, Sports Med 33:145–164, DOI 10.2165/00007256-200333020-00005。
+//  · 规格 02-运作规格.md §五 oxygenDeficit=max(0,demand−delivery)、§十不变量 5「VO2max 是上限」；
+//    VO2max(35 mL/kg/min)×70kg 见该文件 §五 / 01-概览.md。
+//  归一 Hill 曲率、力-长度平台宽、剂量→损伤饱和式、DOMS 钟形与半衰期等精确函数无文献给出，均为【设计假设】。
+// ===========================================================================
+
+// ---- 肌肉力学：力-长度 × 力-速度（归一 Hill 型，单参数）--------------------------------
+// fl(L)：最适长度 L0 处为 1，两侧按 ((L−L0)/W)² 下降并限幅 ≥0（Gordon 1966 的钟形形状）。
+// fv(u)：u=v/vmax（向心缩短速度/最大缩短速度）；Hill 双曲 (F+a)(v+b)=(F0+a)b 在
+//   a/F0=b/vmax=c 时归约为 (1−u)/(1+u/c)：u=0→1、u=1→0、单调递减。
+//   故「同样负荷、速度快（u 大）→ 可用力量小」。c 为曲率常数【设计假设】。
+export const MECH = Object.freeze({
+  C_HILL: 0.25,       // Hill 曲率 a/F0=b/vmax 的常用量级【设计假设】
+  LENGTH_OPT: 1,      // 归一最适长度【设计假设】
+  LENGTH_WIDTH: 0.6,  // 力-长度平台宽度【设计假设】
+  F0: 1,              // 归一最大等长力【设计假设】
+});
+
+export function forceLengthFactor(length, opt = MECH.LENGTH_OPT, width = MECH.LENGTH_WIDTH) {
+  const d = (length - opt) / width;
+  return clamp(1 - d * d, 0, 1);
+}
+export function forceVelocityFactor(velocityRatio, curvature = MECH.C_HILL) {
+  const u = clamp(velocityRatio, 0, 1);
+  return clamp((1 - u) / (1 + u / curvature), 0, 1);
+}
+// 同负荷下的可用力量 = F0 × fl × fv；不写回任何既有状态，默认耗能与疲劳读数逐位不变。
+export function muscleForce({ length = MECH.LENGTH_OPT, velocityRatio = 0,
+  maxForce = MECH.F0, curvature = MECH.C_HILL } = {}) {
+  const forceLength = forceLengthFactor(length);
+  const forceVelocity = forceVelocityFactor(velocityRatio, curvature);
+  return { forceLength, forceVelocity, force: maxForce * forceLength * forceVelocity };
+}
+
+// ---- 供氧上限：只读循环侧导出的 VO2max 供给上限，不改 sim-body-circulation.mjs ----
+export const OXY = Object.freeze({
+  VO2MAX_ML_KG_MIN: 35,  // 01-概览.md / 02-运作规格.md 常人量级【常识量级】
+  MASS_KG: 70,           // 02-运作规格.md §五 固定换算常数
+});
+let circulationCeilingCache = null;
+// 循环侧 VO2max 代理（mL O2/min）：只读 circulation 的 simulate 导出，从其逐秒流水
+// 反推血氧含量（brainO2/brainFlow）与最大肌肉供血，绝不写回循环状态、不改循环文件。
+export function circulationVo2Max() {
+  if (circulationCeilingCache !== null) return circulationCeilingCache;
+  const rows = circSimulate({}).rows;
+  const r0 = rows[0];
+  const cao2 = r0.brainO2 / (r0.brainFlow / 1000);   // mL O2/L，只读行反推
+  const peakFlow = Math.max(...rows.map((r) => r.muscleFlow)); // mL/min
+  circulationCeilingCache = (peakFlow / 1000) * cao2; // mL O2/min，供给侧上限
+  return circulationCeilingCache;
+}
+// 运动中供氧不足缩短做功能力：需求按规格 §五线性于强度，供给受循环上限钳制；
+// supplyCeiling 低于 circulationVo2Max() 即「供氧上限压低」，做功能力随之下降。
+export function oxygenWorkCapacity({ intensity = 1, supplyCeiling = null } = {}) {
+  const ceiling = supplyCeiling === null ? circulationVo2Max() : Math.max(0, supplyCeiling);
+  const demand = OXY.VO2MAX_ML_KG_MIN * OXY.MASS_KG * clamp(intensity, 0, 1);
+  const delivery = Math.min(demand, ceiling);
+  const deficit = Math.max(0, demand - delivery);
+  return { demand, ceiling, delivery, deficit,
+    workCapacity: demand > 0 ? clamp(delivery / demand, 0, 1) : 1 };
+}
+
 if (import.meta.main) {
 const dayPhase = { from: 1, to: 10, effort: 0.7, env: 30 };
 const sweating = simulate({ dayMode: true, phases: [{ ...dayPhase, sweatWaterAvailable: 100 }] });
@@ -340,4 +417,48 @@ console.log(`冷链：冷末皮肤 ${cold.rows[29].Tskin.toFixed(2)}°C，进屋
 console.log(`通风：蒸发 ${sumEvap(hotVent).toFixed(1)} vs 不通风 ${sumEvap(hot).toFixed(1)}；核心末 ${hotVent.rows.at(-1).Tcore.toFixed(2)} vs ${hot.rows.at(-1).Tcore.toFixed(2)}°C`);
 console.log(`限幅：凉环境位移 ${cool.rows.at(-1).displacement.toFixed(1)} vs 闷热 ${hot.rows.at(-1).displacement.toFixed(1)}；强制不可执行位移 ${hotBlocked.rows.at(-1).displacement.toFixed(1)}`);
 console.log('所有系数与读数为合成设计示例，无运行时/临床含义。');
+
+// ===========================================================================
+// N10 新增白盒断言（只加不改既有断言）：肌肉力学 + 供氧上限
+// ===========================================================================
+{
+  // 1. 同负荷速度更快则力量更小（力-速度因子单调递减）
+  const slow = muscleForce({ length: MECH.LENGTH_OPT, velocityRatio: 0.1 });
+  const fast = muscleForce({ length: MECH.LENGTH_OPT, velocityRatio: 0.6 });
+  assert.ok(fast.force < slow.force, `同负荷速度快 → 力量小：${fast.force} < ${slow.force}`);
+  assert.ok(fast.forceVelocity < slow.forceVelocity, '力-速度因子随速度下降');
+  // 2. Hill 端点：u=0 → 满力 1，u=vmax → 0，全程 0–1
+  near(forceVelocityFactor(0), 1, '等长（u=0）力-速度因子为 1');
+  near(forceVelocityFactor(1), 0, '最大缩短速度（u=1）可输出力为 0');
+  assert.ok(Array.from({ length: 11 }, (_, i) => forceVelocityFactor(i / 10))
+    .every((v) => v >= 0 && v <= 1), '力-速度因子全程限幅 0–1');
+  // 3. 力-长度：最适长度最大，两侧对称下降
+  const peak = forceLengthFactor(MECH.LENGTH_OPT);
+  near(peak, 1, '最适长度力-长度因子为 1');
+  assert.ok(forceLengthFactor(MECH.LENGTH_OPT - 0.3) < peak
+    && forceLengthFactor(MECH.LENGTH_OPT + 0.3) < peak, '偏离最适长度两侧力量都下降');
+  near(forceLengthFactor(MECH.LENGTH_OPT - 0.3), forceLengthFactor(MECH.LENGTH_OPT + 0.3),
+    '力-长度对最适长度对称');
+  // 4. 组合力 = F0 × fl × fv，不引入额外项
+  near(muscleForce({ length: 0.8, velocityRatio: 0.2 }).force,
+    MECH.F0 * forceLengthFactor(0.8) * forceVelocityFactor(0.2), '力量=力-长度×力-速度×最大等长力');
+  // 5. 循环侧 vo2max 供给上限为正的有限数（只读导出）
+  assert.ok(Number.isFinite(circulationVo2Max()) && circulationVo2Max() > 0,
+    '循环侧供氧上限为正有限量（只读 circulation 导出反推）');
+  // 6. 供氧上限压低时做功能力下降（氧差变大）
+  const fullO2 = oxygenWorkCapacity({ intensity: 1 });
+  const lowO2 = oxygenWorkCapacity({ intensity: 1, supplyCeiling: circulationVo2Max() * 0.5 });
+  assert.ok(lowO2.workCapacity < fullO2.workCapacity,
+    `供氧上限压低 → 做功能力下降：${lowO2.workCapacity} < ${fullO2.workCapacity}`);
+  assert.ok(lowO2.deficit > fullO2.deficit, '供氧上限压低 → 氧差变大');
+  // 7. 氧差定义：delivery=min(demand,ceiling)，不出现负供给，做功能力∈[0,1]
+  near(lowO2.delivery, Math.min(lowO2.demand, lowO2.ceiling), '供氧=需求与上限取小');
+  assert.ok(lowO2.delivery >= 0 && lowO2.deficit >= 0
+    && lowO2.workCapacity >= 0 && lowO2.workCapacity <= 1, '供氧/氧差/做功能力均限幅');
+  // 8. 静息（强度 0）无需求、无氧差、做功能力归一为 1
+  const restO2 = oxygenWorkCapacity({ intensity: 0 });
+  near(restO2.demand, 0, '静止氧需求为 0');
+  near(restO2.deficit, 0, '静止无氧差');
+  console.log('[N10-力学/供氧] 同负荷速度快则力量小 + 力-长度/力-速度端点与组合 + 循环侧供氧上限压低则做功能力下降：通过');
+}
 }
