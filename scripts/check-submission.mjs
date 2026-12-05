@@ -11,10 +11,11 @@
 // 退出码 0 = 过闸，1 = 不过闸（主管不许签）。
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-const opt = { allow: '', task: '', base: 'HEAD', log: '', json: false, ignore: [] };
+const opt = { allow: '', task: '', base: 'HEAD', log: '', json: false, ignore: [], peers: '' };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === '--json') { opt.json = true; continue; }
@@ -51,6 +52,25 @@ function globToRe(g) {
 
 const allow = opt.task ? allowFromTask(opt.task) : [];
 if (opt.allow) allow.push(...opt.allow.split(',').map((s) => s.trim()).filter(Boolean));
+
+// --peers: 同时段并行的其他任务书，各自声明的 ALLOW 一律豁免（除本单自己的）
+const peersIgnored = [];
+if (opt.peers) {
+  const self = opt.task ? resolve(opt.task) : '';
+  let names = [];
+  try {
+    names = readdirSync(opt.peers).filter((f) => /^task-.*\.md$/.test(f)).sort();
+  } catch (e) {
+    problems.push(`--peers 目录读不了：${opt.peers}（${e.code || e.message}）`);
+  }
+  for (const f of names) {
+    const p = join(opt.peers, f);
+    if (self && resolve(p) === self) continue;
+    for (const pat of allowFromTask(p)) {
+      if (!allow.includes(pat)) { allow.push(pat); peersIgnored.push(pat); }
+    }
+  }
+}
 const allowRes = allow.map(globToRe);
 
 const problems = [];
@@ -150,6 +170,7 @@ if (opt.json) {
   out.push(`- 允许范围: ${allow.length ? allow.join(', ') : '（未声明）'}`);
   out.push(`- 改动文件: ${files.length} 个`);
   for (const f of files) out.push(`  - ${f.isNew ? '新增' : '改动'} ${f.path}`);
+  if (peersIgnored.length) out.push(`- 已豁免（--peers，同时段其他任务书声明的产物）: ${peersIgnored.length} 个`);
   if (exempt.length) {
     out.push(`- 已豁免（--ignore，属于同时段其他任务）: ${exempt.length} 个`);
     for (const p of exempt) out.push(`  - ${p}`);
