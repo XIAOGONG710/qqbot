@@ -63,6 +63,10 @@ export function simulate({
   centralMode = 'fixed', // opt-in：'fixed' 锚定固定中心库存（默认）；'pool' 锚定与可用池成比例的中心目标；'lagged-pool' 平滑可用池信号；'capped-lagged-pool' 的信号不超过当分钟存量
   feedbackOsmSeries = null, // 独立诊断：分钟索引对应 ADH 渗透反馈输入，缺值使用模型信号
   trace = false, // opt-in：返回逐分钟 ADH 与中心目标；不改变 rows，也不改默认返回形状
+  // opt-in：覆盖三个时间常数，仅供拟合/敏感性分析显式传入；默认仍取上方模块常量。
+  tHalfGI = T_HALF_GI,
+  tRebalance = T_REBALANCE,
+  adhTau = ADH_TAU,
 } = {}) {
   assert.ok(voidFraction > 0 && voidFraction <= 1, '排尿比例须在 (0,1]');
   assert.ok(
@@ -72,6 +76,9 @@ export function simulate({
   );
   assert.ok(Number.isInteger(duration) && duration >= 0, '结算窗须为非负整数分钟');
   assert.ok(Number.isFinite(urineScale) && urineScale > 0, '产尿响应倍率须为有限正数');
+  for (const [name, value] of Object.entries({ tHalfGI, tRebalance, adhTau })) {
+    assert.ok(Number.isFinite(value) && value > 0, `${name} 须为有限正数`);
+  }
   for (const event of [...drinks, meal, sweat].filter(Boolean)) {
     assert.ok(Number.isInteger(event.t) && event.t >= 1, '进出事件须有正整数分钟');
     assert.ok(Number.isFinite(event.water) && event.water >= 0, '事件水量须为有限非负数');
@@ -185,8 +192,8 @@ export function simulate({
     }
 
     // 2) 胃肠排空并吸收：吸收量不得超过胃肠现存量，按中心份额入池
-    const emptyW = giWater * (1 - Math.pow(2, -DT / T_HALF_GI));
-    const emptyS = giSalt * (1 - Math.pow(2, -DT / T_HALF_GI));
+    const emptyW = giWater * (1 - Math.pow(2, -DT / tHalfGI));
+    const emptyS = giSalt * (1 - Math.pow(2, -DT / tHalfGI));
     assert.ok(emptyW <= giWater + TOL && emptyS <= giSalt + TOL, '吸收不得超过胃肠现存量');
     giWater -= emptyW;
     giSalt -= emptyS;
@@ -198,7 +205,7 @@ export function simulate({
     peripheralSalt += emptyS * (1 - K_SHARE);
 
     // 3) 再分布只在中心和外围之间搬运存量。滞后信号是目标估计量，不计入库存。
-    const exchangeFraction = 1 - Math.pow(2, -DT / T_REBALANCE);
+    const exchangeFraction = 1 - Math.pow(2, -DT / tRebalance);
     const capLag = centralMode === 'capped-lagged-pool';
     const useLag = capLag || centralMode === 'lagged-pool';
     if (useLag) {
@@ -235,7 +242,7 @@ export function simulate({
     }
     const adhTarget =
       adhOsmAt(feedbackOsm) * clamp01(1 - W_VOLUME * volumeExpansion) * (1 - W_GUT * gutDistension);
-    adhNorm += (adhTarget - adhNorm) * (DT / ADH_TAU);
+    adhNorm += (adhTarget - adhNorm) * (DT / adhTau);
     const urineRate = fixedKidney ? FIXED_WATER_RATE : urineScale * GFR * (1 - reabsAt(adhNorm));
     // 排盐独立：钠库存相对「当前可用容量在基线浓度下应有的钠」的超出量
     const saltRate =
