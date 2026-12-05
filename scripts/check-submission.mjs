@@ -14,13 +14,15 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 
 const args = process.argv.slice(2);
-const opt = { allow: '', task: '', base: 'HEAD', log: '', json: false };
+const opt = { allow: '', task: '', base: 'HEAD', log: '', json: false, ignore: [] };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === '--json') { opt.json = true; continue; }
   if (!a.startsWith('--')) continue;
   const k = a.slice(2);
   if (!(k in opt)) throw new Error(`未知参数 --${k}`);
+  // --ignore 可重复，逗号分隔；用来豁免同时段其他并行任务的产物
+  if (k === 'ignore') { opt.ignore.push(...(args[++i] ?? '').split(',').map((s) => s.trim()).filter(Boolean)); continue; }
   opt[k] = args[++i] ?? '';
 }
 
@@ -79,8 +81,11 @@ try {
 }
 
 const files = [...new Set([...tracked, ...untracked])].map((p) => ({ path: p, isNew: untracked.includes(p) }));
+const ignoreRes = opt.ignore.map(globToRe);
+const exempt = [];
 
 for (const f of files) {
+  if (ignoreRes.some((re) => re.test(f.path))) { exempt.push(f.path); continue; }
   const hit = FORBIDDEN.find(([re]) => re.test(f.path));
   if (hit) problems.push(`禁区：${f.path} —— ${hit[1]}`);
   if (allowRes.length && !allowRes.some((re) => re.test(f.path))) {
@@ -134,7 +139,7 @@ try {
   if (head !== base) warnings.push(`工作区 HEAD 已偏离 ${opt.base}（${base.slice(0, 7)} → ${head.slice(0, 7)}）：规则禁止 CodeBuddy 自己提交`);
 } catch { /* base 解析失败时由上面的改动读取报错兜底 */ }
 
-const report = { pass: problems.length === 0, allow, base: opt.base, files, problems, warnings, touchedTests };
+const report = { pass: problems.length === 0, allow, base: opt.base, files, exempt, problems, warnings, touchedTests };
 if (opt.json) {
   process.stdout.write(JSON.stringify(report, null, 2) + '\n');
 } else {
@@ -145,6 +150,10 @@ if (opt.json) {
   out.push(`- 允许范围: ${allow.length ? allow.join(', ') : '（未声明）'}`);
   out.push(`- 改动文件: ${files.length} 个`);
   for (const f of files) out.push(`  - ${f.isNew ? '新增' : '改动'} ${f.path}`);
+  if (exempt.length) {
+    out.push(`- 已豁免（--ignore，属于同时段其他任务）: ${exempt.length} 个`);
+    for (const p of exempt) out.push(`  - ${p}`);
+  }
   out.push('');
   out.push('## 阻断项');
   out.push(problems.length ? problems.map((p) => `- ${p}`).join('\n') : '- 无');
