@@ -1,4 +1,4 @@
-# 2026-12-05｜水盐跨协议校准整合判定
+﻿# 2026-12-05｜水盐跨协议校准整合判定
 
 试运行，目的是验证提交闸门。只用独立模拟，默认参数不动，不拟合、不探针、不接线上、不读真实角色资料。
 
@@ -6,12 +6,12 @@
 
 ## 结论：(b) 三种改法两协议全不过
 
-`pool`（即时总池比例）、`lagged-pool`（滞后总池比例）、`capped-lagged-pool`（加库存上界）在 Berry 纯水组与 Malmberg 口径下都同时失败；日志 `L47–L54` 三行的 `both` 全为 `FAIL`。没有一种可以建议采用。默认参数与倍率维持 `sim-body-watersalt.mjs` 现值。
+`pool`（即时总池比例）、`lagged-pool`（滞后总池比例）、`capped-lagged-pool`（加库存上界）在 Berry 纯水组与 Malmberg 口径下都同时失败；日志 `L51–L53` 三行的 `both` 全为 `FAIL`（L47 是标题、L48–L50 是表框与表头、L54 是下边框）。没有一种可以建议采用。默认参数与倍率维持 `sim-body-watersalt.mjs` 现值。
 
 ## 判据与容许误差（未改）
 
 - 改法三种，`fixed` 仅作偏差比较的基线参照，不算改法（`L2`）。
-- 跨协议验收沿用 `scripts/sim-body-watersalt-redistribution.mjs:153–169` 的四条布尔规则，逐字引用（`L3–L7`）：
+- 跨协议验收沿用 `scripts/sim-body-watersalt-redistribution.mjs:153–169` 的四条布尔规则，按操作符转写引用（`L3–L7`；`Math.abs(...)`→`|...|` 等记号改写，操作符与阈值未动）：
   1. `hour2Closer`：`|hour2-obs2| < |base2-obs2|`；
   2. `flowAtLeastClearance`：`hour2/60 >= 实测自由水清除下界`；
   3. `hour3CloserOrEqual`：`|hour3-obs3| <= |base3-obs3|`；
