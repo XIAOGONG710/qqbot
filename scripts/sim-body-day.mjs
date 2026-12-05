@@ -212,7 +212,7 @@ function precisionGap(fact) {
   return [{
     id: fact.id,
     note: fact.kind === K.SLEEP || fact.kind === K.WAKE
-      ? '睡醒事件保留发生秒，神经张力按发生秒切段；活动疲劳与激素仍按各自步长更新'
+      ? '睡醒事件保留发生秒，睡眠债/神经/内分泌按同一份切段消费；活动疲劳仍按分钟近似'
       : digestiveLedgerKinds.has(fact.kind) || minuteBoundaryKinds.has(fact.kind) || fact.kind === K.REQUEST
         ? `发生时刻 ${fact.hhmm ?? fact.at} 的非整秒 ${fact.second}s 到首个分钟边界结算，流率仍为分钟近似`
         : `发生时刻 ${fact.hhmm ?? fact.at} 的非整秒 ${fact.second}s 按分钟取整，这是本模拟缺口`,
@@ -307,34 +307,50 @@ function advancePose(pose, facts, fromSec, toSec) {
   return { rising, posture };
 }
 
-// 神经按发生秒消费本分钟：睡醒切换和活动起止落在各自秒上，其余输入本分钟保持。
-// 与睡眠债的分段口径一致（见 precisionGap），整分钟仍是 60 个整秒一段。
-function neuralSegmentsOf(t, movement, localEvents, asleepAtStart, asleepAtEnd, baseInput) {
-  // 整分钟边界的睡醒沿沿用原口径（整分钟同一状态）；只有带发生秒的切换才按实际秒切段。
-  const base = (t - 1) * 60;
+// 一份睡醒切段规则：区间 [t-1, t) 内若有睡醒切换，按发生秒把这一分钟切成「睡段 / 醒段」。
+// 睡眠债、神经张力、内分泌消费同一份返回值（settleTo 每建成一次）。
+// 秒的归属按区间算：醒转发生在第 40.0 秒，则 [39,40) 仍睡、[40,60) 醒，即 40 s 睡 + 20 s 醒。
+// 整分钟边界的睡醒沿用原口径：整段按事件后的状态（分钟界面不再按秒切）；
+// 睡眠债仍按区间终点结算，这个界面上的相位差是既有口径，不在本单改动范围。
+function sleepSegmentsOf(localEvents, asleepAtStart, asleepAtEnd) {
   const cuts = [];
   let probe = asleepAtStart;
   for (const f of [...localEvents].sort((a, b) => localMinute(a) - localMinute(b))) {
     if (f.kind !== K.SLEEP && f.kind !== K.WAKE) continue;
-    if ((f.second ?? 0) === 0) continue;
+    if ((f.second ?? 0) === 0) continue; // 分钟界面的睡醒沿用整分钟口径
+    const sec = Math.round((localMinute(f) % 1) * 60);
     const next = f.kind === K.SLEEP;
-    if (next === probe) continue;
-    cuts.push({ sec: Math.round(localMinute(f) * 60) - base, kind: f.kind });
+    if (next === probe || sec <= 0 || sec >= 60) continue;
+    cuts.push({ sec, asleep: next });
     probe = next;
   }
-  const asleep = new Array(60);
+  const segments = [];
   if (cuts.length === 0) {
-    asleep.fill(asleepAtEnd);
+    segments.push({ seconds: 60, asleep: asleepAtEnd });
   } else {
     let state = asleepAtStart;
-    let ci = 0;
-    for (let sec = 1; sec <= 60; sec++) {
-      while (ci < cuts.length && cuts[ci].sec <= sec) { state = cuts[ci].kind === K.SLEEP; ci++; }
-      asleep[sec - 1] = state;
+    let from = 0;
+    for (const cut of cuts) {
+      if (cut.sec > from) segments.push({ seconds: cut.sec - from, asleep: state });
+      state = cut.asleep;
+      from = cut.sec;
     }
+    if (from < 60) segments.push({ seconds: 60 - from, asleep: state });
   }
-  const segments = [];
+  const asleepSeconds = segments.reduce((n, s) => n + (s.asleep ? s.seconds : 0), 0);
+  return { segments, asleepSeconds, awakeSeconds: 60 - asleepSeconds };
+}
+
+// 神经按发生秒消费本分钟：睡醒用同一份切段，活动起止落在各自秒上，其余输入本分钟保持。
+function neuralSegmentsOf(movement, sleepSegments, baseInput) {
+  const asleep = new Array(60);
   let i = 0;
+  for (const seg of sleepSegments.segments) {
+    for (let k = 0; k < seg.seconds; k++) asleep[i++] = seg.asleep;
+  }
+  assert.equal(i, 60, '睡醒切段须合计 60 整秒');
+  const segments = [];
+  i = 0;
   while (i < 60) {
     const a = asleep[i], e = movement.perSecond[i];
     let j = i + 1;
@@ -344,6 +360,30 @@ function neuralSegmentsOf(t, movement, localEvents, asleepAtStart, asleepAtEnd, 
     i = j;
   }
   return segments;
+}
+
+// 内分泌的递推步长是一分钟：本分钟若有睡醒分段，只把与睡醒相关的褪黑素目标按各段实际秒数
+// 加权推进（不再把整分钟一律算成醒或睡）；其他激素不读 asleep，仍按各自的一分钟步走一次。
+// 目标值从内分泌自己的两次一分钟求值反解，不在这里另写常数；整分钟场景与改动前逐位相同。
+function advanceEndocrineWithSleepSegments(endocrine, input, sleepSegments) {
+  const { segments, asleepSeconds } = sleepSegments;
+  if (asleepSeconds === 0 || asleepSeconds === 60) {
+    return endocrineAdvance(endocrine, { ...input, asleep: asleepSeconds === 60 });
+  }
+  const awakeProbe = endocrineAdvance(endocrine, { ...input, asleep: false });
+  const asleepProbe = endocrineAdvance(endocrine, { ...input, asleep: true });
+  const rate = Math.log(2) / ENDO.HL.melatonin;
+  const x0 = endocrine.melatonin;
+  const targetAwake = x0 + (awakeProbe.melatonin - x0) / rate;
+  const targetAsleep = x0 + (asleepProbe.melatonin - x0) / rate;
+  const next = endocrineAdvance(endocrine, { ...input, asleep: segments.at(-1).asleep });
+  let melatonin = x0;
+  for (const seg of segments) {
+    const target = seg.asleep ? targetAsleep : targetAwake;
+    melatonin += (target - melatonin) * rate * (seg.seconds / 60);
+  }
+  next.melatonin = melatonin;
+  return next;
 }
 
 function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts, neuralTiming) {
@@ -435,11 +475,11 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   const stress = clamp(activityStress + exertionFeedback * 0.4, 0, 1);
   const hour = (t / 60) % 24;
   const input = {
-    stress, osmolality, renin: b.renin, asleep: snap.sleep.state === 'asleep', hour,
+    stress, osmolality, renin: b.renin, hour,
     proteinInflux: b.gut ? b.gut.proteinInflux : 0,
     fatInflux: b.gut ? b.gut.fatInflux : 0,
   };
-  b.endocrine = endocrineAdvance(b.endocrine, input);
+  b.endocrine = advanceEndocrineWithSleepSegments(b.endocrine, input, neuralTiming.sleepSegments);
   const baseNeuralInput = {
     exertionFeedback: opts.connectExertion === false ? null : exertionFeedback,
     hr: lastCirc.hr, spo2: lastResp.spo2, glucose,
@@ -450,8 +490,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     sleepDebt: b.sleepPhase.S,
     gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
   };
-  b.neural = neuralAdvanceSegments(b.neural, neuralSegmentsOf(t, movement,
-    neuralTiming.localEvents, neuralTiming.asleepAtStart, snap.sleep.state === 'asleep', baseNeuralInput));
+  b.neural = neuralAdvanceSegments(b.neural, neuralSegmentsOf(movement,
+    neuralTiming.sleepSegments, baseNeuralInput));
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
   if (t % 1440 === 0) b.reproductive = reproductiveAdvance(b.reproductive, t * 60000, {});
@@ -801,6 +841,9 @@ function settleTo(snap, target, opts = {}) {
     const localEvents = localEventsBetween(snap.facts, snap.t, t);
     const asleepAtStart = snap.sleep.state === 'asleep';
     advanceSleepAndRest(snap, localEvents, t, clamp(cycle?.sleepQualityPenalty ?? 0, 0, 1), movement);
+    // 睡醒切段只在这里建一次，睡眠债的边沿、神经的逐秒子步、内分泌的褪黑素加权共用。
+    const sleepSegments = sleepSegmentsOf(localEvents, asleepAtStart, snap.sleep.state === 'asleep');
+    if (opts.onSleepSegments) opts.onSleepSegments(t, sleepSegments);
     const poseFlow = advancePose(snap.pose, snap.facts, snap.t * 60, t * 60);
     snap.body.sensory.local = advanceLocal(snap.body.sensory.local, localEvents);
     // 7) 旧病程先走完本分钟，边界上才登记新发病。下一分钟消费新的病程状态。
@@ -808,7 +851,7 @@ function settleTo(snap, target, opts = {}) {
     const illnessAtBoundary = due.filter((f) => f.kind === K.ILL);
     if (illnessAtBoundary.length) snap.body.immune = runIllness(0, illnessAtBoundary, snap.body.immune);
     const { secreted, breathingWater } = stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle,
-      connectAdaptation, opts, { localEvents, asleepAtStart });
+      connectAdaptation, opts, { sleepSegments });
 
     // 汗由热模型定量，体液账只扣一次。蒸发和滴落只消耗体表余额。
     if (secreted > 0) {
@@ -1776,6 +1819,8 @@ const timingRestart = restartReplay({ snapshot: beforeSeconds, public: beforeSec
 for (const s of [timingReplay.public, timingRestart]) {
   assert.deepEqual(s.body.sensory.local, withSeconds.body.sensory.local);
   assert.deepEqual(s.body.readouts, withSeconds.body.readouts);
+  assert.deepEqual(s.body.endocrine, withSeconds.body.endocrine, '迟到睡醒回放后内分泌（含褪黑素）与原序相同');
+  assert.deepEqual(s.body.neural, withSeconds.body.neural, '迟到睡醒回放后神经张力与原序相同');
 }
 assert.equal(withSeconds.gaps.some((gap) => gap.id === 'seconds-face'), false);
 assert.equal(withSeconds.gaps.some((gap) => gap.id === 'seconds-wake'), true, '疲劳与神经激素仍按各自步长，不能冒充全面精确');
@@ -1802,7 +1847,7 @@ for (const s of [timingReplay.public, timingRestart]) {
   assert.deepEqual(s.sleep, withSeconds.sleep);
   assert.deepEqual(s.body.sleepPhase, withSeconds.body.sleepPhase);
 }
-// 神经张力按同一发生秒口径切段：241:40 醒来，242 分钟内前 39 秒仍按睡、后 21 秒按醒。
+// 神经张力按同一份发生秒切段：241:40 醒来，242 分钟内前 40 秒仍按睡、后 20 秒按醒。
 const neuralCut = {};
 localDay([F('neural-sleep', K.SLEEP, 1, { second: 10 }), F('neural-wake', K.WAKE, 241, { second: 40 })], 243, {
   onMinute(s, t) { if (t === 242) neuralCut.split = s.body.readouts.arousal; },
@@ -1911,4 +1956,89 @@ const checkpointReplay = { snapshot: beforeClock, public: beforeClock, history: 
 assert.equal(applyLate(checkpointReplay, clockFacts).published, true, '分钟边界的检查点可重放尚未生效的活动');
 assert.deepEqual(checkpointReplay.public.energy, aligned.energy);
 console.log('[活动同轴] 活动不透支未来，心肺、耗能、迟到回放和重启同轴。');
+
+// ---- 测试（N11）：睡醒那一分钟三边共用一份切段 ----
+const shared = new Map();
+const splitSeen = {};
+localDay([...subminuteBase, ...subminuteWake], 243, {
+  onSleepSegments(t, segment) { if (t === 2 || t === 242) shared.set(t, segment); },
+  onMinute(s, t) {
+    if ([241, 242, 243].includes(t)) {
+      splitSeen[t] = {
+        debt: s.sleep.debt, arousal: s.body.readouts.arousal,
+        cortisol: s.body.readouts.cortisol, melatonin: s.body.endocrine.melatonin,
+      };
+    }
+  },
+});
+const seg242 = shared.get(242);
+assert.deepEqual(seg242.segments, [{ seconds: 40, asleep: true }, { seconds: 20, asleep: false }],
+  `醒转分钟切成 40 s 睡 + 20 s 醒：${JSON.stringify(seg242.segments)}`);
+assert.equal(seg242.asleepSeconds, 40, '睡段的睡时长是三边共用的一个数');
+assert.equal(seg242.awakeSeconds, 20, '醒段的醒时长也是三边共用的一个数');
+assert.deepEqual(shared.get(2).segments, [{ seconds: 10, asleep: false }, { seconds: 50, asleep: true }],
+  '入睡分钟同样按发生秒切成 10 s 醒 + 50 s 睡');
+// 神经张力按同一份切段展开成整秒，再按睡/醒与运动剂量合并。
+const zeroMove = { dose: 0, perSecond: Array(60).fill(0) };
+const neuralParts = neuralSegmentsOf(zeroMove, seg242, {});
+const neuralAsleep = neuralParts.reduce((n, part) => n + (part.input.asleep ? part.seconds : 0), 0);
+assert.equal(neuralAsleep, seg242.asleepSeconds, '神经张力消费的睡时长与债务/内分泌一致');
+assert.equal(neuralParts.reduce((n, part) => n + part.seconds, 0), 60, '神经切段合计仍是一分钟');
+// 睡眠债按同一份切段逐段积分，不再整分钟算清醒。
+const debtAfterSplit = advanceDebtMinutes(advanceDebtMinutes(splitSeen[241].debt,
+  seg242.asleepSeconds / 60, true), seg242.awakeSeconds / 60, false);
+assert.ok(Math.abs(splitSeen[242].debt - debtAfterSplit) < 1e-15,
+  `账本债按 40/20 逐步积分：${splitSeen[242].debt} vs ${debtAfterSplit}`);
+const debtIfWholeAwake = advanceDebtMinutes(splitSeen[241].debt, 1, false);
+const debtIfWholeAsleep = advanceDebtMinutes(splitSeen[241].debt, 1, true);
+assert.ok(Math.abs(splitSeen[242].debt - debtIfWholeAwake) > 1e-4,
+  `醒转那一分钟不再整分钟算清醒：${splitSeen[242].debt} vs ${debtIfWholeAwake}`);
+assert.ok(Math.abs(splitSeen[242].debt - debtIfWholeAsleep) > 1e-4,
+  `也不再整分钟算睡着：${splitSeen[242].debt} vs ${debtIfWholeAsleep}`);
+// 内分泌：同一分钟不再整分钟按醒/睡喂褪黑素目标，而是落在两者之间。
+const endocrineBounds = {};
+localDay([...subminuteBase, F('boundary-wake', K.WAKE, 242)], 243, {
+  onMinute(s, t) { if (t === 242) endocrineBounds.wholeAwake = s.body.endocrine.melatonin; },
+});
+localDay([...subminuteBase, F('late-wake', K.WAKE, 243)], 243, {
+  onMinute(s, t) { if (t === 242) endocrineBounds.wholeAsleep = s.body.endocrine.melatonin; },
+});
+assert.ok(splitSeen[242].melatonin > endocrineBounds.wholeAwake + 0.1,
+  `褪黑素不再整分钟算醒：${splitSeen[242].melatonin} 应高于 ${endocrineBounds.wholeAwake}`);
+assert.ok(splitSeen[242].melatonin < endocrineBounds.wholeAsleep - 0.1,
+  `褪黑素也不再整分钟算睡：${splitSeen[242].melatonin} 应低于 ${endocrineBounds.wholeAsleep}`);
+// 整分钟边界（主场景 07:32:00 醒）沿用原口径，四个读数与改动前逐位相同。
+const mainPinned = initialSnapshot();
+for (const f of FACTS) ingest(mainPinned, f);
+const mainAt = {};
+settleTo(mainPinned, END, { onMinute(s, t) {
+  if (t === 1892 || t === END) {
+    mainAt[t] = {
+      debt: s.sleep.debt, arousal: s.body.readouts.arousal,
+      cortisol: s.body.readouts.cortisol, melatonin: s.body.endocrine.melatonin,
+    };
+  }
+} });
+assert.equal(mainAt[1892].debt, 0.6041731560408958, '整分钟边界醒转：睡眠债与改动前逐位相同');
+assert.equal(mainAt[1892].arousal, 0.24310490481816222, '整分钟边界醒转：神经张力与改动前逐位相同');
+assert.equal(mainAt[1892].cortisol, 340.2339488981755, '整分钟边界醒转：皮质醇与改动前逐位相同');
+assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
+assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
+assert.equal(mainAt[END].arousal, 0.3208186309291487, `全天末神经张力与改动前逐位相同：${mainAt[END].arousal}`);
+assert.equal(mainAt[END].cortisol, 351.44139678048623, `全天末皮质醇与改动前逐位相同：${mainAt[END].cortisol}`);
+assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
+const relative = (a, b) => Math.abs(a - b) / Math.abs(a);
+const splitTables = {
+  sleepDebt: [splitSeen[242].debt, 0.6407192575109502],
+  tension: [splitSeen[242].arousal, 0.1987887544330349],
+  cortisol: [splitSeen[242].cortisol, 205.55561123114845],
+  melatonin: [splitSeen[242].melatonin, 77.26077065685132],
+};
+console.log(`[睡醒切段] t=242 同一分钟三边都按 40 s 睡 + 20 s 醒；债 ${splitSeen[242].debt}`
+  + `，神经 ${splitSeen[242].arousal}，褪黑素 ${splitSeen[242].melatonin.toFixed(4)}`
+  + `（整分钟全醒 ${endocrineBounds.wholeAwake.toFixed(4)}、全睡 ${endocrineBounds.wholeAsleep.toFixed(4)}）。`);
+console.log(`[睡醒切段] 改动前相对误差：睡眠债 ${relative(...splitTables.sleepDebt).toExponential(2)}`
+  + `，神经张力 ${relative(...splitTables.tension).toExponential(2)}`
+  + `，皮质醇 ${relative(...splitTables.cortisol).toExponential(2)}`
+  + `，褪黑素 ${relative(...splitTables.melatonin).toExponential(2)}（此项按设计改口径）。`);
 }
