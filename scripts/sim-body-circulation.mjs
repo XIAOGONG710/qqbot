@@ -133,7 +133,11 @@ export function simulate({
 
     // 1. 容量：事件当秒只做等量转移；之后才逐步回流（事件秒不做慢回流）
     const rising = standAtSecond ? standAtSecond(t) : t === standAt;
-    if (rising) central -= tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
+    if (rising) {
+      // 体位转移只能挪走中心池里实际有的血，不会把池子扣穿
+      const transfer = tinyDip ? P.TINY_TRANSFER : P.STAND_TRANSFER;
+      central -= Math.min(transfer, central);
+    }
     if (!rising && (standAtSecond ? dayMode : t > standAt)) {
       const sitting = dayMode ? posture === '静坐' : t >= sitAt;
       const target = tinyDip || sitting ? c0
@@ -417,6 +421,25 @@ assert.ok(main.rows[dip - 1].drive > 0, 'MAP 下降触发正 drive');
 assert.ok(main.rows[dip - 1].hr > noComp.rows[dip - 1].hr,
   `MAP 下降须使 HR 上升：${main.rows[dip - 1].hr.toFixed(1)} > ${noComp.rows[dip - 1].hr.toFixed(1)} bpm`);
 console.log('[测试16] MAP 下降时压力感受器反射使 HR 上升：通过');
+
+// 17. 体位转移不把中心池扣穿：每秒起身与重度失水同样不为负、MAP/SV 不异常
+const everySecond = simulate({ standAtSecond: () => true, until: 120 });
+assert.ok(everySecond.rows.every((r) => r.central >= 0), '每秒起身：中心池不得为负');
+assert.ok(everySecond.rows.every((r) => Number.isFinite(r.map) && r.map >= 0), '每秒起身：MAP 须有限且非负');
+assert.ok(everySecond.rows.every((r) => r.sv >= 0), '每秒起身：SV 不得为负');
+const everySecondDry = simulate({ standAtSecond: () => true, until: 120, volumeScale: 0.3 });
+assert.ok(everySecondDry.rows.every((r) => r.central >= 0), '重度失水每秒起身：中心池不得为负');
+assert.ok(everySecondDry.rows.every((r) => Number.isFinite(r.map) && r.map >= 0), '重度失水每秒起身：MAP 须有限且非负');
+assert.ok(everySecondDry.rows.every((r) => r.sv >= 0), '重度失水每秒起身：SV 不得为负');
+console.log('[测试17] 每秒起身/重度失水：中心池不穿底，MAP 有限非负，SV 非负：通过');
+
+// 18. 默认场景（默认 standAt / postureAt）终态与改动前逐位一致
+const unchanged = simulate({}).rows.at(-1);
+near(unchanged.central, 999.52013241401, '默认场景 central 终态逐位不变', 1e-9);
+near(unchanged.map, 93.06521106755537, '默认场景 map 终态逐位不变', 1e-9);
+near(unchanged.sv, 69.96640926898071, '默认场景 sv 终态逐位不变', 1e-9);
+near(unchanged.hr, 70.0036278099588, '默认场景 hr 终态逐位不变', 1e-9);
+console.log('[测试18] 默认场景终态 central/map/sv/hr 逐位不变：通过');
 
 // ===========================================================================
 // 实现：纯函数，按秒推进；容量两池 + 反射滞后量，其余现算
