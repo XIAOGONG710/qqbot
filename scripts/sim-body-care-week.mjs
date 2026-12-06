@@ -1,0 +1,136 @@
+// 按护理规程给植物人身体喂输入，连跑一周，看它会不会自己出事。
+// 输入全按成人植物人的护理来：鼻饲四点、每次冲管、每两小时翻身、被动关节活动、夜间维持液。
+// 这不是她在过日子，是「这具身体能不能不出事地维持下去」的验收。
+// 跑法：node scripts/sim-body-care-week.mjs [--days 7]
+import assert from 'node:assert/strict';
+import { careWeekProbe } from './sim-body-day.mjs';
+
+const DAY1 = '2026-12-02';
+const T0 = Date.parse(`${DAY1}T00:00:00+08:00`);
+const MINUTES_PER_DAY = 1440;
+const days = (() => {
+  const flag = process.argv.indexOf('--days');
+  if (flag < 0) return 7;
+  const value = Number(process.argv[flag + 1]);
+  assert.ok(Number.isInteger(value) && value >= 1 && value <= 30, '--days 要 1..30 的整数');
+  return value;
+})();
+
+const K = { MEAL: '进餐', DRINK: '饮水', ACT: '活动', POSE: '姿势', SLEEP: '确认入睡', WAKE: '确认醒来', VOID: '排尿' };
+const F = (id, kind, at, extra = {}) => ({ id, kind, at, ...extra });
+
+const dayOf = (index) => {
+  const d = new Date(T0 + index * MINUTES_PER_DAY * 60000 + 8 * 3_600_000);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+};
+const at = (day, hhmm) => {
+  const [h, m] = hhmm.split(':').map(Number);
+  return Math.floor((Date.parse(`${day}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00+08:00`) - T0) / 60000);
+};
+
+// 每餐 250 ml：碳水压到 17.5 g（全天 70 g），脂肪 25 g、蛋白 15 g，约 355 kcal/餐、1420 kcal/天。
+// 碳水不按「五成供能」给：这具身体的静息利用只有 0.05 g/min（约 72 g/天，规格里的设计值，只算葡萄糖），
+// 多出来的碳水没有去处（没有糖转脂、也没有尿糖），只能堆在血池里。先按它吃得下的量喂。
+const FEED = { water: 250, carb: 17.5, protein: 15, fat: 25, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
+const FEED_TIMES = ['07:00', '11:00', '15:00', '19:00'];
+const FLUSH_ML = 50;
+const MAINTAIN_TIMES = ['03:00', '22:00']; // 夜间维持液，每次 300 ml
+const MAINTAIN_ML = 300;
+const SLEEP_AT = '22:30';
+const WAKE_AT = '06:30';
+const PASSIVE_TIMES = ['09:00', '16:00'];
+const PASSIVE_MINUTES = 20;
+const POSTURES = ['仰卧', '左侧卧', '右侧卧'];
+
+function carePlan(dayIndex) {
+  const day = dayOf(dayIndex);
+  const facts = [];
+  const tag = `d${dayIndex}`;
+  facts.push(F(`${tag}-sleep`, K.SLEEP, at(day, SLEEP_AT)));
+  facts.push(F(`${tag}-wake`, K.WAKE, at(day, WAKE_AT)));
+  FEED_TIMES.forEach((hhmm, i) => {
+    facts.push(F(`${tag}-feed-${i}`, K.MEAL, at(day, hhmm), { hhmm, ...FEED }));
+    const [h, m] = hhmm.split(':').map(Number);
+    const flushAt = `${String(h).padStart(2, '0')}:${String(m + 5).padStart(2, '0')}`;
+    facts.push(F(`${tag}-flush-${i}`, K.DRINK, at(day, flushAt), { hhmm: flushAt, water: FLUSH_ML }));
+  });
+  MAINTAIN_TIMES.forEach((hhmm, i) => {
+    facts.push(F(`${tag}-maintain-${i}`, K.DRINK, at(day, hhmm), { hhmm, water: MAINTAIN_ML }));
+  });
+  // 每两小时翻身，姿势轮着来。植物人不会自己动，全靠这一手防压疮。
+  for (let hour = 0; hour < 24; hour += 2) {
+    const hhmm = `${String(hour).padStart(2, '0')}:00`;
+    facts.push(F(`${tag}-turn-${hour}`, K.POSE, at(day, hhmm), {
+      phase: '翻身', posture: '躺', side: POSTURES[(hour / 2) % POSTURES.length],
+    }));
+  }
+  // 留置尿管：每两小时放空一次（fraction 1 = 这一袋全排）。没有这条膀胱只会一直涨。
+  // 为什么要两小时：这具身体产尿约 2.5–3 ml/min（每天四升上下），四小时能攒到六百多毫升，两小时才是一袋正常容量。
+  for (let hour = 0; hour < 24; hour += 2) {
+    const hhmm = `${String(hour).padStart(2, '0')}:30`;
+    facts.push(F(`${tag}-void-${hour}`, K.VOID, at(day, hhmm), { fraction: 1 }));
+  }
+  PASSIVE_TIMES.forEach((hhmm, i) => {
+    const start = at(day, hhmm);
+    facts.push(F(`${tag}-passive-on-${i}`, K.ACT, start, { phase: '开始', action: '被动活动', intensity: 1 }));
+    facts.push(F(`${tag}-passive-off-${i}`, K.ACT, start + PASSIVE_MINUTES, { phase: '停止', action: '被动活动', intensity: 0 }));
+  });
+  return facts;
+}
+
+const facts = Array.from({ length: days }, (_, i) => carePlan(i)).flat();
+const until = days * MINUTES_PER_DAY;
+const sampleMinutes = [];
+for (let d = 0; d < days; d += 1) {
+  // 采样放在每次放尿之后十分钟，量到的才是这四小时攒下的量，不是袋底。
+  for (const hour of [0, 6, 12, 18]) sampleMinutes.push(d * MINUTES_PER_DAY + hour * 60 + 40);
+}
+sampleMinutes.push(until - 1);
+
+const started = Date.now();
+const rows = careWeekProbe(facts, until, sampleMinutes);
+const elapsed = Date.now() - started;
+
+const f = (v, digits = 1) => (typeof v === 'number' ? v.toFixed(digits) : String(v));
+console.log(`--- 护理周（${days} 天，${facts.length} 条事实，模拟 ${until} 分钟，用时 ${elapsed} ms）---`);
+console.log('天  时刻   睡  心率  平均压  血氧 核心温 皮肤温 血糖  肝糖原 膀胱  睡债  觉醒度');
+for (const row of rows) {
+  const day = Math.floor(row.minute / MINUTES_PER_DAY) + 1;
+  const clock = String(Math.floor((row.minute % MINUTES_PER_DAY) / 60)).padStart(2, '0') + ':' + String(row.minute % 60).padStart(2, '0');
+  console.log([
+    String(day).padStart(2), clock.padStart(6), row.asleep ? ' 睡 ' : ' 醒 ',
+    f(row.hr).padStart(5), f(row.map).padStart(7), f(row.spo2).padStart(5),
+    f(row.coreTemp, 2).padStart(6), f(row.skinTemp, 2).padStart(6),
+    f(row.glucose, 2).padStart(5), f(row.liverGlycogen, 1).padStart(6),
+    f(row.bladder, 0).padStart(5),
+    f(row.sleepDebt, 2).padStart(5), f(row.arousal, 3).padStart(6),
+  ].join('  '));
+}
+
+// 出没出事的判据。这些区间是宽的安全带，不是生理校准值：
+// 越过就说明这具身体在护理规程下撑不住，得回头看是哪条账漏了。
+const problems = [];
+const check = (name, ok, detail) => { if (!ok) problems.push(`${name}：${detail}`); };
+for (const row of rows) {
+  const where = `第 ${Math.floor(row.minute / MINUTES_PER_DAY) + 1} 天第 ${row.minute % MINUTES_PER_DAY} 分钟`;
+  for (const [key, value] of Object.entries(row)) {
+    check('读数不是有限数', typeof value !== 'number' || Number.isFinite(value), `${where} ${key}=${value}`);
+  }
+  check('核心温', row.coreTemp >= 35.5 && row.coreTemp <= 38.5, `${where} ${f(row.coreTemp, 2)} °C`);
+  check('心率', row.hr >= 40 && row.hr <= 110, `${where} ${f(row.hr)} bpm`);
+  check('平均动脉压', row.map >= 60 && row.map <= 120, `${where} ${f(row.map)} mmHg`);
+  check('血氧', row.spo2 >= 88, `${where} ${f(row.spo2)} %`);
+  check('血糖', row.glucose >= 3.5, `${where} ${f(row.glucose, 2)} g（按 1 g ↔ 1 mmol/L）`);
+  check('肝糖原不为负', row.liverGlycogen >= 0, `${where} ${f(row.liverGlycogen)} g`);
+  check('膀胱', row.bladder >= 0 && row.bladder <= 700, `${where} ${f(row.bladder, 0)} ml`);
+  check('睡眠债', row.sleepDebt >= 0 && row.sleepDebt <= 5, `${where} ${f(row.sleepDebt, 2)}`);
+}
+
+if (problems.length > 0) {
+  console.error(`\n出了问题 ${problems.length} 条：`);
+  for (const line of problems.slice(0, 20)) console.error(`  - ${line}`);
+  if (problems.length > 20) console.error(`  …还有 ${problems.length - 20} 条`);
+  process.exitCode = 1;
+} else {
+  console.log(`\n${days} 天没出事：核心温、心率、血压、血氧、血糖、膀胱、睡眠债都在安全带里。`);
+}

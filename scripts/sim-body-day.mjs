@@ -1063,8 +1063,34 @@ export function replaySyntheticBody(facts, until, sampleMinutes, checkpointMinut
   };
 }
 
-if (import.meta.main) runDayAcceptance();
+// 护理周探针：按护理规程喂事实，连跑多天，按采样分钟给关键读数。
+// 只回答「这具身体能不能不出事地过下去」，不产出发布、不参与白天那份验收。
+export function careWeekProbe(facts, until, sampleMinutes) {
+  const snap = initialSnapshot();
+  for (const f of facts) ingest(snap, f);
+  const wanted = new Set(sampleMinutes);
+  const rows = [];
+  settleTo(snap, until, { onMinute(s, minute) {
+    if (!wanted.has(minute)) return;
+    const r = s.body.readouts;
+    rows.push({
+      minute,
+      asleep: s.sleep.state === 'asleep',
+      sleepDebt: s.sleep.debt,
+      hr: r.hr, map: r.map, spo2: r.spo2,
+      coreTemp: r.coreTemp, skinTemp: r.skinTemp,
+      glucose: s.energy.circulation.glucosePool,
+      liverGlycogen: s.energy.reserve.liverGlycogen,
+      bladder: s.fluid.bladder.water,
+      hunger: s.body.gut.hunger,
+      voidUrge: r.perceivedVoidUrge,
+      arousal: r.arousal, cortisol: r.cortisol,
+    });
+  } });
+  return rows;
+}
 
+if (import.meta.main) runDayAcceptance();
 function runDayAcceptance() {
 const [lightLactate, fullLactate] = [0.5, 2].map((intensity) => {
   const snap = initialSnapshot();
