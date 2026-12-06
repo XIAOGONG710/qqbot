@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 内分泌/生殖关键参数敏感性扫描：只扫描，不改默认参数、不改任何已存在文件。
-// 28 天合成周期（seed 0，无外部供血输入），6 个关键参数 × 7 个倍率点（0.5–2.0×）。
+// 28 天合成周期（seed 0，供血用显式 0 的合成夹具；真实缺供血时为 unknown/null），
+// 6 个关键参数 × 7 个倍率点（0.5–2.0×）。
 // 扫描实现自带对齐校验：默认参数下 7 项输出须逐项等于 sim-body-reproductive.mjs 的读数，
 // 否则直接报错，避免扫描用的副本与原模型悄悄漂移。
 // 默认参数对象 P 只在开头快照、结尾核对，全程不写回。
@@ -55,6 +56,7 @@ const r1 = (x) => +x.toFixed(1);
 const r2 = (x) => +x.toFixed(2);
 
 // 痛经链：经血 PGF2a → 收缩 → 缺血 → 疼痛，0–100 截断；非月经期 pgf2a=0。
+// flow 缺省按 0 供血扫描，这是显式 0 的合成夹具，不是真实缺供血的 null。
 function painAtDay(d, p, flow = null) {
   const pgf2a = d <= 5 ? p.G_PEAK * gauss(d, 2, 1.5) : 0;
   const contraction = p.K_C * pgf2a;
@@ -91,6 +93,7 @@ function simulate(p) {
 }
 
 // 用原脚本逐日推进取参考读数，证明扫描副本没有跑偏。
+// 供血传显式 0 的合成夹具：扫描需要数值基线，真实缺供血时原脚本返回 null/unknown。
 function referenceOutputs() {
   const T0 = Date.UTC(2026, 11, 1);
   const out = {
@@ -99,7 +102,7 @@ function referenceOutputs() {
   };
   let s = initial(SEED, T0);
   for (let i = 0; i < CYCLE; i++) {
-    s = advance(s, T0 + i * REPRO_P.DAY_MS);
+    s = advance(s, T0 + i * REPRO_P.DAY_MS, { genital_blood_flow: 0 });
     out.estrogenPeak = Math.max(out.estrogenPeak, s.estrogenPhase);
     out.progesteronePeak = Math.max(out.progesteronePeak, s.progesteronePhase);
     out.bbtRise = Math.max(out.bbtRise, s.bbtShift);
@@ -260,7 +263,7 @@ if (JSON_MODE) {
     },
   }, null, 2) + '\n');
 } else {
-  console.log('内分泌/生殖关键参数敏感性扫描（28 天，seed 0，无外部供血输入）');
+  console.log('内分泌/生殖关键参数敏感性扫描（28 天，seed 0，供血显式 0 合成夹具）');
   console.log(`基线：雌激素峰 ${fmt(baselineOutputs.estrogenPeak, 1)} pg/mL、孕酮峰 ${fmt(baselineOutputs.progesteronePeak, 2)} ng/mL、` +
     `升温 +${fmt(baselineOutputs.bbtRise, 2)} °C、痛经 d1 ${fmt(baselineOutputs.painD1, 1)} / d2 ${fmt(baselineOutputs.painD2, 1)} / d10 ${fmt(baselineOutputs.painD10, 1)}、` +
     `d2@供血70 ${fmt(baselineOutputs.painD2Flow70, 1)}`);

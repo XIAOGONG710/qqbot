@@ -62,7 +62,7 @@ const REST_OTHER = REST_CO - P.BRAIN_FLOW0 - P.HEART_PCT * REST_CO - P.MUSCLE_RE
 // 【实测口径】这是肾血流量 RBF（≈1000–1200 mL/min，Anaesth Intensive Care Med 2024 综述，
 // https://www.sciencedirect.com/science/article/abs/pii/S147202992400047X；Feher《Quantitative Human
 // Physiology》2e 亦作 >1 L/min），不是肾血浆流量 RPF（600–650 mL/min，PAH 清除率口径）。
-// 1087 对 RBF 是 0.9–1.1×；若被当作 RPF 用会高约 1.7 倍。下游要 RPF 必须先除以 (1−Hct)，
+// 1087 对 RBF 是 0.9–1.1×；若被当作 RPF 用会高约 1.7 倍。用 RPF = RBF × (1−Hct) 换算（Hct = 0.43 时约为 619.6 mL/min），
 // 不得把这个数直接当血浆流量使用。详见 docs/handoff/2026-12-06-proxy-measurements.md §4。
 const RENAL_FLOW0 = REST_OTHER * P.RENAL_OTHER_SHARE; // ≈1087 mL/min（RBF，非 RPF）
 const DURATION = 100, STAND_AT = 21, WALK_END = 70, SIT_AT = 71;

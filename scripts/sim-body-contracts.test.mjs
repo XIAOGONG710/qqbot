@@ -349,3 +349,99 @@ test('overlapping confirmed rest windows count their union without multiplying s
   assert.equal(union.samples.at(-1).awakeRest.confirmedSeconds,170);
   assert.throws(() => scenario([restStart,{...restEnd,at:1}],[3]), /at or before/);
 });
+
+// ---- 局部感染入口：先写反例，旧实现（validateFact 剥掉 path）必须失败 ----
+const illness = (id, onset, path) => fact(id, '生病', 1, { onset, ...(path && { path }) });
+
+test('a local illness keeps course healthy but publishes lymph from the existing immune state', () => {
+  const systemic = scenario([illness('sys', 0.9)], [2, 180]).samples;
+  const explicit = scenario([illness('exp', 0.9, 'systemic')], [2, 180]).samples;
+  const local = scenario([illness('loc', 0.9, 'local')], [2, 180]).samples;
+  assert.deepEqual(explicit, systemic, 'explicit systemic normalizes to the old fact');
+  assert.deepEqual(Object.keys(systemic.at(-1).systems.免疫), ['course'], 'old default snapshot is unchanged');
+  assert.equal(local.at(-1).systems.免疫.course, 0, 'local illness must not drive systemic course');
+  assert.deepEqual(Object.keys(local.at(-1).systems.免疫).sort(), ['course','lymphFlow','lymphNodeSwelling']);
+  assert.ok(local.at(-1).systems.免疫.lymphFlow > 1, 'local lymph flow rises above rest');
+  assert.ok(local.at(-1).systems.免疫.lymphNodeSwelling > 0, 'local node swelling rises above rest');
+  assert.ok(systemic.at(-1).systems.免疫.course > 0.7, 'systemic illness still drives course');
+  assert.ok(local.at(-1).systems.消化.hunger > systemic.at(-1).systems.消化.hunger,
+    'local illness leaves appetite alone');
+});
+
+test('illness path validates locally, dedups by id and conflicts when the path changes', () => {
+  const local = illness('same', 0.9, 'local');
+  assert.deepEqual(scenario([local, local], [2, 180]), scenario([local], [2, 180]));
+  assert.throws(() => scenario([illness('bad', 0.9, 'bogus')], [2]), /path/);
+  assert.throws(() => scenario([fact('bad', '生病', 1, { onset: 0.9, path: null })], [2]), /path/);
+  assert.throws(() => scenario([local, illness('same', 0.9)], [2]), /同 ID 冲突/);
+  assert.deepEqual(scenario([illness('n', 0.9)], [2, 180]), scenario([illness('n', 0.9, 'systemic')], [2, 180]));
+});
+
+test('simultaneous illness facts order only when the same slot competes', () => {
+  const localStrong = illness('l', 0.9, 'local');
+  const systemicStrong = illness('s', 0.7);
+  const bothPositive = scenario([localStrong, systemicStrong], [2, 3]);
+  assert.deepEqual(scenario([systemicStrong, localStrong], [2, 3]), bothPositive,
+    'two positive slots commute without an antigen');
+  const localWeak = illness('l2', 0.4, 'local');
+  assert.throws(() => scenario([localStrong, localWeak], [2, 3]), /sourceOrder/);
+  const sameBranch = [{ ...localStrong, sourceOrder: 1 }, { ...localWeak, sourceOrder: 2 }];
+  assert.deepEqual(scenario(sameBranch.toReversed(), [2, 3]), scenario(sameBranch, [2, 3]));
+  const localZero = illness('l0', 0, 'local');
+  assert.throws(() => scenario([localZero, systemicStrong], [2, 3]), /sourceOrder/);
+  const crossBranch = [{ ...localZero, sourceOrder: 1 }, { ...systemicStrong, sourceOrder: 2 }];
+  assert.deepEqual(scenario(crossBranch.toReversed(), [2, 3]), scenario(crossBranch, [2, 3]));
+});
+
+test('a local illness survives journal correction and duplicate resends in separate processes', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'synthetic-local-illness-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = name => join(dir, name);
+  const write = (name, value) => writeFileSync(path(name), JSON.stringify(value));
+  const cli = fileURLToPath(new URL('./sim-body-scenario.mjs', import.meta.url));
+  const run = (command, ...paths) => spawnSync(process.execPath, [cli, command, ...paths.map(path)], { encoding: 'utf8' });
+  const read = (command, ...paths) => {
+    const r = run(command, ...paths);
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const localIll = fact('local-ill', '生病', 2, { second: 10, onset: 0.9, path: 'local' });
+  const lateLocal = fact('late-local', '生病', 2, { second: 20, onset: 0.6, path: 'local' });
+  const minutes = [2, 3, 5, 40];
+  const expected = scenario([localIll, lateLocal], minutes).samples;
+  assert.equal(expected.at(-1).systems.免疫.course, 0);
+  assert.ok(expected.at(-1).systems.免疫.lymphFlow > 1);
+  write('in.json', { mode:'synthetic', untilMinute:40, sampleMinutes:minutes, facts:[localIll, localIll] });
+  const saved = read('--save', 'in.json', 'state-0.json');
+  assert.deepEqual(saved.samples, scenario([localIll], minutes).samples, 'resending the same local id dedups');
+  const bytes0 = readFileSync(path('state-0.json'), 'utf8');
+  write('late.json', { checkpointMinute:5, lateFacts:[lateLocal, lateLocal] });
+  const deferred = read('--correct', 'state-0.json', 'late.json', 'pending.json');
+  assert.equal(deferred.replay.status, 'needs_checkpoint');
+  assert.deepEqual(deferred.pendingFactIds, ['late-local']);
+  assert.deepEqual(deferred.samples, saved.samples);
+  write('retry.json', { checkpointMinute:0, lateFacts:[] });
+  const corrected = read('--correct', 'pending.json', 'retry.json', 'state-1.json');
+  assert.equal(corrected.replay.status, 'published');
+  assert.equal(corrected.version, 1);
+  assert.deepEqual(corrected.samples, expected, 'an earlier checkpoint matches the on-time sample');
+  assert.equal(readFileSync(path('state-0.json'), 'utf8'), bytes0, 'old publication bytes are untouched');
+  assert.deepEqual(read('--read', 'state-1.json').samples, corrected.samples);
+  write('again.json', { checkpointMinute:0, lateFacts:[lateLocal] });
+  const repeated = read('--correct', 'state-1.json', 'again.json', 'state-2.json');
+  assert.equal(repeated.replay.status, 'duplicate');
+  assert.equal(repeated.version, 1);
+  assert.deepEqual(repeated.samples, corrected.samples, 'a repeated new version never changes samples');
+});
+
+test('local lymph swelling stays observable after the confirmed local load ends', () => {
+  const start = fact('local-start', '生病', 2, { onset: 0.9, path: 'local' });
+  const clear = fact('local-clear', '生病', 30, { onset: 0, path: 'local' });
+  const [before, active, cleared, cooling] = scenario([start, clear], [1, 29, 31, 60]).samples
+    .map(row => row.systems.免疫);
+  assert.deepEqual(before, { course: 0 });
+  assert.ok(active.lymphNodeSwelling > 0);
+  assert.equal(cleared.lymphFlow, 1, 'without local load the modeled lymph flow returns to baseline');
+  assert.ok(cleared.lymphNodeSwelling > 0, 'node swelling has its own recovery time');
+  assert.ok(cooling.lymphNodeSwelling > 0 && cooling.lymphNodeSwelling < cleared.lymphNodeSwelling);
+});

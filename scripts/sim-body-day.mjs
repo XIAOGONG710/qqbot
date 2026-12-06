@@ -974,6 +974,9 @@ function bodySampler(sampleMinutes) {
   return { rows, onMinute(s, minute) {
     if (!wanted.has(minute)) return;
     const r = s.body.readouts;
+    // Keep the lymph response observable after the local load falls to zero.
+    const hasLocalIllness = s.facts.some(f =>
+      f.kind === K.ILL && f.path === 'local' && effectMinute(f) <= minute);
     rows.push({
       minute, asleep: s.sleep.state === 'asleep', sleepDebt: s.sleep.debt,
       movementDose: s.activity.minutes,
@@ -985,7 +988,11 @@ function bodySampler(sampleMinutes) {
         呼吸: { spo2: r.spo2, paCO2: r.paCO2 },
         消化: { hunger: s.body.gut.hunger },
         泌尿: { voidUrge: r.perceivedVoidUrge, bladderMl: s.fluid.bladder.water },
-        免疫: { course: r.immuneCourse },
+        免疫: { course: r.immuneCourse,
+          ...(hasLocalIllness && {
+            lymphFlow: s.body.immune.lymphFlow,
+            lymphNodeSwelling: s.body.immune.lymphNodeSwelling,
+          }) },
         运动: { exertion: r.exertionFeedback },
         生殖: { simulatedCycleDay: r.cycleDay, pain: r.dysmenorrheaPain },
       },
@@ -1385,18 +1392,38 @@ const [cycleOpen, cycleLinked] = cycleComparison;
 assert.ok(cycleLinked.body.sleepPhase.S > cycleOpen.body.sleepPhase.S);
 assert.ok(cycleLinked.body.readouts.coreTemp > cycleOpen.body.readouts.coreTemp);
 assert.deepEqual(cycleLinked.sleep, cycleOpen.sleep);
-// 缺 genital_blood_flow 输入的痛经估算（按 0 供血偏重）只作读数，不得驱动动作。
+// 显式 0 供血的合成夹具下痛经偏高（真实缺供血时为 unknown/null），只作读数，不得驱动动作。
 const painFixture = (connected) => {
   const snap = initialSnapshot();
   for (const f of FACTS) ingest(snap, f); // 含爬楼/走路，检验动作不被痛经改写
-  snap.body.reproductive = reproductiveAdvance(reproductiveInitial(0, 0), 86400000, {});
+  snap.body.reproductive = reproductiveAdvance(reproductiveInitial(0, 0), 86400000, { genital_blood_flow: 0 });
   settleTo(snap, 930, { connectCycle: connected });
   return snap;
 };
 const painOpen = painFixture(false), painLinked = painFixture(true);
-assert.ok(painLinked.body.reproductive.dysmenorrheaPain > 50, '缺供血时痛经估算确实偏高');
+assert.ok(painLinked.body.reproductive.dysmenorrheaPain > 50, '显式 0 供血时痛经估算确实偏高');
 assert.equal(painLinked.activity.minutes, painOpen.activity.minutes, '痛经估算不得驱动动作');
 assert.equal(painLinked.body.immune.staminaCap, painOpen.body.immune.staminaCap, '痛经估算不写免疫耐力上限');
+// 三态验收：缺供血时经期痛为 null，只作读数，不入动作/免疫等下游。
+const unknownPainFixture = () => {
+  const snap = initialSnapshot();
+  for (const f of FACTS) ingest(snap, f);
+  snap.body.reproductive = reproductiveAdvance(reproductiveInitial(0, 0), 86400000, {});
+  settleTo(snap, 930, { connectCycle: true });
+  return snap;
+};
+const unknownPain = unknownPainFixture();
+assert.equal(unknownPain.body.reproductive.dysmenorrheaPain, null, '缺供血时全天经期痛读数为 null');
+assert.equal(unknownPain.body.reproductive.perfusionNorm, null, '缺供血时灌注为 null');
+assert.equal(unknownPain.body.reproductive.ischemia, null, '缺供血时缺血为 null');
+assert.equal(unknownPain.body.readouts.dysmenorrheaPain, null, 'null 痛原样透出读数，不补 0');
+assert.equal(unknownPain.activity.minutes, painLinked.activity.minutes, 'null 痛不驱动动作');
+assert.equal(unknownPain.body.immune.staminaCap, painLinked.body.immune.staminaCap, 'null 痛不写免疫耐力上限');
+assert.equal(unknownPain.body.reproductive.cycleDay, painLinked.body.reproductive.cycleDay, 'null 痛不改变周期日');
+assert.equal(unknownPain.body.reproductive.gonadotropinDrive.lh, painLinked.body.reproductive.gonadotropinDrive.lh,
+  'null 痛不改变激素');
+console.log(`[三态] 缺供血：灌注/缺血/经期痛均为 null，动作量 ${unknownPain.activity.minutes.toFixed(1)} 与显式 0 供血相同；`
+  + `显式 0 → 痛 ${painLinked.body.reproductive.dysmenorrheaPain}/100`);
 console.log(`[周期下游] 核心温 ${cycleOpen.body.readouts.coreTemp.toFixed(3)} → ${cycleLinked.body.readouts.coreTemp.toFixed(3)} °C，`
   + `睡眠债 S 不接入 ${cycleOpen.body.sleepPhase.S.toFixed(5)} / 接入 ${cycleLinked.body.sleepPhase.S.toFixed(5)}；`
   + `痛经 ${painLinked.body.reproductive.dysmenorrheaPain}/100 时动作量 ${painLinked.activity.minutes.toFixed(1)} 与不接入相同。`);
@@ -1614,6 +1641,36 @@ assert.ok(baseSnap.morningResults[481].climbed > secondRestarted.morningResults[
 console.log(`[免疫下游] 核心温 ${illConnected.body.readouts.coreTemp.toFixed(2)} / ${illDisconnected.body.readouts.coreTemp.toFixed(2)}，活动剂量 ${illConnected.activity.minutes.toFixed(2)} / ${illDisconnected.activity.minutes.toFixed(2)}，饥饿 ${illConnected.body.gut.hunger.toFixed(2)} / ${illDisconnected.body.gut.hunger.toFixed(2)}。`);
 console.log('[测试11] 病程事实驱动免疫读数：通过');
 
+// ---- 局部感染对照：同输入、同活动，健康 / 局部 / 全身三组（只读内部状态） ----
+const illnessThreeWay = (route) => {
+  const snap = initialSnapshot();
+  for (const fact of [...FACTS, eveningStart, eveningStop]) ingest(snap, fact);
+  if (route !== 'healthy') {
+    ingest(snap, F(route === 'local' ? 'local-onset' : 'fever-onset', K.ILL, 1080,
+      { onset: 0.9, ...(route === 'local' && { path: 'local' }) }));
+  }
+  settleTo(snap, 1230);
+  return snap;
+};
+const healthyRoute = illnessThreeWay('healthy');
+const localRoute = illnessThreeWay('local');
+const systemicRoute = illnessThreeWay('systemic');
+assert.equal(localRoute.body.immune.course, 0, '局部感染不写 course');
+assert.ok(localRoute.body.immune.lymphFlow > healthyRoute.body.immune.lymphFlow, '局部感染抬高淋巴回流');
+assert.ok(localRoute.body.immune.lymphNodeSwelling > healthyRoute.body.immune.lymphNodeSwelling, '局部感染抬高淋巴结肿大');
+assert.ok(Math.abs(localRoute.body.readouts.coreTemp - healthyRoute.body.readouts.coreTemp) < 1e-9,
+  '局部期核心温与健康相同');
+assert.ok(Math.abs(localRoute.body.gut.hunger - healthyRoute.body.gut.hunger) < 1e-9,
+  '局部期食欲与健康相同');
+assert.equal(localRoute.body.immune.staminaCap, healthyRoute.body.immune.staminaCap, '局部期体力上限与健康相同');
+assert.equal(localRoute.activity.minutes, healthyRoute.activity.minutes, '局部期实际活动与健康相同');
+assert.ok(systemicRoute.body.immune.course > 0, '全身感染写入 course');
+assert.ok(systemicRoute.body.readouts.coreTemp > healthyRoute.body.readouts.coreTemp + 0.3, '全身感染确实改体温');
+assert.ok(systemicRoute.body.gut.hunger < healthyRoute.body.gut.hunger, '全身感染确实压食欲');
+assert.ok(systemicRoute.body.immune.staminaCap < healthyRoute.body.immune.staminaCap, '全身感染确实压体力上限');
+console.log(`[局部对照] 核心温 健康 ${healthyRoute.body.readouts.coreTemp.toFixed(2)} / 局部 ${localRoute.body.readouts.coreTemp.toFixed(2)} / 全身 ${systemicRoute.body.readouts.coreTemp.toFixed(2)}；饥饿 ${healthyRoute.body.gut.hunger.toFixed(2)} / ${localRoute.body.gut.hunger.toFixed(2)} / ${systemicRoute.body.gut.hunger.toFixed(2)}。`);
+console.log('[局部对照] 同输入下局部不动体温、食欲、体力，仅淋巴升高：通过');
+
 // ---- 测试 12：餐盐随消化吸收交接（胃肠盐下降、外部进项如实、肾账守恒） ----
 assert.equal(baseSnap.fluid.external.meal.salt, 5, '餐盐须如实记入外部进项');
 assert.ok(baseSnap.fluid.gi.salt < 5, `餐盐须从胃肠吸收：${baseSnap.fluid.gi.salt}`);
@@ -1648,12 +1705,12 @@ console.log('[测试14] 内分泌/神经接入全天（餐后胰岛素、夜间�
 const repro = baseSnap.body.reproductive;
 assert.equal(repro.cycleDay, 2, `全天跨两天，周期应到第 2 天：${repro.cycleDay}`);
 assert.equal(repro.phase, 'menstrual', '前两天都在月经期');
-assert.ok(repro.dysmenorrheaPain > 50, `经期第 2 天痛经应在 50 以上：${repro.dysmenorrheaPain}`);
+assert.equal(repro.dysmenorrheaPain, null, '全天缺供血时经期第 2 天痛经保持未知');
 assert.equal(baseSnap.body.readouts.dysmenorrheaPain, repro.dysmenorrheaPain, '读数与生殖状态一致');
 assert.ok(!('estrogen_level' in repro), '生殖不写雌激素真值');
 assert.ok(!('progesterone_level' in repro), '生殖不写孕酮真值');
 assert.equal(repro.flags.pendingSignals.length, 4, '四条暂挂信号都在');
-console.log('[测试15] 生殖系统按天进快照（周期第 2 天、痛经 >50、无激素真值、四条暂挂）：通过');
+console.log('[测试15] 生殖系统按天进快照（周期第 2 天、缺供血时痛经未知、无激素真值、四条暂挂）：通过');
 
 // ---- 测试 16（新增）：长期适应按已完成剂量一次结算，次日能力独立限幅 ----
 // 纯合成开/关对照：同一份事实、同一低储备（长时能力弱）初始态，只切 connectAdaptation。
@@ -1701,7 +1758,7 @@ console.log(`  睡眠：确认入睡 t=${at(DAY1, '23:00')} → 消息不改状�
 const ro = baseSnap.body.readouts;
 console.log(`  身体读数：心率 ${ro.hr.toFixed(1)} bpm，平均动脉压 ${ro.map.toFixed(1)} mmHg，血氧 ${ro.spo2.toFixed(1)}%，核心温 ${ro.coreTemp.toFixed(2)} °C，睡眠债 ${ro.sleepDebt.toFixed(4)}，免疫病程 ${ro.immuneCourse}，适应 ${ro.adaptation.toFixed(4)}`);
 console.log(`  静脉血气：PvO2 ${ro.venousPo2.toFixed(1)} mmHg，SvO2 ${ro.venousSo2.toFixed(1)}%`);
-console.log(`  生殖读数：周期第 ${ro.cycleDay} 天（${ro.cyclePhase}），痛经 ${ro.dysmenorrheaPain.toFixed(1)}/100，血清素下落 ${ro.serotoninDip.toFixed(2)}，体温偏移 +${ro.bbtShift.toFixed(2)} °C`);
+console.log(`  生殖读数：周期第 ${ro.cycleDay} 天（${ro.cyclePhase}），痛经 ${ro.dysmenorrheaPain === null ? '未知' : ro.dysmenorrheaPain.toFixed(1) + '/100'}，血清素下落 ${ro.serotoninDip.toFixed(2)}，体温偏移 +${ro.bbtShift.toFixed(2)} °C`);
 console.log(`  内分泌/神经读数：胰岛素 ${ro.insulin.toFixed(1)} mU/L，皮质醇 ${ro.cortisol.toFixed(1)} nmol/L，觉醒度 ${ro.arousal.toFixed(3)}，神经睡眠债 ${ro.sleepDebtNeural.toFixed(4)}（合成量）`);
 console.log(`  神经五读数(全精度)：arousal=${ro.arousal} sleepDebtNeural=${ro.sleepDebtNeural} perceivedThirst=${ro.perceivedThirst} perceivedVoidUrge=${ro.perceivedVoidUrge} perceivedHunger=${ro.perceivedHunger}`);
 console.log(`  神经五读数采样：${[...erAt].map(([t, r]) => `t=${t} a=${r.arousal} d=${r.sleepDebtNeural} th=${r.perceivedThirst} vo=${r.perceivedVoidUrge} hu=${r.perceivedHunger}`).join(' | ')}`);
@@ -1719,7 +1776,7 @@ const nineSystemReadouts = {
   泌尿: [baseSnap.fluid.bladder.water, baseSnap.body.readouts.perceivedVoidUrge],
   免疫: [baseSnap.body.readouts.immuneCourse, baseSnap.body.readouts.cytokineAppetiteSuppress],
   运动: [baseSnap.body.readouts.exertionFeedback, baseSnap.activity.minutes],
-  生殖: [baseSnap.body.readouts.cycleDay, baseSnap.body.readouts.dysmenorrheaPain],
+  生殖: [baseSnap.body.readouts.cycleDay, baseSnap.body.readouts.bbtShift],
 };
 for (const [system, values] of Object.entries(nineSystemReadouts)) {
   assert.ok(values.every(Number.isFinite), system + ' 的代表读数已填写');

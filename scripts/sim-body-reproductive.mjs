@@ -2,7 +2,9 @@
 // 合成生殖系统：28 天四段相位、LH 峰判定排卵、20% 不升温、PGF2a→收缩→缺血的痛经链。
 // 状态与公式按 docs/ai拟人化/身体框架/生殖系统/02-运作规格.md；激素真值归内分泌，本系统只推对照值。
 // N9（用户 2026-12-05 解冻）：四条信号改为「外部输入优先、内建曲线兜底」的输入接口；
-// 接口清单仍保留在 flags.pendingSignals，并用 source=external/builtin 标明当前是哪一路在驱动。
+// 接口清单仍保留在 flags.pendingSignals，并用 source=external/builtin/unknown 标明当前是哪一路在驱动。
+// N11（用户 2026-12-06）：供血缺源不再冒充 0；灌注/缺血与经期痛经记 null（unknown），
+// 显式 0 与正数仍按原公式算，非经期痛仍为 0。周期、激素与动作等下游不变。
 // 公开结构依据：
 //  - GnRH 脉冲频率与 LH/FSH：Thompson & Kaiser, Mol Cell Endocrinol 2014;385:28-35,
 //    DOI 10.1016/j.mce.2013.09.012（高频偏 LH、低频偏 FSH）；Marshall et al. 2001,
@@ -59,7 +61,7 @@ export const P = {
 export const PENDING = [
   { name: 'gnrh_pulse', from: '神经', reason: '下丘脑 GnRH 脉冲：外部频率或内建相位曲线' },
   { name: 'gonadotropin_level', from: '内分泌', reason: 'FSH/LH 驱动：外部增益或内建曲线' },
-  { name: 'genital_blood_flow', from: '循环', reason: '生殖器官供血：外部读数或缺输入按 0 供血' },
+  { name: 'genital_blood_flow', from: '循环', reason: '生殖器官供血：外部读数或缺源标 unknown' },
   { name: 'ovarian_hormone_feedback', from: '内分泌', reason: '性激素负反馈：外部抑制或内建按 0 自检' },
 ];
 
@@ -128,7 +130,8 @@ export function initial(seed = 0, cycleStart = 0) {
     progesteronePhase: 0,
     bbtShift: 0,
     pgf2a: 0,
-    dysmenorrheaPain: 0,
+    // 初始落在经期且无供血读数：痛经未知（null），非经期仍为 0
+    dysmenorrheaPain: null,
     serotoninDip: 0,
     sleepQualityPenalty: 0,
     // N9：四条输入接口的当前来源与中间量（默认全是内建曲线，保持原行为）
@@ -137,13 +140,14 @@ export function initial(seed = 0, cycleStart = 0) {
       effectivePerDay: P.PULSE_MENSTRUAL, ovarianSuppression: 0, lhGain: 1, fshGain: 1,
     },
     gonadotropinInput: { fsh: 1, lh: 1 },
-    perfusionNorm: 0,
-    ischemia: 0,
+    perfusionNorm: null,
+    ischemia: null,
     flags: { anomalies: [], pendingSignals: PENDING.map((p) => ({ ...p })) },
   };
 }
 
-// 单步：把状态推到 now。四路输入缺省时用内置曲线兜底自检，接口仍在 pendingSignals 并标 source=builtin。
+// 单步：把状态推到 now。四路输入缺省时用内置曲线兜底自检，接口仍在 pendingSignals 并标 source=builtin；
+// 唯独供血缺源标 unknown，灌注/缺血与经期痛经记 null，不冒充 0 供血。
 export function advance(s, now, inputs = {}) {
   if (now <= s.lastAdvance) return s;
 
@@ -157,7 +161,7 @@ export function advance(s, now, inputs = {}) {
   const sameCycle = cycleIndex === s.cycleIndex;
 
   // N9：四条输入接口统一在这里解析。接口清单仍在 pendingSignals（冻结护栏按名字校验），
-  // 用 source 区分外部驱动还是内建兜底；缺输入一律退回内建曲线，不冒充真输入。
+  // 用 source 区分外部驱动、内建兜底与供血缺源（unknown）；不冒充真输入。
   const pulseIn = finiteOrNull(inputs.gnrh_pulse, 'gnrh_pulse');
   const flowIn = finiteOrNull(inputs.genital_blood_flow, 'genital_blood_flow');
   const feedbackIn = finiteOrNull(inputs.ovarian_hormone_feedback, 'ovarian_hormone_feedback');
@@ -165,14 +169,15 @@ export function advance(s, now, inputs = {}) {
   const driveIn = inputs.gonadotropin_level == null ? null : gonadotropinDriveOf(inputs.gonadotropin_level);
 
   const pending = PENDING.map((p) => ({ ...p }));
-  const mark = (name, driven, drivenReason, builtinReason) => {
+  const mark = (name, driven, drivenReason, missingReason, missingSource = 'builtin') => {
     const p = pending.find((x) => x.name === name);
-    p.source = driven ? 'external' : 'builtin';
-    p.reason = driven ? drivenReason : builtinReason;
+    p.source = driven ? 'external' : missingSource;
+    p.reason = driven ? drivenReason : missingReason;
   };
   mark('gnrh_pulse', pulseIn != null, '外部脉冲频率已驱动', '缺输入：退回内建相位曲线自检');
   mark('gonadotropin_level', driveIn != null, '外部促性腺激素驱动已驱动', '缺输入：用内建曲线自检，不冒充真输入');
-  mark('genital_blood_flow', flowIn != null, '外部供血读数已驱动', '缺输入：按 0 供血处理（缺血偏重）');
+  mark('genital_blood_flow', flowIn != null, '外部供血读数已驱动',
+    '缺供血读数：灌注/缺血/经期痛经为未知（null），不冒充 0 供血', 'unknown');
   mark('ovarian_hormone_feedback', feedbackIn != null, '外部性激素反馈已驱动', '缺输入：负反馈按 0 自检，脉冲相位仍走内建曲线');
 
   const builtinPulse = builtinGnrhPulse(phase);
@@ -197,18 +202,23 @@ export function advance(s, now, inputs = {}) {
 
   const pgf2a = phase === 'menstrual' ? P.G_PEAK * gauss(d, 2, 1.5) : 0;
   const contraction = P.K_C * pgf2a;
-  // 供血由循环侧读数或显式输入驱动；缺输入仍按 0 供血，缺血偏重的基线不变。
-  const perfusionNorm = flowIn != null ? flowIn / P.RESTING_FLOW : 0;
-  const ischemia = Math.max(0, contraction - perfusionNorm);
-  const rawPain = 100 * P.K_P * ischemia;
-  const pain = clamp(rawPain, 0, 100);
+  // 供血由循环侧读数或显式输入驱动。缺源记 unknown：灌注/缺血为 null，经期痛为 null；
+  // 显式 0 与正数都按原公式算（ perfusion = flow / resting_flow，ischemia = max(0, contraction − perfusion)）。
+  // 非经期即便缺源也不痛，痛经仍为 0；上游 PGF2α 与收缩不改写。
+  const supplyKnown = flowIn != null;
+  const perfusionNorm = supplyKnown ? flowIn / P.RESTING_FLOW : null;
+  const ischemia = supplyKnown ? Math.max(0, contraction - perfusionNorm) : null;
+  const rawPain = supplyKnown ? 100 * P.K_P * ischemia : null;
+  const pain = rawPain == null
+    ? (phase === 'menstrual' ? null : 0)
+    : clamp(rawPain, 0, 100);
 
   const lutealProgress = phase === 'luteal' ? clamp((d - 14) / (s.cycleLength - 14), 0, 1) : 0;
   const serotoninDip = P.S_SEROTONIN * lutealProgress;
   const sleepQualityPenalty = P.Q_SLEEP * lutealProgress;
 
   const anomalies = [];
-  if (rawPain > 100) anomalies.push({ kind: '疼痛越界', detail: `raw ${rawPain.toFixed(2)} 截断到 100` });
+  if (rawPain != null && rawPain > 100) anomalies.push({ kind: '疼痛越界', detail: `raw ${rawPain.toFixed(2)} 截断到 100` });
   if (wantShift > 0.7) anomalies.push({ kind: '升温越界', detail: `raw ${wantShift.toFixed(2)} 截断到 0.7` });
   if (offDays > 3) anomalies.push({ kind: '时间跳变', detail: `离线 ${offDays} 天，按天续上周期` });
   if (!rawOvulation && d === 14 && s.cycleLength === P.CYCLE_DEFAULT) anomalies.push({ kind: '排卵峰未确认', detail: `d=14 LH=${lh.toFixed(1)} 未过阈值` });
@@ -226,7 +236,7 @@ export function advance(s, now, inputs = {}) {
     bbtShift: +bbtShift.toFixed(2),
     pgf2a: +pgf2a.toFixed(2),
     contraction: +contraction.toFixed(2),
-    dysmenorrheaPain: +pain.toFixed(1),
+    dysmenorrheaPain: pain == null ? null : +pain.toFixed(1),
     serotoninDip: +serotoninDip.toFixed(2),
     sleepQualityPenalty: +sleepQualityPenalty.toFixed(2),
     gnrhDrive: {
@@ -238,8 +248,8 @@ export function advance(s, now, inputs = {}) {
       fshGain: +fshPulseGain.toFixed(4),
     },
     gonadotropinInput: { fsh: drive.fsh, lh: drive.lh },
-    perfusionNorm: +perfusionNorm.toFixed(4),
-    ischemia: +ischemia.toFixed(4),
+    perfusionNorm: supplyKnown ? +perfusionNorm.toFixed(4) : null,
+    ischemia: supplyKnown ? +ischemia.toFixed(4) : null,
     flags: { ...s.flags, anomalies: [...s.flags.anomalies, ...anomalies], pendingSignals: pending },
   };
 }
@@ -269,6 +279,8 @@ export function simulateMeta() {
 if (import.meta.main) {
   const DAY = P.DAY_MS;
   const T0 = Date.UTC(2026, 11, 1);
+  // 日志安全格式化：未知（null）按原文打印，不调用 toFixed。
+  const f = (v, digits = 1) => Number.isFinite(v) ? v.toFixed(digits) : String(v);
   const run = (seed = 0, from = 0, to = 28, inputs = {}) => {
     let s = initial(seed, T0);
     for (let i = from; i <= to; i++) s = advance(s, T0 + i * DAY, inputs);
@@ -310,8 +322,9 @@ if (import.meta.main) {
   console.log(`体温：升温周期 d16 +${bbt.bbtShift} °C；不升温周期 d16 +${noBbt.bbtShift} °C，排卵仍确认`);
 
   // 4. 痛经因果链：第 1–2 天 PGF2a 高 → 收缩高 → 缺血 → 疼痛 > 50；非经期 0；供血降疼痛升
-  const d1 = run(0, 0, 0);
-  const d2 = run(0, 0, 1);
+  // 此处要数值读数，用显式 0 供血的合成夹具（真实缺供血时为 unknown/null，见第 8 组）。
+  const d1 = run(0, 0, 0, { genital_blood_flow: 0 });
+  const d2 = run(0, 0, 1, { genital_blood_flow: 0 });
   const d10 = run(0, 0, 9);
   assert.ok(d1.pgf2a > 0 && d1.dysmenorrheaPain > 50, `d1 疼痛 ${d1.dysmenorrheaPain} > 50`);
   assert.ok(d2.pgf2a > d1.pgf2a && d2.dysmenorrheaPain >= d1.dysmenorrheaPain, 'd2 峰值更高');
@@ -319,7 +332,7 @@ if (import.meta.main) {
   assert.equal(d10.dysmenorrheaPain, 0, '非月经期疼痛归零');
   const lowFlow = run(0, 0, 1, { genital_blood_flow: 70 });
   assert.ok(lowFlow.dysmenorrheaPain < d2.dysmenorrheaPain, '供血越高缺血越轻，疼痛越低');
-  console.log(`痛经：d1 ${d1.dysmenorrheaPain}、d2 ${d2.dysmenorrheaPain}（0–100），d10 归零；供血 70 时 d2 降到 ${lowFlow.dysmenorrheaPain}`);
+  console.log(`痛经：d1 ${f(d1.dysmenorrheaPain)}、d2 ${f(d2.dysmenorrheaPain)}（0–100），d10 归零；供血 70 时 d2 降到 ${f(lowFlow.dysmenorrheaPain)}`);
 
   // 5. 黄体期调制：第 21 天血清素下落与睡眠惩罚都 > 0，卵泡期没有
   const luteal = run(0, 0, 21);
@@ -353,20 +366,21 @@ if (import.meta.main) {
   const fbHigh = at(7, { gnrh_pulse: 16, ovarian_hormone_feedback: 1 });
   assert.ok(fbHigh.gnrhDrive.effectivePerDay < fbLow.gnrhDrive.effectivePerDay, '负反馈使有效脉冲频率下降');
   assert.ok(fbHigh.gonadotropinDrive.lh < fbLow.gonadotropinDrive.lh, '负反馈使 LH 下降');
-  // [3] 供血升高 → 缺血减轻 → 疼痛下降；上游 PGF2α 与收缩不被改写
-  const noFlow = at(1);
+  // [3] 供血升高 → 缺血减轻 → 疼痛下降；上游 PGF2α 与收缩不被改写。
+  // 基线用显式 0 供血的合成夹具取数值（真实缺供血时是 null，见第 8 组）。
+  const noFlow = at(1, { genital_blood_flow: 0 });
   const withFlow = at(1, { genital_blood_flow: 80 });
   assert.ok(withFlow.perfusionNorm > noFlow.perfusionNorm, '供血读数进入灌注归一');
   assert.ok(withFlow.ischemia < noFlow.ischemia, '供血升高使缺血减轻');
   assert.ok(withFlow.dysmenorrheaPain < noFlow.dysmenorrheaPain, '缺血减轻使疼痛下降');
   assert.equal(withFlow.pgf2a, noFlow.pgf2a, '供血不得改写 PGF2α 上游');
   assert.equal(withFlow.contraction, noFlow.contraction, '供血不得改写收缩强度');
-  // [4] 缺输入退回内建曲线并标 builtin；四路都有输入时标 external；接口清单不丢
+  // [4] 缺输入退回内建曲线并标 builtin（供血缺源标 unknown）；四路都有输入时标 external；接口清单不丢
   const builtin = at(21);
   assert.equal(builtin.gnrhDrive.perDay, builtinGnrhPulse('luteal'), '缺输入时脉冲走内建黄体期曲线');
   assert.equal(builtin.gnrhDrive.ovarianSuppression, 0, '缺输入时负反馈按 0 自检');
   assert.deepEqual(builtin.flags.pendingSignals.map((p) => p.source),
-    Array(4).fill('builtin'), '缺输入四条都标内建兜底');
+    ['builtin', 'builtin', 'unknown', 'builtin'], '缺输入三条标内建兜底、供血标 unknown');
   assert.deepEqual(builtin.flags.pendingSignals.map((p) => p.name),
     ['gnrh_pulse', 'gonadotropin_level', 'genital_blood_flow', 'ovarian_hormone_feedback'], '四条接口清单不丢');
   const driven = at(21, {
@@ -378,16 +392,48 @@ if (import.meta.main) {
   assert.ok(builtinGnrhPulse('follicular') > builtinGnrhPulse('luteal'), '卵泡期脉冲快于黄体期');
   assert.equal(builtin.gonadotropinDrive.lh, 5, '默认黄体期 LH 仍取内建曲线值');
   assert.ok(builtin.bbtShift > 0, '默认黄体期仍升温');
-  assert.equal(at(1).dysmenorrheaPain, 100, '默认 d2 痛经读数不变');
+  assert.equal(at(1).dysmenorrheaPain, null, '缺供血默认 d2 痛经为未知（null）');
   const explicitDefault = at(1, {
     gnrh_pulse: builtinGnrhPulse('menstrual'), gonadotropin_level: 1,
     genital_blood_flow: 0, ovarian_hormone_feedback: 0,
   });
-  assert.deepEqual(readouts(explicitDefault), readouts(noFlow), '显式喂入与内建同值的四路输入，对外读数逐字相同');
+  assert.deepEqual(readouts(explicitDefault), readouts(noFlow), '显式喂入与显式 0 供血夹具的对外读数逐字相同');
   console.log(`解冻接口：脉冲 ${slowPulse.gnrhDrive.perDay}→${fastPulse.gnrhDrive.perDay}/d 使 LH ${slowPulse.gonadotropinDrive.lh}→${fastPulse.gonadotropinDrive.lh}；`
     + `负反馈 1.0 使有效脉冲 ${fbLow.gnrhDrive.effectivePerDay}→${fbHigh.gnrhDrive.effectivePerDay}/d；`
-    + `供血 80 mL/min 使 d2 缺血 ${noFlow.ischemia}→${withFlow.ischemia}、疼痛 ${noFlow.dysmenorrheaPain}→${withFlow.dysmenorrheaPain}`);
-  console.log('N9 新增断言：脉冲↑→LH↑、负反馈→脉冲↓/LH↓、供血↑→缺血↓/痛↓、缺输入退回内建并标 builtin，共 19 条');
+    + `供血 80 mL/min 使 d2 缺血 ${f(noFlow.ischemia, 4)}→${f(withFlow.ischemia, 4)}、疼痛 ${f(noFlow.dysmenorrheaPain)}→${f(withFlow.dysmenorrheaPain)}`);
+  console.log('N9 新增断言：脉冲↑→LH↑、负反馈→脉冲↓/LH↓、供血↑→缺血↓/痛↓、缺输入退回内建（供血标 unknown），共 19 条');
 
-  console.log('生殖系统自检：7 组断言通过');
+  // 8. 三态：缺供血标 unknown（灌注/缺血/经期痛为 null）、显式 0 与正数都按原公式。
+  {
+    const missing = at(1); // 第 2 天，经期，无供血输入
+    assert.equal(missing.perfusionNorm, null, '缺供血时灌注归一为 null');
+    assert.equal(missing.ischemia, null, '缺供血时缺血为 null');
+    assert.equal(missing.dysmenorrheaPain, null, '经期缺供血时痛经为 null（未知）');
+    assert.equal(missing.flags.pendingSignals.find((p) => p.name === 'genital_blood_flow').source,
+      'unknown', '缺供血来源标 unknown');
+    assert.equal(at(8).dysmenorrheaPain, 0, '非经期缺供血时痛经仍为 0');
+    const zero = at(1, { genital_blood_flow: 0 });
+    assert.equal(zero.perfusionNorm, 0, '显式 0 供血灌注为 0');
+    assert.equal(zero.ischemia, +zero.contraction.toFixed(4), '显式 0 供血缺血等于收缩');
+    assert.equal(zero.dysmenorrheaPain, 100, '显式 0 供血按原公式痛经满刻度');
+    const positive = at(1, { genital_blood_flow: 70 });
+    assert.equal(positive.perfusionNorm, 1.4, '正数供血按静息 50 mL/min 归一');
+    assert.ok(positive.ischemia < zero.ischemia, '正数供血缺血更轻');
+    assert.ok(positive.dysmenorrheaPain < zero.dysmenorrheaPain, '正数供血痛经更低');
+    // 归因改为 unknown / null 不改变周期、激素和动作等下游。
+    assert.equal(missing.cycleDay, zero.cycleDay, '缺供血不改变周期日');
+    assert.equal(missing.phase, zero.phase, '缺供血不改变相位');
+    assert.equal(missing.gonadotropinDrive.lh, zero.gonadotropinDrive.lh, '缺供血不改变激素驱动');
+    assert.equal(missing.estrogenPhase, zero.estrogenPhase, '缺供血不改变雌激素');
+    assert.equal(missing.bbtShift, zero.bbtShift, '缺供血不改变体温');
+    assert.equal(missing.serotoninDip, zero.serotoninDip, '缺供血不改变黄体调制');
+    const init = initial(0, T0);
+    assert.equal(init.perfusionNorm, null, '初始灌注未知');
+    assert.equal(init.ischemia, null, '初始缺血未知');
+    assert.equal(init.dysmenorrheaPain, null, '初始经期痛未知');
+    console.log(`三态：缺供血 null/unknown（经期痛 null、非经期 0）；显式 0 → 痛 ${f(zero.dysmenorrheaPain)}；`
+      + `供血 70 → 灌注 ${f(positive.perfusionNorm, 2)}、缺血 ${f(positive.ischemia, 2)}、痛 ${f(positive.dysmenorrheaPain)}`);
+  }
+
+  console.log('生殖系统自检：8 组断言通过');
 }
