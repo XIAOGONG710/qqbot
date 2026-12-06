@@ -33,7 +33,7 @@ const at = (day, hhmm) => {
 // 多出来的碳水没有去处（没有糖转脂、也没有尿糖），只能堆在血池里。先按它吃得下的量喂。
 // 水量按实测补：入 1800 ml/天时细胞外液每天掉 1.4 升（平均压三天降 4、心率升 3.4），
 // 3200 ml/天仍掉 0.67 升，4200 ml/天又反过来涨（平均压七天升 3.3），所以配到 3900 ml/天。
-const FEED = { water: 400, carb: 17.5, protein: 15, fat: 25, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
+const FEED = { water: 400, carb: 13.75, protein: 15, fat: 35, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
 const FEED_TIMES = ['07:00', '11:00', '15:00', '19:00'];
 const FLUSH_ML = 50;
 const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液，每次 400 ml
