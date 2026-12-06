@@ -1204,7 +1204,9 @@ assert.ok(Math.abs(exportedC - baseSnap.liver.totals.bloodC - baseSnap.liver.tot
 assert.equal(baseSnap.liver.state.glucoseBloodC, 0, '已交接的入血份额不再留在肝模型');
 assert.equal(baseSnap.liver.state.glucoseStoreC, 0, '储存份额只进入唯一糖原池');
 const endBlood = GLU.B0 + glucoseTotals.mealIn + glucoseTotals.lactateIn + glucoseTotals.aminoIn
-  + glucoseTotals.storageOverflow + glucoseTotals.liverOut - glucoseTotals.storage - glucoseTotals.utilization
+  // 肌肉糖原分解回血是进项，肌肉摄糖是去处；两项都得算进血池闭合。
+  + glucoseTotals.storageOverflow + glucoseTotals.liverOut + (glucoseTotals.muscleUse ?? 0)
+  - glucoseTotals.storage - (glucoseTotals.musclePick ?? 0) - glucoseTotals.utilization
   // 转脂肪和尿糖这两条也是离开血池的量，等式少一项就闭不上。
   - (glucoseTotals.lipogenesis ?? 0) - (glucoseTotals.excretion ?? 0);
 const endGlycogen = GLU.G0 + glucoseTotals.storage + glucoseTotals.directStorage - glucoseTotals.liverOut;
@@ -1220,8 +1222,10 @@ assert.equal(fullResult.storageOverflow, 2);
 assert.equal(fullResult.directStorage, 0);
 assert.equal(fullResult.mealIn + fullResult.liverOut, 0);
 // 溢出进血那 2 g 之后，血池会越过转脂阈值先分走一点，所以去处要把两条出口一并算上。
+// 肌肉糖原进出也归血池：静息无分解，胰岛素若抬头会有一部分被肌肉取走。
 assert.equal(fullResult.glucosePool + fullResult.utilization
-  + fullResult.lipogenesis + fullResult.excretion, GLU.B0 + 2);
+  + fullResult.lipogenesis + fullResult.excretion
+  + fullResult.musclePick - fullResult.muscleUse, GLU.B0 + 2);
 console.log('[测试1] 真实逐分钟吸收、糖碳守恒、水量守恒：通过');
 
 // ---- 测试 2：早餐/饮水重复投递不额外计；同 ID 冲突拒绝 ----

@@ -1,4 +1,4 @@
-// 独立内分泌血糖/肝糖原反馈：循环拥有血葡萄糖池，内分泌只滞后输出胰岛素/胰高血糖素，储备只搬肝糖原。
+// 独立内分泌血糖/糖原反馈：循环拥有血葡萄糖池，内分泌只滞后输出胰岛素/胰高血糖素，储备搬肝糖原与肌肉糖原。
 // 复用 sim-body-digestion 已 export 的 run() 取每分钟吸收碳水；四路分账、每步守恒、不双扣、不接运行时。
 // TDD：断言先于实现写好。合同见 docs/ai拟人化/身体框架/能量储备/02-运作规格.md 第十节。
 // 肝乳酸/尿素氮/全身储备不在此脚本范围（后续任务）。
@@ -13,6 +13,10 @@ export const P = {
   B0: 5,            // g，血池初值【设计】量纲：浓度×血容量
   G0: 60,           // g，肝糖原起点，对齐规格第八节
   G_MAX: 100,       // g
+  M0: 300,          // g，肌肉糖原初值【设计】真人餐后主要缓冲池 300–400 g，取下限
+  M_MAX: 400,       // g，肌肉糖原上限
+  K_MPICK: 0.03,    // g/min 每 mU/L 胰岛素超出基线，肌肉从血池摄取的克数【设计】
+  K_MUSE: 0.1,      // g/min 每单位活动强度，肌肉糖原分解回血的克数；强度 1 时按此速率
   REST_USE: 0.05,   // g/min【设计】约 72 g/天，非临床值
   ACT_EXTRA: 2,     // 活动时利用倍数增量，只进 utilization
   INS_BASE: 10, GLU_BASE: 50, // mU/L、pg/mL，设计基线
@@ -48,8 +52,9 @@ for (let t = 1; t <= DURATION; t++) {
   const r = main.rows[t - 1];
   near(r.mealIn, digest.flows[t - 1].absorb.carb * CARB_TO_GLUCOSE, `t=${t} 餐糖逐分钟等于消化吸收碳水`);
   // 守恒把两条去处也算进来：转脂肪的和从尿里排的同样是「离开血池」，不能凭空消失。
-  near(r.glucosePool + r.liverGlycogen + r.cum.lipogenesis + r.cum.excretion,
-    P.B0 + P.G0 + r.cum.mealIn - r.cum.utilization, `t=${t} 血池+肝糖原守恒`);
+  // 第三个池子（肌肉糖原）也进总量：血↔肌只是转移，不凭空增减。
+  near(r.glucosePool + r.liverGlycogen + r.muscleGlycogen + r.cum.lipogenesis + r.cum.excretion,
+    P.B0 + P.G0 + P.M0 + r.cum.mealIn - r.cum.utilization, `t=${t} 血池+肝糖原+肌肉糖原守恒`);
   assert.ok(r.lipogenesis >= 0 && r.excretion >= 0, `t=${t} 两条去处不得为负`);
   assert.ok(r.lipogenesis + r.excretion <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
     `t=${t} 去处合计不得超过可用血糖`);
@@ -64,8 +69,9 @@ near(main.totals.mealIn, digest.state.absorbed.carb, '餐糖合计=消化累计�
 near(main.totals.mealIn,
   main.totals.utilization + main.totals.lipogenesis + main.totals.excretion
   + (main.state.circulation.glucosePool - P.B0)
-  + (main.state.reserve.liverGlycogen - P.G0),
-  '总餐糖进项=组织利用+转脂+尿糖+血池与肝糖原增量');
+  + (main.state.reserve.liverGlycogen - P.G0)
+  + (main.state.reserve.muscleGlycogen - P.M0),
+  '总餐糖进项=组织利用+转脂+尿糖+血池/肝糖原/肌肉糖原增量');
 assert.ok(main.rows.some((r) => r.storage > 0), '餐后应出现储存');
 console.log('[测试1] 真实流水逐分钟守恒、四路分账、无双扣：通过');
 
@@ -168,6 +174,7 @@ const range = (key) => {
 console.log('\n--- 真实运行（消化 → 血糖/肝糖原，%d min）---', DURATION);
 console.log(`  餐糖进项 ${main.totals.mealIn.toFixed(2)} g（=消化吸收碳水），肝净输出 ${main.totals.liverOut.toFixed(2)} g，储存 ${main.totals.storage.toFixed(2)} g，组织利用 ${main.totals.utilization.toFixed(2)} g`);
 console.log(`  血池 ${range('glucosePool')} g（初值 ${P.B0}），肝糖原 ${range('liverGlycogen')} g（初值 ${P.G0}，上限 ${P.G_MAX}）`);
+console.log(`  肌肉糖原 ${range('muscleGlycogen')} g（初值 ${P.M0}，上限 ${P.M_MAX}；肌肉摄取 ${main.totals.musclePick.toFixed(2)} g，活动分解 ${main.totals.muscleUse.toFixed(2)} g）`);
 console.log(`  胰岛素 ${range('insulin')} mU/L（基线 ${P.INS_BASE}），胰高血糖素 ${range('glucagon')} pg/mL（基线 ${P.GLU_BASE}）`);
 console.log(`  活动分钟 ${aw}..${ae - 1}：利用 ${(P.REST_USE * (1 + P.ACT_EXTRA)).toFixed(3)} vs 休息 ${P.REST_USE.toFixed(3)} g/min；活动累计利用 ${active.totals.utilization.toFixed(2)} > 休息 ${rest.totals.utilization.toFixed(2)} g`);
 console.log(`  断餐糖峰值 ${Math.max(...noMeal.rows.map((r) => r.glucosePool)).toFixed(2)} g < 主场 ${Math.max(...main.rows.map((r) => r.glucosePool)).toFixed(2)} g；断肝输出（空腹）肝糖原 ${noLiver.state.reserve.liverGlycogen.toFixed(2)} g（只进不出）`);
@@ -181,7 +188,10 @@ export function newState() {
   return {
     circulation: { glucosePool: P.B0 },   // 循环拥有血池
     endocrine: { insulin: P.INS_BASE, glucagon: P.GLU_BASE }, // 只输出控制
-    reserve: { liverGlycogen: P.G0 },     // 本模块唯一写者
+    reserve: {
+      liverGlycogen: P.G0,                // 肝糖原，本模块写者
+      muscleGlycogen: P.M0,               // 肌肉糖原，本模块第三池
+    },
   };
 }
 
@@ -189,7 +199,7 @@ export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, co
   assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
   const st = newState();
   const rows = [];
-  const totals = { mealIn: 0, liverOut: 0, storage: 0, utilization: 0 };
+  const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0 };
   for (let t = 1; t <= flows.length; t++) {
     const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals);
     rows.push(row);
@@ -201,6 +211,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const poolBefore = st.circulation.glucosePool;
   const glyBefore = st.reserve.liverGlycogen;
+  const mBefore = st.reserve.muscleGlycogen;
 
   // 餐糖进血：与肝输出分列，断开时置 0
   const mealIn = connectMeal ? flow.absorb.carb * CARB_TO_GLUCOSE : 0;
@@ -216,18 +227,23 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const insDrive = Math.max(0, insulin - P.INS_BASE);
   const gluDrive = Math.max(0, glucagon - P.GLU_BASE);
 
-  // 互补：同一步只允许储存或肝输出之一（防双扣）
+  // 互补：肝储存与肝输出同一步只留一个（防双扣）；肌肉不是肝，断肝时照常摄糖。
   let storage = 0;
+  let musclePick = 0;
   let liverOut = 0;
   if (insDrive > 0) {
     storage = Math.min(poolBefore, P.K_STORE * insDrive, P.G_MAX - glyBefore);
+    // 肌肉摄糖：先扣掉肝已取走的，再按胰岛素超出基线取，同时留出肌肉糖原剩余容量。
+    musclePick = Math.min(poolBefore - storage, P.K_MPICK * insDrive, P.M_MAX - mBefore);
   } else if (gluDrive > 0) {
     liverOut = Math.min(glyBefore, P.K_OUTPUT * gluDrive);
   }
   if (!connectLiver) liverOut = 0;
   storage = Math.max(0, storage);
+  musclePick = Math.max(0, musclePick);
   liverOut = Math.max(0, liverOut);
   assert.ok(storage <= poolBefore + 1e-9, `t=${t} 储存超出血糖池`);
+  assert.ok(storage + musclePick <= poolBefore + 1e-9, `t=${t} 肝与肌肉摄糖合计超出血糖池`);
   assert.ok(liverOut <= glyBefore + 1e-9, `t=${t} 肝输出超出肝糖原`);
   assert.ok(!(storage > 0 && liverOut > 0), `t=${t} 储存与肝输出双扣`);
 
@@ -239,8 +255,10 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const storageOverflow = toStorage - directStorage;
   const hepaticIn = lactateIn + aminoIn + storageOverflow;
 
+  // 肌肉糖原只在活动时分解，补进血池：肝产糖之外的另一个进项，静息时 activity=0 一点不动。
+  const mUse = Math.min(mBefore, P.K_MUSE * activity(t));
   // 活动只进组织实际利用；断肝/断餐都不动这一路
-  const available = poolBefore + mealIn + hepaticIn + liverOut - storage;
+  const available = poolBefore + mealIn + hepaticIn + liverOut + mUse - storage - musclePick;
   assert.ok(available >= -1e-9, `t=${t} 可用血糖为负`);
   const useRate = P.REST_USE * (1 + P.ACT_EXTRA * activity(t)) * DT;
   const utilization = Math.min(Math.max(available, 0), useRate);
@@ -254,17 +272,24 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
 
   const newPool = afterLipo - excretion;
   const newGly = glyBefore + storage + directStorage - liverOut;
+  const newM = mBefore + musclePick - mUse;
   assert.ok(newPool >= -1e-9, `t=${t} 血池为负`);
   assert.ok(newGly >= -1e-9 && newGly <= P.G_MAX + 1e-9, `t=${t} 肝糖原越界：${newGly}`);
-  near(newPool + newGly + lipogenesis + excretion,
-    poolBefore + glyBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
+  assert.ok(newM >= -1e-9 && newM <= P.M_MAX + 1e-9, `t=${t} 肌肉糖原越界：${newM}`);
+  // 血↔肌的摄取与分解都是内部转移：musclePick 和 mUse 在 available 与 newM 中一进一出相消。
+  near(newPool + newGly + newM + lipogenesis + excretion,
+    poolBefore + glyBefore + mBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
 
   st.circulation.glucosePool = newPool;
   st.reserve.liverGlycogen = newGly;
+  st.reserve.muscleGlycogen = newM;
   totals.mealIn += mealIn;
   totals.liverOut += liverOut;
   totals.storage += storage;
   totals.utilization += utilization;
+  // day 场景自带 totals 初值没有这两项，用 ?? 兼容，不改它的初始化。
+  totals.musclePick = (totals.musclePick ?? 0) + musclePick;
+  totals.muscleUse = (totals.muscleUse ?? 0) + mUse;
   totals.lipogenesis = (totals.lipogenesis ?? 0) + lipogenesis;
   totals.excretion = (totals.excretion ?? 0) + excretion;
 
@@ -276,8 +301,8 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   }
   const cum = { ...totals };
   return {
-    t, mealIn, liverOut, storage, utilization, lipogenesis, excretion, insulin, glucagon,
+    t, mealIn, liverOut, storage, musclePick, muscleUse: mUse, utilization, lipogenesis, excretion, insulin, glucagon,
     ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
-    poolBefore, glyBefore, glucosePool: newPool, liverGlycogen: newGly, cum,
+    poolBefore, glyBefore, mBefore, glucosePool: newPool, liverGlycogen: newGly, muscleGlycogen: newM, cum,
   };
 }
