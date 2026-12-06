@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { run as runDigestion } from './sim-body-digestion.mjs';
 import {
   applyEvent as renalApply, initial as renalInitial,
-  validate as renalValidate, START as RENAL_START, advanceRenin,
+  validate as renalValidate, START as RENAL_START, advanceRenin, cellVolumeRatio as renalCellVolume,
 } from './sim-body-renal-ledger.mjs';
 import {
   newState as glucoseNewState, advance as glucoseAdvance, P as GLU,
@@ -568,6 +568,10 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     sleepDebt: b.sleepPhase.S,
     immuneCourse: b.immune.course,
     adaptation: b.adaptation.adaptation, exertionFeedback,
+    // 细胞内外水：细胞体积比 1 = 正常，<1 皱缩（失水/高渗），>1 肿胀（低渗）。只出读数，暂不接下游。
+    cellVolume: snap.fluid ? renalCellVolume(snap.fluid) : null,
+    interstitialWater: snap.fluid?.interstitialWater ?? null,
+    intracellularWater: snap.fluid?.intracellularWater ?? null,
     ...localRead(b.sensory.local, t, { phase: rp.phase }),
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
@@ -1865,6 +1869,7 @@ console.log('\n--- 全天联合模拟（合成事实，非实盘、非生理校�
 console.log(`  结算 t=0..${END}（${DAY1} 00:00 → ${DAY2} 08:00） | 事实 ${baseSnap.facts.length} 条 | 投递序=${deliveryOrder.join('→')}`);
 console.log(`  早餐碳水 ${baseSnap.digestion.totalMeal.carb} g → 吸收 ${baseSnap.energy.totals.mealIn.toFixed(2)} g；饮水 ${baseSnap.fluid.external.drink.water} mL + 迟到 ${lateState.snapshot.fluid.external.drink.water - baseSnap.fluid.external.drink.water} mL`);
 console.log(`  血糖入账：餐糖 ${glucoseTotals.mealIn.toFixed(3)} g，乳酸 ${glucoseTotals.lactateIn.toFixed(3)} g，氨基酸 ${glucoseTotals.aminoIn.toFixed(3)} g，糖原释放 ${glucoseTotals.liverOut.toFixed(3)} g。`);
+console.log(`[细胞水] 全天末 细胞体积比 ${baseSnap.body.readouts.cellVolume.toFixed(4)}（1 为正常，<1 皱缩，>1 肿胀）`);
 console.log(`  新生糖直接存入肝糖原 ${glucoseTotals.directStorage.toFixed(3)} g，溢出入血 ${glucoseTotals.storageOverflow.toFixed(3)} g；满仓对照溢出 2 g 一次入血。`);
 console.log(`  肝肾：吸收氮 ${baseSnap.liver.totals.nIn.toFixed(3)} gN，组织保留 ${baseSnap.fluid.tissue.nitrogen.toFixed(3)} gN，新增尿素氮 ${baseSnap.liver.totals.precursorN.toFixed(3)} gN`);
 console.log(`  秒级回放：08:00:25 停、08:00:35 恢复，减少 ${baseSnap.morningResults[481].climbed - secondExpected.morningResults[481].climbed} 模拟级。`);

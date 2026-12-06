@@ -73,6 +73,16 @@ export const near = (a, b, msg) =>
     `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
   );
 
+// 细胞内外水分布（读数）：由血浆渗透压偏离 290 mOsm/kg 推，<1 皱缩、>1 肿胀。
+// 【设计】这是纯读数，不是池：真池在 scripts/sim-body-watersalt.mjs（interstitial/intracellular 两室），
+// 但 day 走的是本账，所以这里按渗透压给一个读数，不参与任何守恒。系数 2.5 是让 ±10 mOsm 落在 ±8.6%，
+// 与 watersalt 里高盐/纯水两组自测的同量级（0.914 / 1.034）不倒挂，不宣称临床标定。
+export const cellVolumeRatio = (s) => {
+  const concentration = s.available.water > 0 ? s.available.salt / s.available.water : 1;
+  const osm = 290 * concentration / (START.salt / START.water);
+  return clamp(1 + (290 - osm) / 290 * 2.5, 0.85, 1.15);
+};
+
 // ---- 状态与校验 ----
 
 export function initial() {
