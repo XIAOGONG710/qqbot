@@ -1082,9 +1082,11 @@ export function careWeekProbe(facts, until, sampleMinutes) {
       glucose: s.energy.circulation.glucosePool,
       liverGlycogen: s.energy.reserve.liverGlycogen,
       bladder: s.fluid.bladder.water,
+      availableWater: s.fluid.available.water,
       hunger: s.body.gut.hunger,
       voidUrge: r.perceivedVoidUrge,
       arousal: r.arousal, cortisol: r.cortisol,
+      renin: r.renin, aldosterone: r.aldosterone,
     });
   } });
   return rows;

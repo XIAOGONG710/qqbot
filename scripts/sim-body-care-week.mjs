@@ -28,14 +28,16 @@ const at = (day, hhmm) => {
   return Math.floor((Date.parse(`${day}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00+08:00`) - T0) / 60000);
 };
 
-// 每餐 250 ml：碳水压到 17.5 g（全天 70 g），脂肪 25 g、蛋白 15 g，约 355 kcal/餐、1420 kcal/天。
+// 每份 400 ml：碳水压到 17.5 g（全天 70 g），脂肪 25 g、蛋白 15 g。
 // 碳水不按「五成供能」给：这具身体的静息利用只有 0.05 g/min（约 72 g/天，规格里的设计值，只算葡萄糖），
 // 多出来的碳水没有去处（没有糖转脂、也没有尿糖），只能堆在血池里。先按它吃得下的量喂。
-const FEED = { water: 250, carb: 17.5, protein: 15, fat: 25, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
+// 水量按实测补：入 1800 ml/天时细胞外液每天掉 1.4 升（平均压三天降 4、心率升 3.4），
+// 3200 ml/天仍掉 0.67 升，4200 ml/天又反过来涨（平均压七天升 3.3），所以配到 3900 ml/天。
+const FEED = { water: 400, carb: 17.5, protein: 15, fat: 25, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
 const FEED_TIMES = ['07:00', '11:00', '15:00', '19:00'];
 const FLUSH_ML = 50;
-const MAINTAIN_TIMES = ['03:00', '22:00']; // 夜间维持液，每次 300 ml
-const MAINTAIN_ML = 300;
+const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液，每次 400 ml
+const MAINTAIN_ML = 350;
 const SLEEP_AT = '22:30';
 const WAKE_AT = '06:30';
 const PASSIVE_TIMES = ['09:00', '16:00'];
