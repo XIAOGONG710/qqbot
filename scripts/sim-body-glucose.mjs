@@ -30,10 +30,14 @@ export const P = {
   K_LIPO: 0.15,        // 每分钟转掉超出阈值的比例
   RENAL_THRESHOLD: 10, // g 血池，约 10 mmol/L：肾糖阈，超过才开始从尿里排【设计】
   K_RENAL: 0.02,       // 每分钟排掉超出阈值的比例
-  // 「血糖低了」这一头：胰岛素掉到基线以下时动员脂肪，甘油送肝造糖，游离脂肪酸暂只作读数。
+  // 「血糖低了」这一头：胰岛素掉到基线以下时动员脂肪，甘油送肝造糖，游离脂肪酸氧化给肝供能、余量只作读数。
   FAT0: 12000,         // g，脂肪储备初值【设计】按 60 kg、体脂 20% 取 12 kg
   K_LIPOLYSIS: 0.05,   // g/min 每单位「胰岛素低于基线的缺口」分解多少脂肪【设计】
   GLYCEROL_FRACTION: 0.1, // 脂肪分解释放出来的甘油占比，其余为游离脂肪酸【设计】
+  // 脂解出的 FFA 另一条出路：就地氧化给肝供能。真人静息氧化约 60–80 g 脂肪/天
+  // （550–730 kcal/天），取 0.05 g/min 这个量级；9 kcal/g 是脂肪的标准燃烧值。
+  FFA_OX_PER_MIN: 0.05, // g/min，静息脂肪氧化速率【设计】按 72 g/天量级
+  ENERGY_PER_G_FAT: 9,  // kcal/g，脂肪氧化供能（标准值）
   // 「血糖低了」的第二条路：肌肉分解释放氨基酸送肝糖异生。60 kg 成人每天糖异生耗氨基酸 40–60 g，
   // 所以日上限取 AMINO_PER_DAY=60 g；K_PROT 决定缺口多大才开始动员。
   K_PROT: 0.04,        // g/min 每 1 g「血糖低于基线的缺口」分解多少肌肉蛋白【设计】非临床速率
@@ -374,7 +378,8 @@ export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, co
   assert.ok(st.reserve.proteinStore >= 0 && st.reserve.proteinStore <= P.PROTEIN0, '初始蛋白储备须在 0~上限');
   const rows = [];
   const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0,
-    lipolysis: 0, ffaRelease: 0, glycerolIn: 0, proteolysis: 0, proteinMin: st.reserve.proteinStore, hypoMinutes: 0 };
+    lipolysis: 0, ffaRelease: 0, fatEnergy: 0, glycerolIn: 0, proteolysis: 0,
+    proteinMin: st.reserve.proteinStore, hypoMinutes: 0 };
   for (let t = 1; t <= flows.length; t++) {
     const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals, null, gluconeogenesisFactor);
     totals.proteinMin = Math.min(totals.proteinMin, st.reserve.proteinStore);
@@ -410,7 +415,12 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const insGap = Math.max(0, P.INS_BASE - insulin);
   const lipolysis = Math.min(fatBefore, P.K_LIPOLYSIS * insGap);
   const glycerolIn = lipolysis * P.GLYCEROL_FRACTION * gluconeogenesisFactor; // 甘油进肝的糖异生入口，最终进血池
-  const ffaRelease = lipolysis * (1 - P.GLYCEROL_FRACTION); // 只作读数，本单不参与利用计算
+  // 脂解出来的 FFA 有一部分就地氧化给肝供能：只用本次脂解的产出，不动脂肪池本金，
+  // 脂肪池的增减仍只由 lipogenesis / lipolysis 决定。每分钟给肝的能量 = 氧化克数 × 9 kcal/g。
+  const ffaOxidized = Math.min(lipolysis, P.FFA_OX_PER_MIN * DT);
+  const fatEnergyKcalPerMin = ffaOxidized * P.ENERGY_PER_G_FAT; // kcal/min，每分钟给肝的能量
+  // 原来整份 FFA 只作读数，现在扣掉被氧化的部分：余下的才是「未氧化、仅读出」的 FFA，不参与利用计算。
+  const ffaRelease = lipolysis - ffaOxidized;
 
   // 血糖掉到基线以下时，肌肉分解释放氨基酸，进肝的糖异生入口；每天封顶 AMINO_PER_DAY。
   // 蛋白现在进了账：第 3 个参数是本步开始时蛋白池里还剩多少，拆完就一滴也出不来。
@@ -511,6 +521,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   totals.excretion = (totals.excretion ?? 0) + excretion;
   totals.lipolysis = (totals.lipolysis ?? 0) + lipolysis;
   totals.ffaRelease = (totals.ffaRelease ?? 0) + ffaRelease;
+  totals.fatEnergy = (totals.fatEnergy ?? 0) + fatEnergyKcalPerMin;
   totals.glycerolIn = (totals.glycerolIn ?? 0) + glycerolIn;
   totals.proteolysis = (totals.proteolysis ?? 0) + proteolysis;
   totals.hypoMinutes = (totals.hypoMinutes ?? 0) + (hypoSeverity > 0 ? 1 : 0);
@@ -525,6 +536,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   return {
     t, mealIn, liverOut, storage, musclePick, muscleUse: mUse, utilization, lipogenesis, excretion, insulin, glucagon,
     lipolysis, ffaRelease, proteolysis, hypoSeverity,
+    fatEnergyKcalPerMin, // kcal/min，本次脂解出的 FFA 氧化后每分钟给肝的能量
     ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
     poolBefore, glyBefore, mBefore, glucosePool: newPool, liverGlycogen: newGly, muscleGlycogen: newM,
     fatStore: newFat, proteinStore: newProtein, cum,

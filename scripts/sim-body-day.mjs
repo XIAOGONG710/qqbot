@@ -294,8 +294,11 @@ function initialBody() {
     immune: { course: 0, tempTarget: 37, appetite: 1, staminaCap: 1, energy: 1, seen: [] },
     sensation: null,
     lastTrainingDose: 0,
-    ankle: { injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
-      bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] },
+    // 损伤按部位分项。早先只有一份、字段名叫 ankle，是只跑脚踝那个年代留下的名字；
+    // 现在改成映射，键是部位（ankle/thigh/calf/shoulder），默认仍只有脚踝一份，
+    // 没受伤时各部位 bearingCap 都是 1、合并后仍是 1，行为与改前一致。
+    injuries: { ankle: { injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
+      bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] } },
     adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
     sensory: { appearance: null, local: localInitial() },
     endocrine: endocrineInitial({ pancreatic: false }),
@@ -604,7 +607,11 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     heat: clamp((b.readouts.coreTemp - 37.2) * 50, 0, 100),
     thirst: b.readouts.perceivedThirst == null ? null : b.readouts.perceivedThirst * 100,
     fatigue: snap.fatigue * 100,
-    pain: b.ankle.injuryId ? b.ankle.pain * 100 : null,
+    pain: (() => {
+        // 疼的地方最疼：多部位时取最大，不是取平均。
+        const hurt = Object.values(b.injuries).filter((part) => part.injuryId);
+        return hurt.length ? Math.max(...hurt.map((part) => part.pain * 100)) : null;
+      })(),
     hunger: b.readouts.perceivedHunger,
     dyspnea: lastResp.breathlessness,
     // 痛经只推整体不适，不冒充受伤的 pain 通道；缺供血时是 null，原样透出，不补 0。
@@ -628,7 +635,8 @@ function initialSnapshot(history = null) {
   if (history !== null) {
     assert.ok(Number.isInteger(history.day) && history.day >= 0, '长时状态须来自已完成的日界');
     Object.assign(body.adaptation, { age: history.age, adaptation: history.adaptation, reserve: history.reserve });
-    body.ankle = clone(history.injury);
+    // 老的长时状态只有一份 injury，新的有 injuries 映射，两种都接。
+    body.injuries = history.injuries ? clone(history.injuries) : { ankle: clone(history.injury) };
   }
   return {
     t: 0,
@@ -638,7 +646,7 @@ function initialSnapshot(history = null) {
     digestion: runDigestion({ events: [], until: 0 }).state,
     fluid: renalInitial(),
     energy,
-    liver: { state: liverInitial(), totals: liverTotals() },
+    liver: { state: liverInitial(), totals: liverTotals(), fatEnergyInPerMin: 0 },
     activity: { action: null, intensity: 0, minutes: 0, byAction: {}, climbed: 0 },
     morningResults: {},
     choices: { ledger: emptyChoiceLedger(), results: {}, contact: null },
@@ -790,7 +798,8 @@ function settleTo(snap, target, opts = {}) {
     // 下一分钟只消费已完成的供需读数。严重短缺才限制动作，避免把静息供氧当运动上限。
     const oxygenCap = opts.connectMuscleOxygen === false || (priorResp?.muscleDemand ?? 0) <= 75
       ? 1 : clamp(priorResp.muscleDelivery / (0.65 * priorResp.muscleDemand), 0, 1);
-    const bearing = snap.body.ankle.bearingCap;
+    // 一条腿不行整条腿就撑不住：多部位时取最小承重。
+  const bearing = Math.min(...Object.values(snap.body.injuries).map((part) => part.bearingCap));
     const physicalCap = Math.min(oxygenCap, bearing, clamp(immune?.staminaCap ?? 1, 0, 1));
     const contact = snap.choices.contact;
     const protection = contact?.unobservedAfterWindow || contact?.settledAt === snap.t ? contact : null;
@@ -812,7 +821,7 @@ function settleTo(snap, target, opts = {}) {
           // Fatigue defines a physical cap. The choice module then only uses
           // uncertainty from the corresponding sensation, not its level again.
           staminaCap: capacity * (1 - snap.fatigue),
-          ...(snap.body.ankle.injuryId && { bearingCap: requested * bearing }),
+          ...(Object.values(snap.body.injuries).some((part) => part.injuryId) && { bearingCap: requested * bearing }),
           blocked: protection?.blocked,
         },
         sensations: Object.fromEntries(Object.entries(snap.body.sensation?.sensations ?? {})
@@ -848,10 +857,13 @@ function settleTo(snap, target, opts = {}) {
       });
     }
     const { dose: intensity } = movement;
-    if (snap.body.ankle.injuryId) {
-      // 修复只接实际负重剂量。活动已在统一糖量账计费。
+    // 修复只接实际负重剂量，活动已在统一糖量账计费；只推给真的有伤的部位。
+    const hurtParts = Object.entries(snap.body.injuries).filter(([, part]) => part.injuryId);
+    if (hurtParts.length) {
       const loads = intensity > 0 ? [{ type: 'load', id: `ankle-load-${t}`, amount: intensity / 60 }] : [];
-      snap.body.ankle = advanceInjury(snap.body.ankle, [...loads, { type: 'tick', dt: 1 / 60 }]);
+      for (const [name, part] of hurtParts) {
+        snap.body.injuries[name] = advanceInjury(part, [...loads, { type: 'tick', dt: 1 / 60 }]);
+      }
     }
     // An explicitly linked release closes its contact even if delivered first
     // at the same second. This must not reorder facts from different seconds.
@@ -869,10 +881,18 @@ function settleTo(snap, target, opts = {}) {
       }
     }
     // 本分钟的已发生运动先结算。新伤情从确认后的边界开始限下个窗口。
-    const injuries = due.filter((fact) => fact.kind === K.INJURY).map((fact) => ({ type: 'injure', id: fact.id }));
-    if (injuries.length) snap.body.ankle = advanceInjury(snap.body.ankle, injuries);
+    const injuries = due.filter((fact) => fact.kind === K.INJURY)
+      .map((fact) => ({ type: 'injure', id: fact.id, part: fact.part ?? 'ankle' }));
+    for (const injury of injuries) {
+      // 受伤事实可以带 part 指定部位，不带就是脚踝（兼容旧事实）。
+      snap.body.injuries[injury.part] = advanceInjury(snap.body.injuries[injury.part], [injury]);
+    }
     // 肝碳分流使用真实吸收；氮入账只写同一份肾账。
-    const split = liverAdvance(snap.liver.state, flow, t, () => clamp(intensity / 2, 0, 1), true, snap.liver.totals, { exportGlucose: true });
+    // 脂肪氧化供能：血糖模型在上一分钟结尾算出的 fatEnergyInPerMin 在这里入肝的独立能量余额；
+    // 关掉 connectFatEnergyToLiver 时恒传 0，行为回到改动前。
+    const fatEnergyInPerMin = opts.connectFatEnergyToLiver === false ? 0 : (snap.liver.fatEnergyInPerMin ?? 0);
+    const split = liverAdvance(snap.liver.state, flow, t, () => clamp(intensity / 2, 0, 1), true, snap.liver.totals,
+      { exportGlucose: true, fatEnergyInPerMin });
     if (split.nIn > 1e-12) {
       snap.fluid = renalApply(snap.fluid, { id: `amino-${t}`, kind: 'absorb',
         nitrogen: Math.min(split.nIn, snap.fluid.gi.nitrogen) });
@@ -920,6 +940,9 @@ function settleTo(snap, target, opts = {}) {
     const receivedC = (sugar.lactateIn + sugar.aminoIn + sugar.directStorage + sugar.storageOverflow)
       * LIVER.GLC_C_PER_G;
     assert.ok(Math.abs(receivedC - split.exportedC) < 1e-9, `t=${t} 肝移出碳当量等于糖池收到`);
+    // 脂肪氧化供能接回肝：本分钟算出的每分钟值存进快照，供下一分钟的肝推进（上面第 3 步）消费。
+    // 肝推进在本步之前，故这里用上一分钟的值；只差一个边界，不改变碳氮账与行为基线。
+    snap.liver.fatEnergyInPerMin = opts.connectFatEnergyToLiver === false ? 0 : (sugar.fatEnergyKcalPerMin ?? 0);
 
     // 5) 睡眠债与运动疲劳走同一份已确认的睡醒区间。
     const localEvents = localEventsBetween(snap.facts, snap.t, t);
@@ -1616,12 +1639,12 @@ const ankleComparison = [false, true].map((injured) => {
 });
 const [healthyWalk, injuredWalk] = ankleComparison;
 assert.ok(injuredWalk.activity.minutes < healthyWalk.activity.minutes);
-assert.ok(injuredWalk.body.ankle.repair > 0 && injuredWalk.body.ankle.bearingCap < 1);
-assert.deepEqual(injuredWalk.body.ankle.log, ['ankle-confirmed']);
-assert.equal(injuredWalk.body.ankle.spent, 0, '损伤系统只消费负重，统一糖账承担活动消耗');
+assert.ok(injuredWalk.body.injuries.ankle.repair > 0 && injuredWalk.body.injuries.ankle.bearingCap < 1);
+assert.deepEqual(injuredWalk.body.injuries.ankle.log, ['ankle-confirmed']);
+assert.equal(injuredWalk.body.injuries.ankle.spent, 0, '损伤系统只消费负重，统一糖账承担活动消耗');
 const lateAnkle = { snapshot: healthyWalk, history: [initialSnapshot()], pendingQueue: [], public: clone(healthyWalk) };
 assert.equal(applyLate(lateAnkle, [F('ankle-confirmed', K.INJURY, 1)]).published, true);
-assert.deepEqual(lateAnkle.public.body.ankle, injuredWalk.body.ankle);
+assert.deepEqual(lateAnkle.public.body.injuries.ankle, injuredWalk.body.injuries.ankle);
 assert.deepEqual(lateAnkle.public.energy, injuredWalk.energy);
 assert.equal(applyLate(lateAnkle, [F('ankle-confirmed', K.INJURY, 1)]).reason, 'duplicate');
 console.log(`[损伤反馈] 同一走路确认，健康 / 崴脚实际活动 ${healthyWalk.activity.minutes.toFixed(2)} / ${injuredWalk.activity.minutes.toFixed(2)}，迟到伤情重算一致。`);

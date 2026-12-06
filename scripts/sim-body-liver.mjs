@@ -34,7 +34,8 @@ export const P = Object.freeze({
   OX_ENERGY_PER_LAC_C: 2,    // kcal / g 直接氧化乳酸碳
   GLC_COST_PER_G: 0.5,       // kcal / g 产糖转化费
   MUSCLE_C0: 120,            // g 碳当量：肌糖原结余起点【设计】
-  ENERGY0: 5000,             // kcal：独立能量余额起点【设计】。原值 200 在连续护理 22 天时被转化费花光并断言失败（t=32360 余额 -0.0108）：这个池子只记乳酸氧化收益减产糖转化费，而肝真实的供能底子是脂肪氧化，一天几百到上千 kcal，200 明显偏小。这里按「够撑一年以上」取量级，不改动力学。
+  ENERGY0: 200,              // kcal：独立能量余额起点【设计】。脂肪氧化供能已从血糖模型接进来（fatEnergyInPerMin），
+                             // 真修后不再靠大存量撑着；若 200 仍被花成负数，说明接的入账不够，回去调脂肪氧化参数，不调这里。
   REABSORB_N_SHARE: 0.2,     // 肾回吸氮份额（内部转移，非新增）
   VOID_FRACTION: 0.5,        // 部分确认排尿比例
 });
@@ -81,10 +82,13 @@ for (const r of main.rows) {
   near((r.lacToGlc + r.lacToOx) / availableLac, P.LAC_TO_GLC + P.LAC_TO_OX,
     `t=${r.t} 产糖与氧化是不相交的两份，同份乳酸不走两条`);
 }
-const expectedEnergyDelta = main.rows.reduce(
-  (a, r) => a + r.lacToOx * P.OX_ENERGY_PER_LAC_C - r.glucoseG * P.GLC_COST_PER_G, 0
+const fatEnergyIn = 0.45; // kcal/min，自测注入的每分钟脂肪氧化供能（0.05 g/min × 9 kcal/g）
+const fatFed = simulate({ flows: digest.flows, fatEnergyInPerMin: fatEnergyIn });
+const expectedEnergyDelta = fatFed.rows.reduce(
+  (a, r) => a + r.lacToOx * P.OX_ENERGY_PER_LAC_C - r.glucoseG * P.GLC_COST_PER_G + fatEnergyIn, 0
 );
-near(main.state.energyReserve - P.ENERGY0, expectedEnergyDelta, '能量增量=互斥乳酸氧化收益−产糖转化费');
+near(fatFed.state.energyReserve - P.ENERGY0, expectedEnergyDelta, '能量增量=互斥乳酸氧化收益−产糖转化费+脂肪氧化供能');
+assert.ok(fatFed.state.energyReserve > main.state.energyReserve, '脂肪供能抬高独立能量余额');
 assert.ok(main.state.energyReserve >= 0, '能量余额非负');
 near(main.totals.lacToGlc + main.totals.lacToOx + main.state.lactateCarbon,
   main.totals.lactateMade, '乳酸去向守恒：产糖+氧化+留池=产出');
@@ -260,20 +264,21 @@ export function newTotals() {
   };
 }
 
-function simulate({ flows, activity = activityAt, connectLiver = true, connectVoid = true } = {}) {
+function simulate({ flows, activity = activityAt, connectLiver = true, connectVoid = true, fatEnergyInPerMin = 0 } = {}) {
   assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
+  assert.ok(Number.isFinite(fatEnergyInPerMin) && fatEnergyInPerMin >= 0, '脂肪供能输入须为有限非负数');
   const st = newState();
   const rows = [];
   const totals = newTotals();
   for (let t = 1; t <= flows.length; t++) {
-    rows.push(advance(st, flows[t - 1], t, activity, connectLiver, totals));
+    rows.push(advance(st, flows[t - 1], t, activity, connectLiver, totals, { fatEnergyInPerMin }));
   }
   const events = renalEvents(totals, connectLiver, connectVoid);
   const renal = runRenal(events);
   return { state: st, rows, totals, events, renal };
 }
 
-export function advance(st, flow, t, activity, connectLiver, totals, { exportGlucose = false } = {}) {
+export function advance(st, flow, t, activity, connectLiver, totals, { exportGlucose = false, fatEnergyInPerMin = 0 } = {}) {
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const before = pools(st);
   const cIn = flow.absorb.protein * P.AA_C_PER_PROTEIN_G;
@@ -330,7 +335,8 @@ export function advance(st, flow, t, activity, connectLiver, totals, { exportGlu
     st.oxidizedCarbon += lacToOx + oxidizedGlc;
 
     // 产糖那份乳酸绝不再次计能量；只有互斥的 lacToOx 出能量，转化费按产糖克数支出。
-    dEnergy = lacToOx * P.OX_ENERGY_PER_LAC_C - glucoseG * P.GLC_COST_PER_G;
+    // 转化费的真实供能底子是脂肪氧化：上一分钟血糖模型算出的 fatEnergyInPerMin 在这里入账（缺省 0，行为不变）。
+    dEnergy = lacToOx * P.OX_ENERGY_PER_LAC_C - glucoseG * P.GLC_COST_PER_G + fatEnergyInPerMin;
     st.energyReserve += dEnergy;
     assert.ok(st.energyReserve >= -1e-6, `t=${t} 独立能量余额为负：${st.energyReserve}`);
   }
