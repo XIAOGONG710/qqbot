@@ -477,12 +477,17 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   }
 
   // 神经和激素各消费本分钟一次。产尿等下个窗口才读取新激素状态。
+  // 血池按「1 g ↔ 1 mmol/L」进读数和激素：规格第八节定空腹 5 g / 5.0 mmol/L，
+  // 等于把葡萄糖分布体积取在 5.6 L（180 g/mol × 5.6 L）。这是【设计】换算，不是临床值。
   const glucose = snap.energy.circulation.glucosePool;
   const concentration = snap.fluid.available.salt / Math.max(1, snap.fluid.available.water);
   const osmolality = clamp(290 * concentration / (RENAL_START.salt / RENAL_START.water), 280, 320);
   const activityStress = act * 0.6;
   const stress = clamp(activityStress + exertionFeedback * 0.4, 0, 1);
   const hour = (t / 60) % 24;
+  // 血糖不进这里：全天环里的胰岛素/胰高血糖素由血糖环（sim-body-glucose.mjs 的 simulate）自己算，
+  // sim-body-endocrine 只在单独运行、没有血糖环时才算胰岛（见 sim-body-endocrine.mjs:122 的 if）。
+  // 2026-12-06 试过把 glucose 传进去，读数一位没变，正是这个原因。
   const input = {
     stress, osmolality, renin: b.renin, hour,
     proteinInflux: b.gut ? b.gut.proteinInflux : 0,
@@ -523,6 +528,7 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     ...localRead(b.sensory.local, t, { phase: rp.phase }),
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
+    glucose,
     venousPo2: lastResp.venousPo2,
     venousSo2: lastResp.venousSo2,
     insulin: snap.energy.endocrine.insulin,
