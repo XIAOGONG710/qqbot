@@ -29,7 +29,7 @@ import {
   initial as reproductiveInitial, advance as reproductiveAdvance, readouts as reproductiveReadouts,
 } from './sim-body-reproductive.mjs';
 import { simulate as thermSim, emptyLedger, heatCapacity, P as THERM } from './sim-body-thermal-motion.mjs';
-import { envAtMinute, clothingAtMinute } from './sim-body-thermal-phases.mjs';
+import { envAtMinute, outdoorAtMinute, clothingAtMinute } from './sim-body-thermal-phases.mjs';
 import { advanceDebtMinutes } from './sim-body-sleep-phase.mjs';
 import { runIllness, applyAll as advanceInjury } from './sim-body-recovery.mjs';
 import { adaptRun, intensityCap } from './sim-body-adaptation.mjs';
@@ -452,7 +452,12 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   b.lastResp = resp.rows[resp.rows.length - 1];
 
   // 体温：日尺度分支（1 步 = 1 分钟，稳态趋近），环境温度按这一刻的室内实测/推算取
-  const env = envAtMinute(t, { t0: T0, samples: OUTDOOR_SAMPLES });
+  // 在室外时体温面对的是真实气温，不是推算出来的室内温度；
+    // 由调用方用 opts.outdoorAtMinute(t) 声明"这一刻人在外面"，不传就是一直在室内。
+    const outdoors = typeof opts.outdoorAtMinute === 'function' && opts.outdoorAtMinute(t);
+    const env = outdoors
+      ? outdoorAtMinute(t, { t0: T0, samples: OUTDOOR_SAMPLES }).temp
+      : envAtMinute(t, { t0: T0, samples: OUTDOOR_SAMPLES });
   const therm = thermSim({
     from: b.thermal, dayMode: true,
     phases: [{ from: t, to: t, env, effort: act, clothing: clothingAtMinute(t, T0),
@@ -926,7 +931,14 @@ function settleTo(snap, target, opts = {}) {
     const poseFlow = advancePose(snap.pose, snap.facts, snap.t * 60, t * 60);
     snap.body.sensory.local = advanceLocal(snap.body.sensory.local, localEvents);
     // 7) 旧病程先走完本分钟，边界上才登记新发病。下一分钟消费新的病程状态。
-    snap.body.immune = runIllness(1 / 60, [], snap.body.immune);
+        // 免疫受两件事压制：睡不够（睡眠债 0.5 以上开始）与蛋白池不够（1.5 kg 以下开始）。
+    // 权重各一半，封顶 1；关掉 connectImmuneRestraint 时退回 0，即改动前的行为。
+    const immuneRestraint = opts.connectImmuneRestraint === false ? 0 : clamp(
+      0.5 * clamp((snap.body.sleepPhase.S - 0.5) / 1, 0, 1)
+      + 0.5 * clamp((1500 - snap.energy.reserve.proteinStore) / 1500, 0, 1),
+      0, 1
+    );
+    snap.body.immune = runIllness(1 / 60, [], snap.body.immune, immuneRestraint);
     const illnessAtBoundary = due.filter((f) => f.kind === K.ILL);
     if (illnessAtBoundary.length) snap.body.immune = runIllness(0, illnessAtBoundary, snap.body.immune);
     const { secreted, breathingWater } = stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle,
@@ -1131,12 +1143,12 @@ export function replaySyntheticBody(facts, until, sampleMinutes, checkpointMinut
 
 // 护理周探针：按护理规程喂事实，连跑多天，按采样分钟给关键读数。
 // 只回答「这具身体能不能不出事地过下去」，不产出发布、不参与白天那份验收。
-export function careWeekProbe(facts, until, sampleMinutes) {
+export function careWeekProbe(facts, until, sampleMinutes, options = {}) {
   const snap = initialSnapshot();
   for (const f of facts) ingest(snap, f);
   const wanted = new Set(sampleMinutes);
   const rows = [];
-  settleTo(snap, until, { onMinute(s, minute) {
+  settleTo(snap, until, { ...options, onMinute(s, minute) {
     if (!wanted.has(minute)) return;
     const r = s.body.readouts;
     rows.push({

@@ -46,6 +46,11 @@ const PASSIVE_TIMES = ['09:00', '16:00'];
 const PASSIVE_MINUTES = 20;
 const POSTURES = ['仰卧', '左侧卧', '右侧卧'];
 
+// 每天两次推出去转：上午一次、下午一次，各半小时。这不是她自己想出门——
+// 她不会想。是照护规程里"避免长期卧床、给点日光和新鲜空气"那一条。
+// 推出去时皮肤面对的是室外气温，不是屋里那二十几度。
+const OUTINGS = [['10:10', '10:40'], ['15:20', '15:50']];
+
 function carePlan(dayIndex) {
   const day = dayOf(dayIndex);
   const facts = [];
@@ -74,6 +79,15 @@ function carePlan(dayIndex) {
     const hhmm = `${String(hour).padStart(2, '0')}:30`;
     facts.push(F(`${tag}-void-${hour}`, K.VOID, at(day, hhmm), { fraction: 1 }));
   }
+  // 轮椅外出：换成坐姿出门，回来再躺下。
+  OUTINGS.forEach(([from, to], i) => {
+    facts.push(F(`${tag}-outing-on-${i}`, K.POSE, at(day, from), {
+      phase: '外出', posture: '坐', side: '轮椅',
+    }));
+    facts.push(F(`${tag}-outing-off-${i}`, K.POSE, at(day, to), {
+      phase: '回屋', posture: '躺', side: POSTURES[0],
+    }));
+  });
   PASSIVE_TIMES.forEach((hhmm, i) => {
     const start = at(day, hhmm);
     facts.push(F(`${tag}-passive-on-${i}`, K.ACT, start, { phase: '开始', action: '被动活动', intensity: 1 }));
@@ -87,8 +101,21 @@ const until = days * MINUTES_PER_DAY;
 const sampleMinutes = [];
 for (let m = 0; m < until; m += 10) sampleMinutes.push(m);
 
+// 哪一分钟人在外面。用同一套护理事实推，不另存一份时间表。
+const outdoorMinutes = (() => {
+  const set = new Set();
+  for (let d = 0; d < days; d += 1) {
+    const day = dayOf(d);
+    for (const [from, to] of OUTINGS) {
+      for (let m = at(day, from); m < at(day, to); m += 1) set.add(m);
+    }
+  }
+  return set;
+})();
+const outdoorAtMinute = (minute) => outdoorMinutes.has(minute);
+
 const started = Date.now();
-const rows = careWeekProbe(facts, until, sampleMinutes);
+const rows = careWeekProbe(facts, until, sampleMinutes, { outdoorAtMinute });
 const elapsed = Date.now() - started;
 
 const f = (v, digits = 1) => (typeof v === 'number' ? v.toFixed(digits) : String(v));
@@ -113,6 +140,26 @@ const span = (key) => {
   const values = rows.map((r) => r[key]).filter((v) => typeof v === 'number');
   return values.length === 0 ? '—' : `${Math.min(...values).toFixed(2)}~${Math.max(...values).toFixed(2)}`;
 };
+// 按周看趋势。一个月跑下来最怕的是「每周都在往下走」——单点都在安全带里，方向却在坏。
+const weeks = [];
+for (let w = 0; w * 7 * MINUTES_PER_DAY < until; w += 1) {
+  const from = w * 7 * MINUTES_PER_DAY;
+  const slice = rows.filter((r) => r.minute >= from && r.minute < from + 7 * MINUTES_PER_DAY);
+  if (!slice.length) continue;
+  const mean = (key) => slice.reduce((sum, r) => sum + r[key], 0) / slice.length;
+  weeks.push(`第 ${w + 1} 周 平均压 ${mean('map').toFixed(2)}、心率 ${mean('hr').toFixed(2)}、血糖 ${mean('glucose').toFixed(2)}、核心温 ${mean('coreTemp').toFixed(2)}、睡债 ${mean('sleepDebt').toFixed(2)}`);
+}
+for (const line of weeks) console.log(line);
+// 出去那半小时身体有没有反应。分开统计室内/室外两组，看皮肤温、核心温、心率差多少。
+const outdoorRows = rows.filter((r) => outdoorAtMinute(r.minute));
+const indoorRows = rows.filter((r) => !outdoorAtMinute(r.minute));
+const avg = (list, key) => (list.length ? list.reduce((sum, r) => sum + r[key], 0) / list.length : NaN);
+if (outdoorRows.length) {
+  console.log(`外出采样 ${outdoorRows.length} 点：皮肤温 ${avg(outdoorRows, 'skinTemp').toFixed(2)} °C、核心温 ${avg(outdoorRows, 'coreTemp').toFixed(2)} °C、心率 ${avg(outdoorRows, 'hr').toFixed(1)} bpm`);
+  console.log(`室内采样 ${indoorRows.length} 点：皮肤温 ${avg(indoorRows, 'skinTemp').toFixed(2)} °C、核心温 ${avg(indoorRows, 'coreTemp').toFixed(2)} °C、心率 ${avg(indoorRows, 'hr').toFixed(1)} bpm`);
+  console.log(`皮肤温最低 ${Math.min(...rows.map((r) => r.skinTemp)).toFixed(2)} °C（室内最低 ${Math.min(...indoorRows.map((r) => r.skinTemp)).toFixed(2)}）`);
+}
+
 console.log(`全程实测：血糖 ${span('glucose')} g、肝糖原 ${span('liverGlycogen')} g、心率 ${span('hr')} bpm、平均压 ${span('map')} mmHg、核心温 ${span('coreTemp')} °C`);
 
 // 出没出事的判据。这些区间是宽的安全带，不是生理校准值：

@@ -18,6 +18,8 @@ import assert from 'node:assert/strict';
 const P = Object.freeze({
   // A 病程负荷
   COURSE_TAU: 36, TEMP_BIAS: 1.2, APP_SUPP: 0.7, CAP_SUPP: 0.8,
+  // 睡眠与蛋白供给对免疫的压制：0 按原速度恢复，1 时病程衰减的时间常数翻倍（恢复慢一倍）。
+  RESTRAINT_TAU_GAIN: 1.0,
   APP_TAU: 12, CAP_TAU: 30,
   // A' 抗体可检出程度（滞后病程，不做滴度）、淋巴回流、组织负荷
   ANTIBODY_TAU_H: 336, LYMPH_GAIN: 0.4, TISSUE_TAU_H: 720,
@@ -58,7 +60,7 @@ const advanceLevel = (x, source, lambda, dt) => {
 // 病理分支（2026-12-05 解冻）：`path: 'local'` 只写局部负荷，不动 course/体温/食欲/体力，
 // 因此 day 的 cytokineAppetiteSuppress（= course×50）也不动；默认（无 path 或 'systemic'）走全身炎症，
 // 才动这三个对外读数。局部与全身都驱动淋巴与抗体产生。
-export function runIllness(hours, events, init) {
+export function runIllness(hours, events, init, restraint = 0) {
   let s = {
     ...init,
     seen: [...init.seen],
@@ -102,7 +104,10 @@ export function runIllness(hours, events, init) {
   const iggGain = P.IGG_GAIN * (s.recall ? P.RECALL_IGG_GAIN : 1);
   for (let h = 0; h < hours; h++) {
     const dt = Math.min(1, hours - h);
-    const course = s.course * Math.exp(-dt / P.COURSE_TAU);
+    // 睡不够、蛋白不够时恢复变慢：只拉长病程衰减的时间常数，不改曲线形状。
+    // restraint=0 时 τ 保持原值，逐位不变。
+    const courseTau = P.COURSE_TAU * (1 + P.RESTRAINT_TAU_GAIN * Math.min(1, Math.max(0, Number(restraint) || 0)));
+    const course = s.course * Math.exp(-dt / courseTau);
     const tempTarget = 37 + P.TEMP_BIAS * course;
     const appetite = s.appetite + ((1 - P.APP_SUPP * course) - s.appetite) * (1 - Math.exp(-dt / P.APP_TAU));
     const staminaCap = s.staminaCap + ((1 - P.CAP_SUPP * course) - s.staminaCap) * (1 - Math.exp(-dt / P.CAP_TAU));
