@@ -562,7 +562,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
 function initialSnapshot(history = null) {
   const energy = {
     ...glucoseNewState(),
-    totals: { mealIn: 0, liverOut: 0, storage: 0, utilization: 0 },
+    totals: { mealIn: 0, liverOut: 0, storage: 0, utilization: 0,
+      lipolysis: 0, ffaRelease: 0, glycerolIn: 0 },
   };
   const body = initialBody();
   if (history !== null) {
@@ -1206,6 +1207,8 @@ assert.equal(baseSnap.liver.state.glucoseStoreC, 0, '储存份额只进入唯一
 const endBlood = GLU.B0 + glucoseTotals.mealIn + glucoseTotals.lactateIn + glucoseTotals.aminoIn
   // 肌肉糖原分解回血是进项，肌肉摄糖是去处；两项都得算进血池闭合。
   + glucoseTotals.storageOverflow + glucoseTotals.liverOut + (glucoseTotals.muscleUse ?? 0)
+  // 脂解出的甘油经肝糖异生进血池，是新增的进项，少这一项血糖来源和去向就闭不上。
+  + glucoseTotals.glycerolIn
   - glucoseTotals.storage - (glucoseTotals.musclePick ?? 0) - glucoseTotals.utilization
   // 转脂肪和尿糖这两条也是离开血池的量，等式少一项就闭不上。
   - (glucoseTotals.lipogenesis ?? 0) - (glucoseTotals.excretion ?? 0);

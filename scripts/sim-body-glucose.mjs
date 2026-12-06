@@ -30,6 +30,11 @@ export const P = {
   K_LIPO: 0.15,        // 每分钟转掉超出阈值的比例
   RENAL_THRESHOLD: 10, // g 血池，约 10 mmol/L：肾糖阈，超过才开始从尿里排【设计】
   K_RENAL: 0.02,       // 每分钟排掉超出阈值的比例
+  // 「血糖低了」这一头：胰岛素掉到基线以下时动员脂肪，甘油送肝造糖，游离脂肪酸暂只作读数。
+  FAT0: 12000,         // g，脂肪储备初值【设计】按 60 kg、体脂 20% 取 12 kg
+  K_LIPOLYSIS: 0.05,   // g/min 每单位「胰岛素低于基线的缺口」分解多少脂肪【设计】
+  GLYCEROL_FRACTION: 0.1, // 脂肪分解释放出来的甘油占比，其余为游离脂肪酸【设计】
+  AMINO_PER_DAY: 60,   // g/天，肌肉蛋白分解上限，留着下一步用，这一单先不实现
 };
 const ACTIVITY_WINDOWS = [[80, 110]]; // 餐后活动分钟，其余为休息
 const NO_ACTIVITY = () => 0;
@@ -52,9 +57,11 @@ for (let t = 1; t <= DURATION; t++) {
   const r = main.rows[t - 1];
   near(r.mealIn, digest.flows[t - 1].absorb.carb * CARB_TO_GLUCOSE, `t=${t} 餐糖逐分钟等于消化吸收碳水`);
   // 守恒把两条去处也算进来：转脂肪的和从尿里排的同样是「离开血池」，不能凭空消失。
-  // 第三个池子（肌肉糖原）也进总量：血↔肌只是转移，不凭空增减。
-  near(r.glucosePool + r.liverGlycogen + r.muscleGlycogen + r.cum.lipogenesis + r.cum.excretion,
-    P.B0 + P.G0 + P.M0 + r.cum.mealIn - r.cum.utilization, `t=${t} 血池+肝糖原+肌肉糖原守恒`);
+  // 转脂进了脂肪池，所以它已经含在 fatStore 里，不再单列；尿糖和脂解（FFA 那份离开）留在左端。
+  near(r.glucosePool + r.liverGlycogen + r.muscleGlycogen + r.fatStore
+    + r.cum.excretion + r.cum.lipolysis,
+    P.B0 + P.G0 + P.M0 + P.FAT0 + r.cum.mealIn + r.cum.glycerolIn - r.cum.utilization,
+    `t=${t} 血池+肝糖原+肌肉糖原+脂肪守恒`);
   assert.ok(r.lipogenesis >= 0 && r.excretion >= 0, `t=${t} 两条去处不得为负`);
   assert.ok(r.lipogenesis + r.excretion <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
     `t=${t} 去处合计不得超过可用血糖`);
@@ -67,11 +74,13 @@ for (let t = 1; t <= DURATION; t++) {
 }
 near(main.totals.mealIn, digest.state.absorbed.carb, '餐糖合计=消化累计吸收碳水');
 near(main.totals.mealIn,
-  main.totals.utilization + main.totals.lipogenesis + main.totals.excretion
+  main.totals.utilization + main.totals.excretion + main.totals.lipolysis
   + (main.state.circulation.glucosePool - P.B0)
   + (main.state.reserve.liverGlycogen - P.G0)
-  + (main.state.reserve.muscleGlycogen - P.M0),
-  '总餐糖进项=组织利用+转脂+尿糖+血池/肝糖原/肌肉糖原增量');
+  + (main.state.reserve.muscleGlycogen - P.M0)
+  + (main.state.reserve.fatStore - P.FAT0)
+  - main.totals.glycerolIn,
+  '总餐糖进项=组织利用+尿糖+脂解+血池/肝/肌肉/脂肪增量−甘油造糖');
 assert.ok(main.rows.some((r) => r.storage > 0), '餐后应出现储存');
 console.log('[测试1] 真实流水逐分钟守恒、四路分账、无双扣：通过');
 
@@ -82,7 +91,8 @@ near(fast.totals.mealIn, 0, '空腹餐糖为零');
 assert.ok(fast.totals.liverOut > 0, '空腹须有肝净输出支撑');
 near(fast.totals.liverOut, P.G0 - fast.state.reserve.liverGlycogen, '空腹肝输出=肝糖原净下降');
 near(fast.state.circulation.glucosePool + fast.state.reserve.liverGlycogen,
-  P.B0 + P.G0 - P.REST_USE * DURATION, '空腹血池+肝糖原=初值−实际时长×静息消耗（非假冒临床值）');
+  P.B0 + P.G0 - P.REST_USE * DURATION + fast.totals.glycerolIn,
+  '空腹血池+肝糖原=初值−实际时长×静息消耗+甘油造糖（非假冒临床值）');
 assert.ok(fast.state.circulation.glucosePool > 0, '空腹血池不得归零');
 console.log('[测试2] 空腹实际时长×静息消耗、肝输出支撑：通过');
 
@@ -179,6 +189,7 @@ console.log(`  胰岛素 ${range('insulin')} mU/L（基线 ${P.INS_BASE}），�
 console.log(`  活动分钟 ${aw}..${ae - 1}：利用 ${(P.REST_USE * (1 + P.ACT_EXTRA)).toFixed(3)} vs 休息 ${P.REST_USE.toFixed(3)} g/min；活动累计利用 ${active.totals.utilization.toFixed(2)} > 休息 ${rest.totals.utilization.toFixed(2)} g`);
 console.log(`  断餐糖峰值 ${Math.max(...noMeal.rows.map((r) => r.glucosePool)).toFixed(2)} g < 主场 ${Math.max(...main.rows.map((r) => r.glucosePool)).toFixed(2)} g；断肝输出（空腹）肝糖原 ${noLiver.state.reserve.liverGlycogen.toFixed(2)} g（只进不出）`);
 console.log(`  空腹 ${DURATION} min：肝输出 ${fast.totals.liverOut.toFixed(2)} g = G0−G ${(P.G0 - fast.state.reserve.liverGlycogen).toFixed(2)} g；静息利用 ${(P.REST_USE * DURATION).toFixed(2)} g`);
+console.log(`  脂肪储备 ${range('fatStore')} g（初值 ${P.FAT0}），累计脂解 ${main.totals.lipolysis.toFixed(2)} g，累计 FFA ${main.totals.ffaRelease.toFixed(2)} g`);
 }
 
 // ===========================================================================
@@ -191,6 +202,7 @@ export function newState() {
     reserve: {
       liverGlycogen: P.G0,                // 肝糖原，本模块写者
       muscleGlycogen: P.M0,               // 肌肉糖原，本模块第三池
+      fatStore: P.FAT0,                   // 脂肪储备，本模块第四池
     },
   };
 }
@@ -199,7 +211,8 @@ export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, co
   assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
   const st = newState();
   const rows = [];
-  const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0 };
+  const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0,
+    lipolysis: 0, ffaRelease: 0, glycerolIn: 0 };
   for (let t = 1; t <= flows.length; t++) {
     const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals);
     rows.push(row);
@@ -227,6 +240,13 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const insDrive = Math.max(0, insulin - P.INS_BASE);
   const gluDrive = Math.max(0, glucagon - P.GLU_BASE);
 
+  // 脂肪动员：只在胰岛素掉到基线以下（空腹/餐间）非零；餐后胰岛素高时 insGap 为零。
+  const fatBefore = st.reserve.fatStore;
+  const insGap = Math.max(0, P.INS_BASE - insulin);
+  const lipolysis = Math.min(fatBefore, P.K_LIPOLYSIS * insGap);
+  const glycerolIn = lipolysis * P.GLYCEROL_FRACTION; // 甘油进肝的糖异生入口，最终进血池
+  const ffaRelease = lipolysis * (1 - P.GLYCEROL_FRACTION); // 只作读数，本单不参与利用计算
+
   // 互补：肝储存与肝输出同一步只留一个（防双扣）；肌肉不是肝，断肝时照常摄糖。
   let storage = 0;
   let musclePick = 0;
@@ -253,7 +273,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
     `t=${t} 肝产糖各入口须为有限非负数`);
   const directStorage = Math.min(toStorage, Math.max(0, P.G_MAX - (glyBefore + storage - liverOut)));
   const storageOverflow = toStorage - directStorage;
-  const hepaticIn = lactateIn + aminoIn + storageOverflow;
+  const hepaticIn = lactateIn + aminoIn + glycerolIn + storageOverflow;
 
   // 肌肉糖原只在活动时分解，补进血池：肝产糖之外的另一个进项，静息时 activity=0 一点不动。
   const mUse = Math.min(mBefore, P.K_MUSE * activity(t));
@@ -273,16 +293,24 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const newPool = afterLipo - excretion;
   const newGly = glyBefore + storage + directStorage - liverOut;
   const newM = mBefore + musclePick - mUse;
+  // 脂肪池两头都动：转脂进来的加上，脂解出去的减掉。
+  // 甘油那一份经 hepaticIn 回到血池，游离脂肪酸那一份离开被跟踪的池子（只作 FFA 读数）。
+  const newFat = fatBefore + lipogenesis - lipolysis;
   assert.ok(newPool >= -1e-9, `t=${t} 血池为负`);
   assert.ok(newGly >= -1e-9 && newGly <= P.G_MAX + 1e-9, `t=${t} 肝糖原越界：${newGly}`);
   assert.ok(newM >= -1e-9 && newM <= P.M_MAX + 1e-9, `t=${t} 肌肉糖原越界：${newM}`);
+  assert.ok(newFat >= -1e-9, `t=${t} 脂肪储备为负：${newFat}`);
   // 血↔肌的摄取与分解都是内部转移：musclePick 和 mUse 在 available 与 newM 中一进一出相消。
-  near(newPool + newGly + newM + lipogenesis + excretion,
-    poolBefore + glyBefore + mBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
+  // 脂肪池少了整份 lipolysis，其中甘油经 hepaticIn 回到血池、FFA 不再回来；右端 hepaticIn 已含甘油，
+  // 左端补一份 lipolysis 抵消 newFat 里的扣减，守恒式才闭合。
+  // 转脂（lipogenesis）已经在 newFat 里，不再单列；尿糖（excretion）是真正离开的，留在左端。
+  near(newPool + newGly + newM + newFat + excretion + lipolysis,
+    poolBefore + glyBefore + mBefore + fatBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
 
   st.circulation.glucosePool = newPool;
   st.reserve.liverGlycogen = newGly;
   st.reserve.muscleGlycogen = newM;
+  st.reserve.fatStore = newFat;
   totals.mealIn += mealIn;
   totals.liverOut += liverOut;
   totals.storage += storage;
@@ -292,6 +320,9 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   totals.muscleUse = (totals.muscleUse ?? 0) + mUse;
   totals.lipogenesis = (totals.lipogenesis ?? 0) + lipogenesis;
   totals.excretion = (totals.excretion ?? 0) + excretion;
+  totals.lipolysis = (totals.lipolysis ?? 0) + lipolysis;
+  totals.ffaRelease = (totals.ffaRelease ?? 0) + ffaRelease;
+  totals.glycerolIn = (totals.glycerolIn ?? 0) + glycerolIn;
 
   if (hepatic) {
     totals.lactateIn = (totals.lactateIn ?? 0) + lactateIn;
@@ -302,7 +333,9 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const cum = { ...totals };
   return {
     t, mealIn, liverOut, storage, musclePick, muscleUse: mUse, utilization, lipogenesis, excretion, insulin, glucagon,
+    lipolysis, ffaRelease,
     ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
-    poolBefore, glyBefore, mBefore, glucosePool: newPool, liverGlycogen: newGly, muscleGlycogen: newM, cum,
+    poolBefore, glyBefore, mBefore, glucosePool: newPool, liverGlycogen: newGly, muscleGlycogen: newM,
+    fatStore: newFat, cum,
   };
 }
