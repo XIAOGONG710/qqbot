@@ -76,9 +76,13 @@ export function dshStateSource({ dshEnabled, needsAnchor, sharedWorld, deviceOwn
             if (state) {
                 // 只读身体读数，不进提示词。arousal 用 needs 现算；sleepDebt 要 lastNight() 的作息与聊天输入，
                 // 这个出口拿不到，就整个字段省略，不填 0 冒充。
-                if (state.needs) {
+                const needs = state.needs;
+                const energy = needs?.energy;
+                const hunger = needs?.hunger;
+                const stress = needs?.stress;
+                if (energy !== undefined && hunger !== undefined && stress !== undefined) {
                     state.bodyReadouts = {
-                        arousal: regulationAt({ at: state.at, energy: state.needs.energy, hunger: state.needs.hunger, stress: state.needs.stress }).arousal,
+                        arousal: regulationAt({ at: state.at, energy, hunger, stress }).arousal,
                     };
                 }
                 writeDshState(dshStateFile, state, at, reading);
