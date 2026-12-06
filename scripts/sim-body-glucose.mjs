@@ -38,6 +38,8 @@ export const P = {
   // 所以日上限取 AMINO_PER_DAY=60 g；K_PROT 决定缺口多大才开始动员。
   K_PROT: 0.04,        // g/min 每 1 g「血糖低于基线的缺口」分解多少肌肉蛋白【设计】非临床速率
   AMINO_PER_DAY: 60,   // g/天，肌肉蛋白分解上限（分时按 1440 min 折算）
+  PROTEIN0: 2000,      // g，可动员的肌肉蛋白储量【设计】成人肌肉约 30 kg，饥饿两周损失 1–2 kg 瘦体重，
+                       // 这里取 2 kg 作上限：拆得完，但拆完要走很久。上限就是初值，没有蛋白进项。
   // 报警读数沿用本文件 6.5/10 mmol/L 那两条阈值用的 g↔mmol/L 1:1 换算【设计】。
   HYPO_MILD: 3.9,      // mmol/L（=g 血池），报警起点
   HYPO_SEVERE: 3.0,    // mmol/L（=g 血池），报警拉满
@@ -67,12 +69,13 @@ for (let t = 1; t <= DURATION; t++) {
   near(r.mealIn, digest.flows[t - 1].absorb.carb * CARB_TO_GLUCOSE, `t=${t} 餐糖逐分钟等于消化吸收碳水`);
   // 守恒把两条去处也算进来：转脂肪的和从尿里排的同样是「离开血池」，不能凭空消失。
   // 转脂进了脂肪池，所以它已经含在 fatStore 里，不再单列；尿糖和脂解（FFA 那份离开）留在左端。
-  // 右端多出的 proteolysis 是蛋白分解的糖：来自未跟踪的肌肉蛋白，模型只跟踪糖和脂肪，
-  // 所以这是一笔外部进项，少了它逐分钟账就少一块。
-  near(r.glucosePool + r.liverGlycogen + r.muscleGlycogen + r.fatStore
+  // 蛋白现在进了账：左端加本分钟的 proteinStore，右端用 PROTEIN0 顶上初始存量。
+  // 旧的 + cum.proteolysis 是把它当外部进项；现在 cum.proteolysis = PROTEIN0 − proteinStore，
+  // 把 proteinStore 移到左端正好换成 PROTEIN0，蛋白→血那笔就是内部转移，账仍闭合。
+  near(r.glucosePool + r.liverGlycogen + r.muscleGlycogen + r.fatStore + r.proteinStore
     + r.cum.excretion + r.cum.lipolysis,
-    P.B0 + P.G0 + P.M0 + P.FAT0 + r.cum.mealIn + r.cum.glycerolIn + r.cum.proteolysis - r.cum.utilization,
-    `t=${t} 血池+肝糖原+肌肉糖原+脂肪守恒`);
+    P.B0 + P.G0 + P.M0 + P.FAT0 + P.PROTEIN0 + r.cum.mealIn + r.cum.glycerolIn - r.cum.utilization,
+    `t=${t} 血池+肝糖原+肌肉糖原+脂肪+蛋白守恒`);
   assert.ok(r.lipogenesis >= 0 && r.excretion >= 0, `t=${t} 两条去处不得为负`);
   assert.ok(r.lipogenesis + r.excretion <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
     `t=${t} 去处合计不得超过可用血糖`);
@@ -90,10 +93,12 @@ near(main.totals.mealIn,
   + (main.state.reserve.liverGlycogen - P.G0)
   + (main.state.reserve.muscleGlycogen - P.M0)
   + (main.state.reserve.fatStore - P.FAT0)
-  // 甘油和蛋白分解都不是餐糖：前者来自脂肪池、后者来自未跟踪的肌肉蛋白，
-  // 两者都是总账的外部进项，必须从餐糖进项一侧扣掉才闭合。
-  - main.totals.glycerolIn - main.totals.proteolysis,
-  '总餐糖进项=组织利用+尿糖+脂解+血池/肝/肌肉/脂肪增量−甘油造糖−蛋白造糖');
+  + (main.state.reserve.proteinStore - P.PROTEIN0)
+  // 甘油来自脂肪池，仍是餐糖之外的进项，要扣掉；蛋白分解已改成「蛋白池 → 血池」的内部转移，
+  // 它同时体现在血池增量和蛋白池减量（proteinStore − PROTEIN0 = −cum.proteolysis）里，
+  // 再扣一次 proteolysis 就是双算，所以这一项去掉才闭合。
+  - main.totals.glycerolIn,
+  '总餐糖进项=组织利用+尿糖+脂解+血池/肝/肌肉/脂肪/蛋白增量−甘油造糖');
 assert.ok(main.rows.some((r) => r.storage > 0), '餐后应出现储存');
 console.log('[测试1] 真实流水逐分钟守恒、四路分账、无双扣：通过');
 
@@ -103,11 +108,12 @@ const fast = simulate({ flows: emptyDigest.flows });
 near(fast.totals.mealIn, 0, '空腹餐糖为零');
 assert.ok(fast.totals.liverOut > 0, '空腹须有肝净输出支撑');
 near(fast.totals.liverOut, P.G0 - fast.state.reserve.liverGlycogen, '空腹肝输出=肝糖原净下降');
-// 右端加蛋白造糖：空腹时肝糖原尚未见底，身体也会小量分解肌肉蛋白补糖，
-// 这是「空腹身体自己造糖」的进项，不是为了让断言好过而放宽阈值。
-near(fast.state.circulation.glucosePool + fast.state.reserve.liverGlycogen,
-  P.B0 + P.G0 - P.REST_USE * DURATION + fast.totals.glycerolIn + fast.totals.proteolysis,
-  '空腹血池+肝糖原=初值−实际时长×静息消耗+甘油造糖+蛋白造糖（非假冒临床值）');
+// 蛋白进账后，proteolysis 是蛋白池搬到血池的内部转移，不再是外部进项。
+// 左端加上当前 proteinStore，右端用 PROTEIN0 顶上初始存量：
+// proteinStore = PROTEIN0 − cum.proteolysis，两边各换一次，旧的 + cum.proteolysis 就被抵掉，账仍闭合。
+near(fast.state.circulation.glucosePool + fast.state.reserve.liverGlycogen + fast.state.reserve.proteinStore,
+  P.B0 + P.G0 + P.PROTEIN0 - P.REST_USE * DURATION + fast.totals.glycerolIn,
+  '空腹血池+肝糖原+蛋白=初值−实际时长×静息消耗+甘油造糖（非假冒临床值）');
 assert.ok(fast.state.circulation.glucosePool > 0, '空腹血池不得归零');
 console.log('[测试2] 空腹实际时长×静息消耗、肝输出支撑：通过');
 
@@ -243,6 +249,52 @@ console.log(`[测试10] 断肝两天：血糖最低 ${noLiverMin.toFixed(2)}、�
   + `蛋白累计 ${fast2d.totals.proteolysis.toFixed(2)} → ${noLiver2d.totals.proteolysis.toFixed(2)} g（多顶了 `
   + `${(noLiver2d.totals.proteolysis - fast2d.totals.proteolysis).toFixed(2)} g）`);
 
+// ---- 测试 11：蛋白拆完就没了，报警才亮 ----
+// 100 g 在「空腹两天」里只拆得掉 66.46 g（与测试 8 同速），还轮不到耗尽；先把这个实测事实钉住，
+// 再把空腹窗口延长到 4320 min，让蛋白真的见底，验「拆完 → 造糖停 → 血糖掉 → 报警亮」。
+const lowProt2d = simulate({ flows: fast2dFlows, initial: { reserve: { proteinStore: 100 } } });
+near(lowProt2d.state.reserve.proteinStore, 100 - lowProt2d.totals.proteolysis, '两天窗口蛋白只减不增');
+assert.equal(lowProt2d.totals.hypoMinutes, 0, '100 g 撑得住两天，两天窗口不该报警');
+const drainedFlows = Array.from({ length: 4320 }, (_, i) => ({ t: i + 1, absorb: { carb: 0 } }));
+const drained = simulate({ flows: drainedFlows, initial: { reserve: { proteinStore: 100 } } });
+const emptyProtIdx = drained.rows.findIndex((r) => r.proteinStore <= 1e-9);
+assert.ok(emptyProtIdx >= 0, `100 g 蛋白应被拆完：proteinMin=${drained.totals.proteinMin.toFixed(2)}`);
+near(drained.totals.proteolysis, 100, '蛋白累计分解恰等于初始储量 100 g');
+near(drained.totals.proteinMin, 0, '全程最低蛋白储量归零');
+// 见底那一步还在拆最后一点（proteolysis = 当时剩下的蛋白），从下一步起才一滴也出不来。
+for (let i = emptyProtIdx; i < drained.rows.length; i++) {
+  near(drained.rows[i].proteinStore, 0, `t=${i + 1} 蛋白见底后不再为负`);
+  assert.ok(drained.rows[i].proteolysis >= 0, `t=${i + 1} proteolysis 不得为负`);
+}
+for (let i = emptyProtIdx + 1; i < drained.rows.length; i++) {
+  near(drained.rows[i].proteolysis, 0, `t=${i + 1} 蛋白见底后 proteolysis 归零`);
+}
+// 耗尽之前血糖靠蛋白+甘油顶住，不报警；耗尽之后血池失去这份进项，持续下掉。
+assert.ok(drained.rows.slice(0, emptyProtIdx).every((r) => r.hypoSeverity === 0),
+  '蛋白没拆完前不该报警');
+const gluAtDrain = drained.rows[emptyProtIdx].glucosePool;
+const gluAtEnd = drained.state.circulation.glucosePool;
+assert.ok(gluAtEnd < gluAtDrain - 0.5, `蛋白耗尽后血糖应继续下掉：${gluAtDrain.toFixed(2)} → ${gluAtEnd.toFixed(2)}`);
+const firstAlarmIdx = drained.rows.findIndex((r) => r.hypoSeverity > 0);
+const fullAlarmIdx = drained.rows.findIndex((r) => r.hypoSeverity >= 1 - 1e-9);
+assert.ok(firstAlarmIdx > emptyProtIdx, `报警首次须晚于蛋白耗尽：t=${firstAlarmIdx + 1}`);
+assert.ok(fullAlarmIdx >= firstAlarmIdx, `报满须晚于报警首次：t=${fullAlarmIdx + 1}`);
+assert.ok(drained.totals.hypoMinutes > 0, `报警累计分钟须大于零：${drained.totals.hypoMinutes}`);
+const afterDrainTrack = [0, 60, 120, 240, 360, 480, 600]
+  .filter((m) => emptyProtIdx + m < drained.rows.length)
+  .map((m) => `t=${emptyProtIdx + 1 + m}:${drained.rows[emptyProtIdx + m].glucosePool.toFixed(2)}`);
+console.log(`[测试11] 蛋白 100 g：空腹两天只拆 ${lowProt2d.totals.proteolysis.toFixed(2)} g（未耗尽、不报警）；`
+  + `延长空腹后 t=${emptyProtIdx + 1} 蛋白耗尽；耗尽后血糖 ${afterDrainTrack.join('  ')}；`
+  + `报警首次 t=${firstAlarmIdx + 1}、报满 t=${fullAlarmIdx + 1}、报警累计 ${drained.totals.hypoMinutes} min`);
+
+// ---- 测试 12：蛋白充足是对照，报警只在储备真的没了的时候亮 ----
+const fullProt = simulate({ flows: fast2dFlows, initial: { reserve: { proteinStore: P.PROTEIN0 } } });
+assert.equal(fullProt.totals.hypoMinutes, 0, '蛋白充足空腹两天不该报警');
+assert.deepEqual(fullProt.totals, fast2d.totals, '显式传满额初值与不传 initial 行为逐位一致');
+console.log(`[测试12] 蛋白充足 ${P.PROTEIN0} g 空腹两天：蛋白最低 ${fullProt.totals.proteinMin.toFixed(2)} g、`
+  + `累计分解 ${fullProt.totals.proteolysis.toFixed(2)} g、血糖最低 ${Math.min(...fullProt.rows.map((r) => r.glucosePool)).toFixed(2)}、`
+  + `报警累计 ${fullProt.totals.hypoMinutes} min`);
+
 // ---- 输出 ----
 const range = (key) => {
   const xs = main.rows.map((r) => r[key]);
@@ -270,18 +322,37 @@ export function newState() {
       liverGlycogen: P.G0,                // 肝糖原，本模块写者
       muscleGlycogen: P.M0,               // 肌肉糖原，本模块第三池
       fatStore: P.FAT0,                   // 脂肪储备，本模块第四池
+      proteinStore: P.PROTEIN0,           // 可动员的肌肉蛋白储备，本模块第五池；只出不进
     },
   };
 }
 
-export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true } = {}) {
+export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true, initial } = {}) {
   assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
   const st = newState();
+  // 初始覆盖：只改传进来的键，其余保持 newState() 的默认值；不传 initial 时行为逐位不变。
+  // 用键名白名单挡住拼写错误，否则一个错键会静默造出一个新池子，守恒式就漏账。
+  if (initial) {
+    for (const zone of ['circulation', 'reserve']) {
+      const patch = initial[zone];
+      if (!patch) continue;
+      for (const [key, value] of Object.entries(patch)) {
+        assert.ok(Object.hasOwn(st[zone], key), `initial.${zone}.${key} 不是已知状态键`);
+        st[zone][key] = value;
+      }
+    }
+  }
+  assert.ok(st.circulation.glucosePool >= 0, '初始血池非负');
+  assert.ok(st.reserve.liverGlycogen >= 0 && st.reserve.liverGlycogen <= P.G_MAX, '初始肝糖原须在 0~上限');
+  assert.ok(st.reserve.muscleGlycogen >= 0 && st.reserve.muscleGlycogen <= P.M_MAX, '初始肌肉糖原须在 0~上限');
+  assert.ok(st.reserve.fatStore >= 0, '初始脂肪储备非负');
+  assert.ok(st.reserve.proteinStore >= 0 && st.reserve.proteinStore <= P.PROTEIN0, '初始蛋白储备须在 0~上限');
   const rows = [];
   const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0,
-    lipolysis: 0, ffaRelease: 0, glycerolIn: 0, proteolysis: 0, hypoMinutes: 0 };
+    lipolysis: 0, ffaRelease: 0, glycerolIn: 0, proteolysis: 0, proteinMin: st.reserve.proteinStore, hypoMinutes: 0 };
   for (let t = 1; t <= flows.length; t++) {
     const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals);
+    totals.proteinMin = Math.min(totals.proteinMin, st.reserve.proteinStore);
     rows.push(row);
   }
   return { state: st, rows, totals };
@@ -315,11 +386,15 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const ffaRelease = lipolysis * (1 - P.GLYCEROL_FRACTION); // 只作读数，本单不参与利用计算
 
   // 血糖掉到基线以下时，肌肉分解释放氨基酸，进肝的糖异生入口；每天封顶 AMINO_PER_DAY。
-  // 模型只跟踪糖和脂肪，肌肉蛋白总量不计账：这份糖等于承认了一个很小的外部进项，守恒式要补上。
+  // 蛋白现在进了账：第 3 个参数是本步开始时蛋白池里还剩多少，拆完就一滴也出不来。
+  // 【设计】换算：1 g 蛋白 → 1 g 葡萄糖（真实约 0.6，取 1 是为了守恒式干净），蛋白池只减不增。
+  const proteinBefore = st.reserve.proteinStore;
   const gluGap = Math.max(0, P.B0 - poolBefore);
-  const proteolysis = Math.min(P.AMINO_PER_DAY / 1440, P.K_PROT * gluGap);
+  const proteolysis = Math.min(P.AMINO_PER_DAY / 1440, P.K_PROT * gluGap, proteinBefore);
+  const newProtein = proteinBefore - proteolysis;
   assert.ok(proteolysis >= 0 && proteolysis <= P.AMINO_PER_DAY / 1440 + 1e-9,
     `t=${t} 蛋白分解须非负且不超日上限`);
+  assert.ok(newProtein >= -1e-9, `t=${t} 蛋白储备为负：${newProtein}`);
 
   // 互补：肝储存与肝输出同一步只留一个（防双扣）；肌肉不是肝，断肝时照常摄糖。
   let storage = 0;
@@ -347,8 +422,10 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
     `t=${t} 肝产糖各入口须为有限非负数`);
   const directStorage = Math.min(toStorage, Math.max(0, P.G_MAX - (glyBefore + storage - liverOut)));
   const storageOverflow = toStorage - directStorage;
-  // lactateIn / aminoIn / toStorage 是外部（肝模型）传进来的；proteolysis 是身体自己分解肌肉蛋白放出的，
-  // 两者都进同一条糖异生入口，但来源不同，不能混成一个变量。
+  // lactateIn / aminoIn / toStorage 是外部（肝模型）传进来的；proteolysis 和 glycerolIn 是体内储备
+  // （蛋白池 / 脂肪池）搬到血池的内部转移。四者都进同一条糖异生入口，但来源不同，不能混成一个变量。
+  // hepaticIn 保留 proteolysis 是因为血池确实收到这份糖；守恒式里另用 newProtein/proteinBefore 把它
+  // 记成内部转移，不再当外部进项，两处口径不同，不能重复相加。
   const hepaticIn = lactateIn + aminoIn + proteolysis + glycerolIn + storageOverflow;
 
   // 肌肉糖原只在活动时分解，补进血池：肝产糖之外的另一个进项，静息时 activity=0 一点不动。
@@ -382,14 +459,18 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   // 脂肪池少了整份 lipolysis，其中甘油经 hepaticIn 回到血池、FFA 不再回来；右端 hepaticIn 已含甘油，
   // 左端补一份 lipolysis 抵消 newFat 里的扣减，守恒式才闭合。
   // 转脂（lipogenesis）已经在 newFat 里，不再单列；尿糖（excretion）是真正离开的，留在左端。
-  // proteolysis 已含在右端的 hepaticIn 里（本步进项），不必再单列；逐分钟与总账那两条才要显式补。
-  near(newPool + newGly + newM + newFat + excretion + lipolysis,
-    poolBefore + glyBefore + mBefore + fatBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
+  // 蛋白池少了 proteolysis（左端 newProtein = proteinBefore − proteolysis），这份糖经 hepaticIn 进了血池。
+  // 右端 hepaticIn 里那笔 proteolysis 必须减掉：它是内部转移，不是外部进项；只减这一笔、不动 hepaticIn，
+  // 免得血池那一侧的进项被重复算成两份。净效果是右端多一个 proteinBefore，恰与左端减掉的 proteolysis 相消。
+  near(newPool + newGly + newM + newFat + newProtein + excretion + lipolysis,
+    poolBefore + glyBefore + mBefore + fatBefore + proteinBefore + mealIn + hepaticIn + directStorage
+    - utilization - proteolysis, `t=${t} 单步守恒`);
 
   st.circulation.glucosePool = newPool;
   st.reserve.liverGlycogen = newGly;
   st.reserve.muscleGlycogen = newM;
   st.reserve.fatStore = newFat;
+  st.reserve.proteinStore = newProtein;
   totals.mealIn += mealIn;
   totals.liverOut += liverOut;
   totals.storage += storage;
@@ -417,6 +498,6 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
     lipolysis, ffaRelease, proteolysis, hypoSeverity,
     ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
     poolBefore, glyBefore, mBefore, glucosePool: newPool, liverGlycogen: newGly, muscleGlycogen: newM,
-    fatStore: newFat, cum,
+    fatStore: newFat, proteinStore: newProtein, cum,
   };
 }

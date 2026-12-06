@@ -1208,13 +1208,16 @@ const endBlood = GLU.B0 + glucoseTotals.mealIn + glucoseTotals.lactateIn + gluco
   // 肌肉糖原分解回血是进项，肌肉摄糖是去处；两项都得算进血池闭合。
   + glucoseTotals.storageOverflow + glucoseTotals.liverOut + (glucoseTotals.muscleUse ?? 0)
   // 脂解出的甘油经肝糖异生进血池，是新增的进项，少这一项血糖来源和去向就闭不上。
-  // 蛋白分解同理：糖来自未跟踪的肌肉蛋白，是外部进项，闭合必须补上。
-  + glucoseTotals.glycerolIn + (glucoseTotals.proteolysis ?? 0)
+  // 蛋白分解不再是外部进项：它是蛋白池 → 血池的内部转移。等式左端（库存侧）加当前 proteinStore，
+  // 右端（流量侧）用初始 PROTEIN0 顶上；PROTEIN0 − proteinStore = Σproteolysis，正好补回血池那笔。
+  + glucoseTotals.glycerolIn
   - glucoseTotals.storage - (glucoseTotals.musclePick ?? 0) - glucoseTotals.utilization
   // 转脂肪和尿糖这两条也是离开血池的量，等式少一项就闭不上。
   - (glucoseTotals.lipogenesis ?? 0) - (glucoseTotals.excretion ?? 0);
 const endGlycogen = GLU.G0 + glucoseTotals.storage + glucoseTotals.directStorage - glucoseTotals.liverOut;
-assert.ok(Math.abs(endBlood - baseSnap.energy.circulation.glucosePool) < 1e-7, '血糖累计来源和去向闭合');
+assert.ok(Math.abs(endBlood + GLU.PROTEIN0
+  - (baseSnap.energy.circulation.glucosePool + baseSnap.energy.reserve.proteinStore)) < 1e-7,
+  '血糖累计来源和去向闭合');
 assert.ok(Math.abs(endGlycogen - baseSnap.energy.reserve.liverGlycogen) < 1e-7, '肝糖原累计进出闭合');
 // 独立满仓对照隔离储存份额：无餐糖、无糖原释放，溢出进入血中一次。
 const fullReserve = glucoseNewState();
