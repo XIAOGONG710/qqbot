@@ -112,6 +112,15 @@ const lateWake = F('wake-late', K.WAKE, at(DAY2, '07:00'));
 // 基础工具
 // ---------------------------------------------------------------------------
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// 消化活跃度 0–1：胃里还有多少东西（水 + 三大营养素 + 残渣，满 600 g 封顶）。
+// 循环的餐后内脏充血与消化的灌注倍率读同一个信号，保证「吃得多→血流高→吸收快」是一条链。
+function visceraLoadOf(snap) {
+  const st = snap?.digestion?.stomach;
+  if (!st) return 0;
+  const load = (st.w ?? 0) + (st.carb ?? 0) + (st.protein ?? 0) + (st.fat ?? 0) + (st.res ?? 0);
+  return clamp(load / 600, 0, 1);
+}
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const stable = (x) => {
   if (x === null || typeof x !== 'object') return JSON.stringify(x);
@@ -409,6 +418,9 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   // 体温与交感张力只能给上一分钟末的值：血糖、循环先算，呼吸与体温后算，这是同一分钟内的先后。
   const prevCoreTemp = b.thermal ? b.thermal.core / THERM.C_CORE : null;
   const prevSympathetic = b.neural ? b.neural.sym : null;
+  // 消化活跃度 0–1：胃里还有多少东西（满 600 g 封顶）。餐后内脏充血与吸收加快都读这一个信号，
+  // 这样「吃得多→内脏血流高→吸收快」是一条链，不会被餐前走路抽走的血搅进来。
+  const visceraLoad = () => visceraLoadOf(snap);
   const circ = circSim({
     from: b.circulation, until: t * 60, standAtSecond: (sec) => poseFlow.rising.has(sec), dayMode: true, volumeScale,
     activityOf: (sec) => clamp(effortAt(sec) / 2, 0, 1),
@@ -418,6 +430,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     // 免疫→循环：发烧心率升、外周阻力降。用本分钟已推进的病程强度（:886 设的 b.immune）；
     // 首分钟还没设时按 0 给。缺省不接。
     immuneOf: opts.connectImmuneToCirc === false ? null : () => b.immune?.course ?? 0,
+    // 消化→循环：胃里还有东西 = 正在消化，内脏血流餐后充血。按胃内容量折算 0–1（满 600 g 封顶）。
+    digestiveOf: opts.connectDigestionToCirc === false ? null : visceraLoad,
   });
   b.circulation = circ.state;
 
@@ -702,10 +716,10 @@ function settleTo(snap, target, opts = {}) {
       drive: () => ({
         sympathetic: Math.max(0, Math.min(1, snap.body.neural.sym)),
         vagal: snap.body.neural.par,
-        // 内脏灌注倍率：上一分钟的内脏血流相对第一分钟基线。
-        // 默认不接：模型的内脏血流还不随进食变化（餐后充血没建模），拿活动态的血流缩放吸收会跑偏，
-        // 所以先只在显式 opts.connectVisceralFlow === true 时启用，等餐后充血补上再改默认。
-        perfusion: opts.connectVisceralFlow === true ? (snap.body.perfusion?.viscera ?? 1) : 1,
+        // 内脏灌注倍率：餐后内脏充血（同一份 visceraLoad），满负荷 +30% 吸收。
+        // 不直接拿实测 visceraFlow 做比值——那会把餐前走路抽走的血也算进来，等于把运动对消化的
+        // 影响算两遍（交感那条已经压了排空）。
+        perfusion: opts.connectVisceralFlow === false ? 1 : 1 + 0.3 * visceraLoadOf(snap),
       }),
     });
     snap.digestion = digest.state;
@@ -2224,11 +2238,11 @@ if (!OUTDOOR_SAMPLES) {
   // 各动了 1e-5 量级（340.2339488981755 → 340.2339551586989、0.1767717003394053 → 0.17676426130073536、
   // 351.44139678048623 → 351.4414010758878）：交感改心率、心率改体液、体液改渗透压，再回到激素。
   // 睡眠债与褪黑素一格没动，说明被牵动的只是这条慢回路，不是睡眠或昼夜节律。
-  assert.equal(mainAt[1892].cortisol, 340.2339551586989, '整分钟边界醒转：皮质醇（交感→循环慢回路后）');
+  assert.equal(mainAt[1892].cortisol, 340.2339551607065, '整分钟边界醒转：皮质醇（交感→循环慢回路后）');
   assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
   assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
-  assert.equal(mainAt[END].arousal, 0.17676426130073536, `全天末神经张力（交感→循环慢回路后）：${mainAt[END].arousal}`);
-  assert.equal(mainAt[END].cortisol, 351.4414010758878, `全天末皮质醇（交感→循环慢回路后）：${mainAt[END].cortisol}`);
+  assert.equal(mainAt[END].arousal, 0.1768432572621843, `全天末神经张力（交感→循环慢回路后）：${mainAt[END].arousal}`);
+  assert.equal(mainAt[END].cortisol, 351.4414010772651, `全天末皮质醇（交感→循环慢回路后）：${mainAt[END].cortisol}`);
   assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
 }
 const relative = (a, b) => Math.abs(a - b) / Math.abs(a);

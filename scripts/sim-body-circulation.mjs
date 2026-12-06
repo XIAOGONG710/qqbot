@@ -70,6 +70,9 @@ const LINK = Object.freeze({
   COLD_TONE: 0.15,                  // 核心温 36.5 起、35.5 满：皮肤血管局部收缩、阻力升
   // 免疫病程强度(0–1) → 循环：发烧心率升、皮肤血管扩张阻力降；满强度取 +10 bpm / ×(1−0.1)。
   IMMUNE_HR: 10, IMMUNE_TONE: 0.1,
+  // 消化活跃度(0–1) → 内脏血流：餐后充血，满强度内脏电导 +60%（真人餐后内脏血流升 30–50% 起、可到翻倍）。
+  // 只抬内脏那一份，其余区靠归一化自然让出，总血流仍受 CO 约束。
+  FED_VISCERA_GAIN: 0.6,
 });
 const CAO2 = 1.34 * P.HB * P.SPO2 / 100 + 0.003 * P.PAO2; // mL O2/L ≈171，全程固定
 // 静息基线肾供血：由既有静息量推导，不另立一套真相。
@@ -116,10 +119,13 @@ export function simulate({
   coreTempOf = null, sympatheticOf = null,
   // N4 注入：免疫病程强度(0–1)，(sec) => number|null；缺省时不影响任何输出。
   immuneOf = null,
+  // N5 注入：消化活跃度(0–1)，(sec) => number|null；缺省时内脏血流与改动前逐位相同。
+  digestiveOf = null,
 } = {}) {
   assert.ok(coreTempOf == null || typeof coreTempOf === 'function', 'coreTempOf 须是 (sec) => number|null');
   assert.ok(sympatheticOf == null || typeof sympatheticOf === 'function', 'sympatheticOf 须是 (sec) => number|null');
   assert.ok(immuneOf == null || typeof immuneOf === 'function', 'immuneOf 须是 (sec) => number|null');
+  assert.ok(digestiveOf == null || typeof digestiveOf === 'function', 'digestiveOf 须是 (sec) => number|null');
   assert.ok(Number.isFinite(preloadBias) && preloadBias > 0, '前负荷偏置须为有限正数');
   assert.ok(Number.isFinite(pvPreloadExp) && pvPreloadExp >= 0, 'PV 前负荷弹性须为有限非负数');
   assert.ok(Number.isFinite(afterloadSensitivity) && afterloadSensitivity >= 0, '后负荷敏感度须为有限非负数');
@@ -272,7 +278,11 @@ export function simulate({
     const gRest = 1 - gBrain - gHeart - gMuscle;
     const gKidney = gRest * P.RENAL_OTHER_SHARE;
     const gSkin = gRest * (1 - P.RENAL_OTHER_SHARE) * P.SKIN_SHARE_OF_REST;
-    const gViscera = gRest * (1 - P.RENAL_OTHER_SHARE) * (1 - P.SKIN_SHARE_OF_REST);
+    // 消化活跃度抬内脏电导（餐后充血）。缺省 digestiveOf 为 null 时增益取 1，逐位不变。
+    const visceraGain = digestiveOf == null
+      ? 1
+      : 1 + LINK.FED_VISCERA_GAIN * clamp(Number(digestiveOf(t)) || 0, 0, 1);
+    const gViscera = gRest * (1 - P.RENAL_OTHER_SHARE) * (1 - P.SKIN_SHARE_OF_REST) * visceraGain;
     const gSum = gBrain + gHeart + gMuscle + gKidney + gSkin + gViscera;
     const renalFlow = total * gKidney / gSum;
     const skinFlow = total * gSkin / gSum;
@@ -604,5 +614,33 @@ const maxResidual = Math.max(...main.rows.map((r) => Math.abs(
   r.heartFlow + r.brainFlow + r.muscleFlow + r.otherFlow - r.total,
 )));
 console.log(`\n分区合计最大残差 ${maxResidual.toExponential(2)}；血量恒 ${P.TOTAL} mL；CaO₂ ${CAO2.toFixed(1)} mL O2/L`);
+
+// ===========================================================================
+// N5 — 消化活跃度抬内脏血流（餐后充血）。只加这一条，前面任何断言都没改。
+// ===========================================================================
+{
+  // 25. 缺省不变：不传 digestiveOf 时增益取 1，与显式 digestiveOf: () => 0 逐位相同。
+  //     （`x * 1` 在浮点上精确，所以缺省路径与改动前逐位等价。）
+  const plain = simulate({ until: 300 }).rows.at(-1);
+  const zero = simulate({ until: 300, digestiveOf: () => 0 }).rows.at(-1);
+  assert.deepEqual(plain, zero, '缺省内脏增益须与显式 0 逐位相同');
+
+  // 26. 满强度消化：内脏血流升高、皮肤与肾让出，总量仍等于 CO。
+  const fed = simulate({ until: 300, digestiveOf: () => 1 }).rows.at(-1);
+  assert.ok(fed.visceraFlow > plain.visceraFlow,
+    `餐后内脏血流须升高：${fed.visceraFlow} > ${plain.visceraFlow}`);
+  assert.ok(fed.skinFlow < plain.skinFlow, `餐后皮肤血流让出：${fed.skinFlow} < ${plain.skinFlow}`);
+  assert.ok(Math.abs(fed.heartFlow + fed.brainFlow + fed.muscleFlow + fed.otherFlow - fed.total) < 1e-6,
+    '餐后分区合计仍等于总输出');
+
+  // 27. 半强度落在两者之间，不是跳变。
+  const half = simulate({ until: 300, digestiveOf: () => 0.5 }).rows.at(-1);
+  assert.ok(half.visceraFlow > plain.visceraFlow && half.visceraFlow < fed.visceraFlow,
+    `半强度介于中间：${plain.visceraFlow} < ${half.visceraFlow} < ${fed.visceraFlow}`);
+
+  console.log(`[测试25] 消化活跃度抬内脏血流：缺省逐位不变 + 餐后充血 + 总量守恒：通过`);
+  console.log(`  内脏血流 缺省 ${plain.visceraFlow.toFixed(1)} → 半强度 ${half.visceraFlow.toFixed(1)} → 满强度 ${fed.visceraFlow.toFixed(1)} mL/min（皮肤 ${plain.skinFlow.toFixed(1)} → ${fed.skinFlow.toFixed(1)}）`);
+}
+
 console.log('说明：以上全是【设计】低阶取值（见规格第九节），非生理拟合、非临床，不接线上/生产数据。');
 }
