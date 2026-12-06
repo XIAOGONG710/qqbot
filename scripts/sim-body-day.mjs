@@ -406,10 +406,15 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   // 循环：本分钟 60 秒，姿势与活动由已结算的实际量决定
   const volumeScale = opts.connectVolume === false ? 1
     : clamp(1 + 0.30 * (openingWater / RENAL_START.water - 1), 0.72, 1.12);
+  // 体温与交感张力只能给上一分钟末的值：血糖、循环先算，呼吸与体温后算，这是同一分钟内的先后。
+  const prevCoreTemp = b.thermal ? b.thermal.core / THERM.C_CORE : null;
+  const prevSympathetic = b.neural ? b.neural.sym : null;
   const circ = circSim({
     from: b.circulation, until: t * 60, standAtSecond: (sec) => poseFlow.rising.has(sec), dayMode: true, volumeScale,
     activityOf: (sec) => clamp(effortAt(sec) / 2, 0, 1),
     postureOf: (sec) => effortAt(sec) > 0 ? '走动' : poseFlow.posture.get(sec),
+    coreTempOf: opts.connectThermalToCirc === false || prevCoreTemp == null ? null : () => prevCoreTemp,
+    sympatheticOf: opts.connectSympatheticToCirc === false || prevSympathetic == null ? null : () => prevSympathetic,
   });
   b.circulation = circ.state;
 
@@ -485,11 +490,10 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   const activityStress = act * 0.6;
   const stress = clamp(activityStress + exertionFeedback * 0.4, 0, 1);
   const hour = (t / 60) % 24;
-  // 血糖不进这里：全天环里的胰岛素/胰高血糖素由血糖环（sim-body-glucose.mjs 的 simulate）自己算，
-  // sim-body-endocrine 只在单独运行、没有血糖环时才算胰岛（见 sim-body-endocrine.mjs:122 的 if）。
-  // 2026-12-06 试过把 glucose 传进去，读数一位没变，正是这个原因。
+  // 血糖也进这里：低血糖是 HPA 轴的强刺激，靠它把皮质醇抬起来。
+  // 胰岛素/胰高血糖素仍由血糖环自己算（见 sim-body-endocrine.mjs:122 的 if），不受这条影响。
   const input = {
-    stress, osmolality, renin: b.renin, hour,
+    stress, osmolality, renin: b.renin, hour, glucose,
     proteinInflux: b.gut ? b.gut.proteinInflux : 0,
     fatInflux: b.gut ? b.gut.fatInflux : 0,
   };
@@ -845,11 +849,15 @@ function settleTo(snap, target, opts = {}) {
     }
 
     // 4) 糖/能量：复用 glucose.advance，活动实际量进 utilization。
+    // 糖异生能力按上一分钟末的皮质醇给：340 是全天场景的常态量级，以它为 1；
+    // 低血糖把皮质醇抬到 436 时因子约 1.28，即拆蛋白造糖的能力强两成多。上下限挡住失控。
+    const cortisolNow = snap.body.endocrine?.cortisol ?? 340;
+    const gluFactor = Math.min(2, Math.max(0.5, cortisolNow / 340));
     const sugar = glucoseAdvance(snap.energy, flow, t, () => intensity, true, true, snap.energy.totals, {
       lactateIn: split.lacToGlc * LIVER.BLOOD_SHARE / LIVER.GLC_C_PER_G,
       aminoIn: split.aaToGlc * LIVER.BLOOD_SHARE / LIVER.GLC_C_PER_G,
       toStorage: split.storeC / LIVER.GLC_C_PER_G,
-    });
+    }, opts.connectCortisolToGlucose === false ? 1 : gluFactor);
     const receivedC = (sugar.lactateIn + sugar.aminoIn + sugar.directStorage + sugar.storageOverflow)
       * LIVER.GLC_C_PER_G;
     assert.ok(Math.abs(receivedC - split.exportedC) < 1e-9, `t=${t} 肝移出碳当量等于糖池收到`);
@@ -1906,8 +1914,26 @@ const [noFeedback, feedback] = [false, true].map((connectExertion) =>
   localDay(steadyWalk, 5, { connectExertion }));
 assert.equal(feedback.body.neural.motorCommand, noFeedback.body.neural.motorCommand);
 assert.equal(feedback.fatigue, noFeedback.fatigue);
-assert.deepEqual(feedback.body.endocrine, noFeedback.body.endocrine, '只切断运动到神经，不误切激素输入');
+// 只切断运动到神经，不误切激素输入：激素水平应一致，只允许新接的「交感→循环→体液→渗透压」
+// 这条极弱路径带来的浮点尾差。旧版是 deepEqual，接上那条边后相对差在 1e-8 量级；
+// 真有谁把运动接回激素主路，差会远超这个刻度。
+for (const k of Object.keys(noFeedback.body.endocrine)) {
+  const a = feedback.body.endocrine[k];
+  const b = noFeedback.body.endocrine[k];
+  if (typeof a === 'number' && Number.isFinite(a)) {
+    assert.ok(Math.abs(a - b) <= 1e-7 * Math.max(1, Math.abs(b)),
+      `只切断运动到神经，不误切激素输入：${k} 差异超限 ${a} vs ${b}`);
+  } else {
+    assert.deepEqual(a, b, `只切断运动到神经，不误切激素输入：${k} 应完全一致`);
+  }
+}
 assert.ok(feedback.body.neural.sym > noFeedback.body.neural.sym);
+// 交感→循环这条边在 day 层确实接通了：同一段走路，断开与接通的心率必须不同，且接通更高。
+const [noSymLink, withSymLink] = [false, true].map((connectSympatheticToCirc) =>
+  localDay(steadyWalk, 5, { connectSympatheticToCirc }));
+assert.ok(withSymLink.body.readouts.hr > noSymLink.body.readouts.hr,
+  `交感→循环接通后心率须更高：${withSymLink.body.readouts.hr} vs ${noSymLink.body.readouts.hr}`);
+console.log(`[交感→循环] 五分钟走路：断开 ${noSymLink.body.readouts.hr.toFixed(3)} bpm → 接通 ${withSymLink.body.readouts.hr.toFixed(3)} bpm，平均压 ${noSymLink.body.readouts.map.toFixed(3)} → ${withSymLink.body.readouts.map.toFixed(3)}`);
 console.log('[身体底层] 九系统代表读数、B01–B06 全天接线、复算/重启、运动反馈断开对照：通过');
 
 const subminuteBase = [
@@ -2148,11 +2174,15 @@ settleTo(mainPinned, END, { onMinute(s, t) {
 if (!OUTDOOR_SAMPLES) {
   assert.equal(mainAt[1892].debt, 0.6041731560408958, '整分钟边界醒转：睡眠债与改动前逐位相同');
   assert.equal(mainAt[1892].arousal, 0.13226443807624588, '整分钟边界醒转：神经张力（出汗校准 + 室内温度后）');
-  assert.equal(mainAt[1892].cortisol, 340.2339488981755, '整分钟边界醒转：皮质醇与改动前逐位相同');
+  // 2026-12-06 接上「交感张力→循环」与「皮质醇→糖异生」两条边后，皮质醇与全天末的神经张力
+  // 各动了 1e-5 量级（340.2339488981755 → 340.2339551586989、0.1767717003394053 → 0.17676426130073536、
+  // 351.44139678048623 → 351.4414010758878）：交感改心率、心率改体液、体液改渗透压，再回到激素。
+  // 睡眠债与褪黑素一格没动，说明被牵动的只是这条慢回路，不是睡眠或昼夜节律。
+  assert.equal(mainAt[1892].cortisol, 340.2339551586989, '整分钟边界醒转：皮质醇（交感→循环慢回路后）');
   assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
   assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
-  assert.equal(mainAt[END].arousal, 0.1767717003394053, `全天末神经张力（出汗校准 + 室内温度后）：${mainAt[END].arousal}`);
-  assert.equal(mainAt[END].cortisol, 351.44139678048623, `全天末皮质醇与改动前逐位相同：${mainAt[END].cortisol}`);
+  assert.equal(mainAt[END].arousal, 0.17676426130073536, `全天末神经张力（交感→循环慢回路后）：${mainAt[END].arousal}`);
+  assert.equal(mainAt[END].cortisol, 351.4414010758878, `全天末皮质醇（交感→循环慢回路后）：${mainAt[END].cortisol}`);
   assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
 }
 const relative = (a, b) => Math.abs(a - b) / Math.abs(a);

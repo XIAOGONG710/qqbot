@@ -295,6 +295,30 @@ console.log(`[测试12] 蛋白充足 ${P.PROTEIN0} g 空腹两天：蛋白最低
   + `累计分解 ${fullProt.totals.proteolysis.toFixed(2)} g、血糖最低 ${Math.min(...fullProt.rows.map((r) => r.glucosePool)).toFixed(2)}、`
   + `报警累计 ${fullProt.totals.hypoMinutes} min`);
 
+// ---- 测试 13：糖异生能力因子（task-glucose-cortisol）----
+// 主线场景血糖全程 4.60~9.23 g、不低于 1；因子 2 时每分钟蛋白分解仍在既有日上限护栏内。
+const factorBase = simulate({ flows: digest.flows });
+// 缺省逐位相同：钉住血糖峰值、肝糖原终值、蛋白累计
+assert.equal(Math.max(...factorBase.rows.map((r) => r.glucosePool)), 9.229387748781503,
+  '缺省因子：血糖峰值与改动前逐位相同');
+assert.equal(factorBase.state.reserve.liverGlycogen, 65.77983920081559,
+  '缺省因子：肝糖原终值与改动前逐位相同');
+assert.equal(factorBase.totals.proteolysis, 5.0732153480963404,
+  '缺省因子：蛋白累计与改动前逐位相同');
+// 因子生效：用 4.5 g 起始的 20 分钟短窗。窗口短是因为闭环会负反馈：新糖把血池抬高、
+// 缺口被磨平后两条路自己会收敛（长窗稳态比值只有 10/7），短窗才量得到因子本身的力气。
+// 这 20 分钟血糖全程 ≥4.4 g（不低于 1），且每分钟蛋白分解不撞既有日上限护栏。
+const factorFastingFlows = Array.from({ length: 20 }, (_, i) => ({ t: i + 1, absorb: { carb: 0 } }));
+const factorLowInit = { circulation: { glucosePool: 4.5 } };
+const factorBaseFast = simulate({ flows: factorFastingFlows, initial: factorLowInit });
+const factorTwoFast = simulate({ flows: factorFastingFlows, initial: factorLowInit, gluconeogenesisFactor: 2 });
+assert.ok(Math.min(...factorTwoFast.rows.map((r) => r.glucosePool)) >= 1,
+  '因子 2 场景血糖全程不低于 1');
+assert.ok(factorTwoFast.totals.proteolysis > factorBaseFast.totals.proteolysis * 1.5,
+  `因子 2 蛋白累计须至少多 50%：${factorBaseFast.totals.proteolysis.toFixed(3)} → ${factorTwoFast.totals.proteolysis.toFixed(3)} g`);
+console.log(`[测试13] 糖异生因子：缺省逐位不变、因子 2 蛋白累计 ${factorBaseFast.totals.proteolysis.toFixed(3)} → `
+  + `${factorTwoFast.totals.proteolysis.toFixed(3)} g：通过`);
+
 // ---- 输出 ----
 const range = (key) => {
   const xs = main.rows.map((r) => r[key]);
@@ -327,7 +351,8 @@ export function newState() {
   };
 }
 
-export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true, initial } = {}) {
+export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, connectLiver = true, initial,
+  gluconeogenesisFactor = 1 } = {}) {
   assert.ok(Array.isArray(flows) && flows.length > 0, '须传入消化流水');
   const st = newState();
   // 初始覆盖：只改传进来的键，其余保持 newState() 的默认值；不传 initial 时行为逐位不变。
@@ -351,14 +376,16 @@ export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, co
   const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0,
     lipolysis: 0, ffaRelease: 0, glycerolIn: 0, proteolysis: 0, proteinMin: st.reserve.proteinStore, hypoMinutes: 0 };
   for (let t = 1; t <= flows.length; t++) {
-    const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals);
+    const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals, null, gluconeogenesisFactor);
     totals.proteinMin = Math.min(totals.proteinMin, st.reserve.proteinStore);
     rows.push(row);
   }
   return { state: st, rows, totals };
 }
 
-export function advance(st, flow, t, activity, connectMeal, connectLiver, totals, hepatic = null) {
+// gluconeogenesisFactor 只放大「造新糖」的两条路（蛋白分解、甘油），缺省 1 时乘数恰为 1、逐位等价。
+// 糖原分解与胰岛素/胰高血糖素不受它影响；它的新名字放在第 9 个参数，前 8 个调用点（含 day.mjs）不用改。
+export function advance(st, flow, t, activity, connectMeal, connectLiver, totals, hepatic = null, gluconeogenesisFactor = 1) {
   assert.equal(flow.t, t, `流水时刻错位：${flow.t} vs ${t}`);
   const poolBefore = st.circulation.glucosePool;
   const glyBefore = st.reserve.liverGlycogen;
@@ -382,7 +409,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const fatBefore = st.reserve.fatStore;
   const insGap = Math.max(0, P.INS_BASE - insulin);
   const lipolysis = Math.min(fatBefore, P.K_LIPOLYSIS * insGap);
-  const glycerolIn = lipolysis * P.GLYCEROL_FRACTION; // 甘油进肝的糖异生入口，最终进血池
+  const glycerolIn = lipolysis * P.GLYCEROL_FRACTION * gluconeogenesisFactor; // 甘油进肝的糖异生入口，最终进血池
   const ffaRelease = lipolysis * (1 - P.GLYCEROL_FRACTION); // 只作读数，本单不参与利用计算
 
   // 血糖掉到基线以下时，肌肉分解释放氨基酸，进肝的糖异生入口；每天封顶 AMINO_PER_DAY。
@@ -390,9 +417,11 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   // 【设计】换算：1 g 蛋白 → 1 g 葡萄糖（真实约 0.6，取 1 是为了守恒式干净），蛋白池只减不增。
   const proteinBefore = st.reserve.proteinStore;
   const gluGap = Math.max(0, P.B0 - poolBefore);
-  const proteolysis = Math.min(P.AMINO_PER_DAY / 1440, P.K_PROT * gluGap, proteinBefore);
+  const proteolysis = Math.min(P.AMINO_PER_DAY / 1440 * gluconeogenesisFactor,
+    P.K_PROT * gluGap * gluconeogenesisFactor, proteinBefore);
   const newProtein = proteinBefore - proteolysis;
-  assert.ok(proteolysis >= 0 && proteolysis <= P.AMINO_PER_DAY / 1440 + 1e-9,
+  // 上限随糖异生能力因子一起放大：皮质醇高时允许拆得更多，因子 1 时等于原来的日上限。
+  assert.ok(proteolysis >= 0 && proteolysis <= P.AMINO_PER_DAY / 1440 * gluconeogenesisFactor + 1e-9,
     `t=${t} 蛋白分解须非负且不超日上限`);
   assert.ok(newProtein >= -1e-9, `t=${t} 蛋白储备为负：${newProtein}`);
 

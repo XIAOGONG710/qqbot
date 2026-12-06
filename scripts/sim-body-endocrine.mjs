@@ -58,6 +58,9 @@ export const P = {
   // 【设计假设】皮质醇对 ACTH 的直接短环增益。默认 0：两个线性反馈因子相乘无法
   // 恒等于旧的单个因子，保持等价只能关掉；结构保留，K_FB=0 时一并移除。
   K_FB_PIT: 0,
+  // 【设计假设】低血糖对 CRH 的驱动增益（task-glucose-cortisol）。只按方向取值：血糖低 → HPA 轴升。
+  // 门限 4.3/3.0 g 取报警阈值量级；K_HYPO=1.5 为合成刻度，缺省或血糖≥4.3 时乘数恰为 1。
+  K_HYPO: 1.5,
   // 【设计假设】HPT 的合成增益：冷暴露抬 TRH、T3 抑制 TRH、T4 抑制 TSH。
   // 文献只支持方向，不支持数值（Medscape 甲状腺生理、DailyMed TRH 标签）。
   K_TRH_COLD: 1,
@@ -66,6 +69,7 @@ export const P = {
 };
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const clamp01 = (v) => clamp(v, 0, 1);
 const rateFor = (halfLife) => Math.log(2) / halfLife;
 
 // 昼夜相位：hour 0–24，清晨 6–8 点最高、午夜最低。对称余弦的谷会落到 19 点，
@@ -137,10 +141,13 @@ export function step(s, { glucose = null, stress = null, osmolality = null, cold
 
   // ---- HPA：CRH → ACTH → 皮质醇，逐级滞后 ----
   const phase = hour == null ? 1 : P.CIRCADIAN * (0.5 + 0.5 * circadian(hour)) + (1 - P.CIRCADIAN) * 0.5 + 0.5;
-  // 下丘脑层：产生源 = 昼夜相位 × 应激；半衰期 HL.crh；负反馈 = 皮质醇长环。
-  // 写成与旧式逐字相同的运算次序（K_FB 默认 0.4），保证皮质醇轨迹不变。
+  // 低血糖驱动只看 input.glucose：缺省（undefined/null）时 hypoDrive=0、乘数恰为 1，输出逐位不变。
+  // step 是 advance 的唯一递推步，这条路径一接通，advance 的多分钟推进自然生效。
+  const hypoDrive = glucose == null ? 0 : clamp01((4.3 - glucose) / 1.3);
+  // 下丘脑层：产生源 = 昼夜相位 × 应激 × 低血糖驱动；半衰期 HL.crh；负反馈 = 皮质醇长环。
+  // 写成与旧式逐字相同的运算次序（K_FB 默认 0.4），保证缺省路径皮质醇轨迹不变。
   const crhFb = 1 - P.K_FB * (next.cortisol / (P.BASE.cortisol * 2));
-  const crhTarget = P.BASE.crh * (phase * (1 + next.stress * P.K_CRH)) * crhFb;
+  const crhTarget = P.BASE.crh * (phase * (1 + next.stress * P.K_CRH)) * crhFb * (1 + P.K_HYPO * hypoDrive);
   next.crh += (Math.max(0.01, crhTarget) - next.crh) * rateFor(P.HL.crh) * DT;
   // 垂体层：产生源 = CRH；半衰期 HL.acth；负反馈 = 皮质醇短环（默认增益 0，见文件头）。
   const acthFb = 1 - P.K_FB * P.K_FB_PIT * (next.cortisol / P.BASE.cortisol - 1);
@@ -343,6 +350,17 @@ if (import.meta.main) {
     assert.ok(!publicKeys.includes(key), `${key} 不得进入对外读数`);
   }
 
+  // ---- 测试 9：低血糖经 CRH 推皮质醇（task-glucose-cortisol）----
+  const noGlucoseCortisol = advance(initial(), { hour: 12 }, 60).cortisol;
+  assert.equal(noGlucoseCortisol, 302.1709774911583,
+    `缺省 glucose 时 60 min 皮质醇与改动前逐位相同：${noGlucoseCortisol}`);
+  const aboveThreshold = advance(initial(), { hour: 12, glucose: 4.5 }, 60).cortisol;
+  assert.equal(aboveThreshold, noGlucoseCortisol,
+    'glucose=4.5 在门限以上：hypoDrive=0，与不传 glucose 逐位相同');
+  const hypoCortisol = advance(initial(), { hour: 12, glucose: 3.0 }, 60).cortisol;
+  assert.ok(hypoCortisol >= noGlucoseCortisol * 1.15,
+    `低血糖 3.0 g 须把皮质醇抬高至少 15%：${noGlucoseCortisol.toFixed(3)} → ${hypoCortisol.toFixed(3)}`);
+
   console.log('[测试1] 激素半衰期：通过');
   console.log('[测试2] 皮质醇负反馈滞后：通过');
   console.log('[测试3] 悖论式反馈：通过');
@@ -351,6 +369,7 @@ if (import.meta.main) {
   console.log('[测试6] 慢性冷暴露抬 T3：通过');
   console.log('[测试7] HPA 腺体级负反馈：通过');
   console.log('[测试8] HPT 腺体级负反馈与半衰期量级：通过');
+  console.log('[测试9] 低血糖经 CRH 推皮质醇（缺省/阈值/低血糖）：通过');
   console.log(`\n断言数：${assertionCount}，通过数：${assertionCount}（任一失败即抛错、exit 1）`);
 
   console.log('\n--- 内分泌独立模拟（合成单位，非临床校准）---');
@@ -358,5 +377,6 @@ if (import.meta.main) {
   console.log(`  胰岛素 ${highIns.insulin.toFixed(1)}  胰高血糖素 ${gHigh.toFixed(1)}`);
   console.log(`  肾上腺素 ${epiHigh.toFixed(1)} → ${s.epinephrine.toFixed(1)}（停应激 3 个半衰期后）`);
   console.log(`  T3 ${cold3.t3.toFixed(3)}（冷暴露三天）`);
+  console.log(`  低血糖 3.0 g（hour=12, 60 min）皮质醇：${noGlucoseCortisol.toFixed(1)} → ${hypoCortisol.toFixed(1)}（不传 → 低血糖）`);
   console.log('  本验算只核激素水平的半衰期、反馈方向与相位及腺体级结构，不宣称临床数值或个体校准。');
 }

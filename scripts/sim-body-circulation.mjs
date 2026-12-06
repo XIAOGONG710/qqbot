@@ -55,6 +55,20 @@ const P = Object.freeze({
   // N2 器官电导：肾以外剩余电导里皮肤份额【设计】，余下归内脏。
   SKIN_SHARE_OF_REST: 0.25,
 });
+// N3 — 体温与交感张力接入循环的【设计】低阶系数；只在对应注入函数存在时被读到。
+// 两个注入全缺省时这些系数不参与任何运算，缺省路径逐位不变。
+//
+// 血氧不在这里接：低氧对循环的作用在体内是经交感神经中转的
+// （`scripts/sim-body-neural.mjs:79` 的 `symTarget` 已经吃 spo2In），
+// 循环再直接读 spo2 就是把同一条生理链算两遍。所以这里只接两条真正的局部/中枢边：
+//   · 核心温 → 皮肤血管的局部舒缩（不经过中枢，和交感那条是两套）
+//   · 交感张力 → 心率与阻力（但只取「超出静息基线」的部分，静息基线已经算在 HR0 里）
+const LINK = Object.freeze({
+  SYM_BASE: 0.3,                    // 神经模块静息交感基线（sim-body-neural.mjs 的 P.initial().sym）
+  SYM_HR: 18, SYM_TONE: 0.2,        // 交感超出静息的部分 → 心率与阻力
+  HEAT_TONE: 0.2,                   // 核心温 37.0 起、38.5 满：皮肤血管局部扩张、阻力降
+  COLD_TONE: 0.15,                  // 核心温 36.5 起、35.5 满：皮肤血管局部收缩、阻力升
+});
 const CAO2 = 1.34 * P.HB * P.SPO2 / 100 + 0.003 * P.PAO2; // mL O2/L ≈171，全程固定
 // 静息基线肾供血：由既有静息量推导，不另立一套真相。
 const REST_CO = P.HR0 * P.SV_PER_ML * P.CENTRAL0; // 4900 mL/min
@@ -67,6 +81,7 @@ const REST_OTHER = REST_CO - P.BRAIN_FLOW0 - P.HEART_PCT * REST_CO - P.MUSCLE_RE
 const RENAL_FLOW0 = REST_OTHER * P.RENAL_OTHER_SHARE; // ≈1087 mL/min（RBF，非 RPF）
 const DURATION = 100, STAND_AT = 21, WALK_END = 70, SIT_AT = 71;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const clamp01 = (v) => clamp(v, 0, 1);
 const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
 
 function activityAt(t) {
@@ -94,7 +109,12 @@ export function simulate({
   // N2 可注入的结构参数；默认值保证全天读数与改动前逐位等价。
   preloadBias = 1, pvPreloadExp = P.PV_PRELOAD_EXP,
   afterloadSensitivity = P.AFTERLOAD_SENS, contractility = P.CONTRACTILITY,
+  // N3 注入：核心温(°C)/交感张力(0–1)，均为 (sec) => number|null；
+  // 缺省（undefined/null）时整条新链路不进入运算。
+  coreTempOf = null, sympatheticOf = null,
 } = {}) {
+  assert.ok(coreTempOf == null || typeof coreTempOf === 'function', 'coreTempOf 须是 (sec) => number|null');
+  assert.ok(sympatheticOf == null || typeof sympatheticOf === 'function', 'sympatheticOf 须是 (sec) => number|null');
   assert.ok(Number.isFinite(preloadBias) && preloadBias > 0, '前负荷偏置须为有限正数');
   assert.ok(Number.isFinite(pvPreloadExp) && pvPreloadExp >= 0, 'PV 前负荷弹性须为有限非负数');
   assert.ok(Number.isFinite(afterloadSensitivity) && afterloadSensitivity >= 0, '后负荷敏感度须为有限非负数');
@@ -161,6 +181,30 @@ export function simulate({
     const rcvInHct = hct * bv; // 钳制后用于回报的 RCV；PV = BV − RCV 逐位守恒
     const pv = bv - rcvInHct;
 
+    // N3 — 核心温/交感张力 → 循环：只叠加到心率与外周阻力因子，不另起一套积分。
+    // 两者全缺省时 extraHr 恰为 0、toneScale 恰为 1，后续加法/乘法逐位等价于改动前。
+    let extraHr = 0;
+    let toneScale = 1;
+    if (coreTempOf || sympatheticOf) {
+      const coreTemp = coreTempOf ? coreTempOf(t) : null;
+      const sym = sympatheticOf ? sympatheticOf(t) : null;
+      // 核心温 → 皮肤血管的局部舒缩（不经过中枢，和下面交感那条是两套）。
+      // 两区间以 36.5–37.0 之间的中性带互斥；心率不从这里给，交给压力反射与交感。
+      if (coreTemp != null && Number.isFinite(coreTemp)) {
+        const heat = clamp01((coreTemp - 37.0) / 1.5);
+        const cold = clamp01((36.5 - coreTemp) / 1.0);
+        toneScale *= 1 - LINK.HEAT_TONE * heat;
+        toneScale *= 1 + LINK.COLD_TONE * cold;
+      }
+      // 交感张力 → 心率与阻力同向升高。只取「超出静息基线」的部分：
+      // 静息那 0.3 的张力已经算在 HR0 与 TPR0 里，整段照搬就是双算。
+      if (sym != null && Number.isFinite(sym)) {
+        const excess = clamp01((sym - LINK.SYM_BASE) / (1 - LINK.SYM_BASE));
+        extraHr += LINK.SYM_HR * excess;
+        toneScale *= 1 + LINK.SYM_TONE * excess;
+      }
+    }
+
     // 2–3. 泵与血管（当秒用上一秒的 drive，滞后就在这里）
     // N2 — SV = f(前负荷, 后负荷, 收缩力)：前负荷取中心血量（静脉回流充盈量代理）
     // 再乘 PV 修正项；后负荷取上一秒 MAP 相对设定点；基线参数使本式逐位退化为 0.07×central。
@@ -178,10 +222,11 @@ export function simulate({
     } else {
       exerciseHr = activity * P.ACTIVITY_HR;
     }
-    const hr = clamp(P.HR0 + drive * P.HR_GAIN + exerciseHr, P.HR_MIN, P.HR_MAX);
+    const hr = clamp(P.HR0 + drive * P.HR_GAIN + exerciseHr + extraHr, P.HR_MIN, P.HR_MAX);
     const co = hr * sv / 1000;
     const tone = clamp(1 + drive * P.TONE_GAIN - activity * P.ACTIVITY_VASODIL, P.TONE_MIN, P.TONE_MAX);
-    const tpr = P.TPR0 * tone;
+    // N3 因子乘在既有阻力上（不是新的绝对值目标）；既有上下限仍约束 tone 本体。
+    const tpr = P.TPR0 * tone * toneScale;
     const map = co * tpr;
 
     // 4. 反射滞后：当秒算出的目标从下一秒起才影响心率/阻力
@@ -440,6 +485,45 @@ near(unchanged.map, 93.06521106755537, '默认场景 map 终态逐位不变', 1e
 near(unchanged.sv, 69.96640926898071, '默认场景 sv 终态逐位不变', 1e-9);
 near(unchanged.hr, 70.0036278099588, '默认场景 hr 终态逐位不变', 1e-9);
 console.log('[测试18] 默认场景终态 central/map/sv/hr 逐位不变：通过');
+
+// ===========================================================================
+// N3 新增白盒断言：缺省逐位不变 + 三条调节方向（不改前面任何一条）
+// ===========================================================================
+
+// 19. 三注入全缺省：跑 300 秒，HR/SV/MAP 与改动前逐位相同（字面量取自改动前输出）
+const def300 = simulate({ until: 300 }).rows.at(-1);
+assert.equal(def300.hr, 70, '缺省 300s 末秒心率逐位不变');
+assert.equal(def300.sv, 69.99999999999999, '缺省 300s 末秒每搏量逐位不变');
+assert.equal(def300.map, 93.1, '缺省 300s 末秒 MAP 逐位不变');
+console.log('[测试19] 缺省核心温/交感：300s 末秒 hr/sv/map 逐位不变：通过');
+
+// 20. 核心温 39 度：皮肤血管局部扩张，外周阻力低于缺省；心率不直接由体温给
+const base120 = simulate({ until: 120 }).rows.at(-1);
+const hot120 = simulate({ until: 120, coreTempOf: () => 39 }).rows.at(-1);
+assert.ok(hot120.tpr < base120.tpr,
+  `高温须降外周阻力：${hot120.tpr.toFixed(3)} vs ${base120.tpr.toFixed(3)}`);
+assert.ok(hot120.hr >= base120.hr,
+  `高温时心率不得低于缺省（压力反射可代偿抬高）：${hot120.hr.toFixed(2)} vs ${base120.hr.toFixed(2)}`);
+console.log('[测试20] 高温扩血管降阻力：通过');
+
+// 21. 核心温 35.5 度：皮肤血管局部收缩，外周阻力高于缺省
+const cold120 = simulate({ until: 120, coreTempOf: () => 35.5 }).rows.at(-1);
+assert.ok(cold120.tpr > base120.tpr,
+  `低温须升外周阻力：${cold120.tpr.toFixed(3)} vs ${base120.tpr.toFixed(3)}`);
+console.log('[测试21] 低温缩血管升阻力：通过');
+
+// 22. 交感等于静息基线 0.3：与缺省逐位相同——静息张力已经算在 HR0/TPR0 里，不得双算
+const symBase = simulate({ until: 120, sympatheticOf: () => 0.3 }).rows.at(-1);
+assert.equal(symBase.hr, base120.hr, '静息交感基线不得再抬心率（防双算）');
+assert.equal(symBase.tpr, base120.tpr, '静息交感基线不得再抬阻力（防双算）');
+console.log('[测试22] 交感 = 静息基线时与缺省逐位相同：通过');
+
+// 23. 交感 0.9：末秒心率至少高 6 bpm
+const sym120 = simulate({ until: 120, sympatheticOf: () => 0.9 }).rows.at(-1);
+assert.ok(sym120.hr >= base120.hr + 6,
+  `交感兴奋须抬心率 ≥6 bpm：${sym120.hr.toFixed(2)} vs ${base120.hr.toFixed(2)}`);
+assert.ok(sym120.tpr > base120.tpr, '交感兴奋须同时升阻力');
+console.log('[测试23] 交感张力抬心率、升阻力：通过');
 
 // ===========================================================================
 // 实现：纯函数，按秒推进；容量两池 + 反射滞后量，其余现算
