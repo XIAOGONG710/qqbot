@@ -21,6 +21,7 @@ const P = Object.freeze({
   DT: 1,
   DEAD_SPACE: 150,
   CO2_SCALE: 0.4, O2_SCALE: 1.0,   // 库存(mL)→分压(mmHg)：co2 100→40，o2 100→100
+  CO2_CAP_MMHG: 80, // 【设计】肺泡 CO2 上界：窒息时 paco2 升至与混合静脉血平衡后受溶解与缓冲限制，取 80 mmHg
   VENT_GAIN: 1.2,
   PI_O2: 149, O2_FRAC_REF: 0.209,
   AMBIENT: {
@@ -220,7 +221,6 @@ export function simulate({
     const otherDemand = flow ? 175 : 0;
     const tissueO2Use = Math.min(muscleDemand, muscleDelivery)
       + Math.min(otherDemand, o2Delivered - muscleDelivery);
-    const tissueCO2Prod = P.RQ * tissueO2Use;
 
     // 混合静脉血气：Fick 原理（91 venous_blood_gas；02 第 5 步算法）
     const HEMOGLOBIN_G_DL = 13;
@@ -256,8 +256,17 @@ export function simulate({
     const breathlessness = 100 * clamp(0.5 * effortNorm + 0.3 * co2Norm + 0.2 * acidNorm, 0, 1);
 
     const o2Before = o2, co2Before = co2;
-    o2 = o2Before + (o2Uptake - tissueO2Use) * P.DT / 60;
-    co2 = co2Before + (tissueCO2Prod - co2Removal) * P.DT / 60;
+    // 物理边界：本秒可用氧（mL）＝步初库存＋肺摄氧；库存见底时耗氧被供给限住，不会变负。
+    const o2Available = o2Before + o2Uptake * P.DT / 60;
+    const o2Need = tissueO2Use * P.DT / 60;
+    const o2UseStep = Math.min(o2Need, o2Available);
+    const o2UseActual = o2Need === 0 ? 0 : tissueO2Use * (o2UseStep / o2Need); // 折回 mL/min，账与 rows 用同一值
+    o2 = o2UseStep === o2Need
+      ? o2Before + (o2Uptake - tissueO2Use) * P.DT / 60 // 库存充足：原公式逐位不变
+      : o2Available - o2UseStep;                        // 库存见底：扣到 0 为止
+    const tissueCO2Prod = P.RQ * o2UseActual; // CO₂ 按实际耗氧产生，截断后账才对得上
+    const co2Cap = P.CO2_CAP_MMHG / P.CO2_SCALE; // 80 mmHg ↔ 200 mL
+    co2 = Math.min(co2Cap, co2Before + (tissueCO2Prod - co2Removal) * P.DT / 60);
     const o2After = o2, co2After = co2, bufferAfter = buffer;
 
     rows.push({
@@ -268,7 +277,8 @@ export function simulate({
       paco2Curve: paco2Legacy * co2BohrFactor(pH, tempC), gasModel,
       insensibleWater: 0.35 + 0.15 * Math.min(2, VA_L / 4.2), // 不显性失水 mL/min，随通气上升
       o2Before, o2After, co2Before, co2After, pao2, paco2,
-      o2Uptake, co2Removal, o2Delivered, muscleDelivery, muscleDemand, tissueO2Use, tissueCO2Prod,
+      o2Uptake, co2Removal, o2Delivered, muscleDelivery, muscleDemand,
+      tissueO2Use: o2UseActual, tissueCO2Prod, // 库存见底时耗氧被供给限住
       bufferBefore, bufferAfter, acidEvt, metEvt, kidneyEvt, renalEvt,
       pH, spo2, effortNorm, co2Norm, acidNorm, breathlessness,
       venousPo2, venousSo2,
@@ -548,6 +558,32 @@ for (const r of loadedLung.rows) {
   near(r.co2After, r.co2Before + (r.tissueCO2Prod - r.co2Removal) * P.DT / 60, `t=${r.t} 带负荷 CO₂ 守恒`, 1e-9);
 }
 console.log('[测试17] 默认参数零扰动 + 带负荷守恒：通过');
+
+// 18. 物理边界：极端通气下 O₂ 库存不为负、paco2 不越上界、pH 不崩到 6.8 以下
+const suffocation = simulate({ airwayResistance: 65, duration: 600, ambient: 'fresh', profile: 'rest' });
+assert.ok(suffocation.rows.every((r) => r.o2After >= 0), 'O₂ 库存不得为负');
+assert.ok(suffocation.rows.every((r) => r.co2After <= P.CO2_CAP_MMHG / P.CO2_SCALE + 1e-9), 'CO₂ 库存不得超上界');
+const suffocationTail = suffocation.rows.at(-1);
+assert.ok(suffocationTail.paco2 <= P.CO2_CAP_MMHG + 1e-9,
+  `终态 paco2 不超 80 mmHg：${suffocationTail.paco2}`);
+const suffocationPhMin = Math.min(...suffocation.rows.map((r) => r.pH));
+assert.ok(suffocationPhMin >= 6.8, `极端通气下 pH 不低于 6.8：${suffocationPhMin}`);
+console.log('[测试18] O₂/CO₂ 物理边界 + pH 下限：通过');
+
+// 19. 边界只在病态场景生效：正常场景终态读数与改动前逐位一致
+const normalFresh = simulate({ ambient: 'fresh', profile: 'rest' }).rows.at(-1);
+const normalStuffy = simulate({ ambient: 'stuffy', profile: 'walk' }).rows.at(-1);
+near(normalFresh.o2After, 99.39704980345202, 'fresh/rest 终态 o2After', 1e-9);
+near(normalFresh.co2After, 99.95836346417346, 'fresh/rest 终态 co2After', 1e-9);
+near(normalFresh.pH, 7.40121055422434, 'fresh/rest 终态 pH', 1e-9);
+near(normalFresh.spo2, 98, 'fresh/rest 终态 spo2', 1e-9);
+near(normalFresh.VA, 4200, 'fresh/rest 终态 VA', 1e-9);
+near(normalStuffy.o2After, 94.73532667396367, 'stuffy/walk 终态 o2After', 1e-9);
+near(normalStuffy.co2After, 110.95264731013253, 'stuffy/walk 终态 co2After', 1e-9);
+near(normalStuffy.pH, 7.35699546017948, 'stuffy/walk 终态 pH', 1e-9);
+near(normalStuffy.spo2, 97.94430827985038, 'stuffy/walk 终态 spo2', 1e-9);
+near(normalStuffy.VA, 4207.324732363646, 'stuffy/walk 终态 VA', 1e-9);
+console.log('[测试19] 正常场景逐位不变：通过');
 
 
 // ===========================================================================
