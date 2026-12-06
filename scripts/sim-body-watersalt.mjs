@@ -29,6 +29,12 @@ const K_SALT_EXC = 0.005; // 排盐拟合初值，实测待查
 const FIXED_WATER_RATE = 150 / STEPS; // 固定对照：积分到 150 mL
 const FIXED_SALT_RATE = 20 / STEPS; // 固定对照：积分到 20 点
 
+// 体液三室：血浆 3000 + 间质 2100 + 细胞内 4900 = 10000（血浆:间质:细胞内 = 3:12:28）
+const INTERSTITIAL_ML = 2100; // 7000 × 12/40
+const INTRACELL_ML = 4900; // 7000 × 28/40
+const INTRACELL_SOLUTE = OSM_BASE * INTRACELL_ML; // t=0 时 osmIn === OSM_BASE，内外严格等渗
+const K_CELL_EXCHANGE = 0.02; // 每分钟最多交换细胞外水量的 2%；由 clamp 限速到 ±5%
+
 const EVENTS = {
   sweat: { t: 1, water: 400, salt: 20 }, // 失水 4% > 失盐 2%
   drink1: { t: 2, water: 500 },
@@ -37,6 +43,7 @@ const EVENTS = {
 };
 const VOIDS = [70, 110];
 
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
 const reabsAt = (adh) =>
   Math.min(0.995, Math.max(0.80, 0.90 + 0.095 / (1 + Math.exp(-(adh - 0.25) / 0.12))));
@@ -98,7 +105,9 @@ export function simulate({
   let lagSalt = S0;
   let centralWater = PLASMA_ML;
   let centralSalt = PLASMA_SALT0;
-  let peripheralWater = W0 - PLASMA_ML;
+  // peripheralWater 不再是独立状态：任何进出外围池的水都走间质，外围合计 = 间质 + 细胞内。
+  let interstitialWater = INTERSTITIAL_ML;
+  let intracellularWater = INTRACELL_ML;
   let peripheralSalt = S0 - PLASMA_SALT0;
   let bladderWater = 0;
   let bladderSalt = 0;
@@ -137,6 +146,9 @@ export function simulate({
       bladderSalt,
       centralWater,
       centralSalt,
+      interstitialWater,
+      intracellularWater,
+      cellVolumeRatio: intracellularWater / INTRACELL_ML,
     });
 
   // t=0 是快照，不推进任何一步
@@ -154,7 +166,7 @@ export function simulate({
       const sw = Math.min(sweat.water, availableWater);
       const ss = Math.min(sweat.salt, availableSalt);
       centralWater -= sw * K_SHARE;
-      peripheralWater -= sw * (1 - K_SHARE);
+      interstitialWater -= sw * (1 - K_SHARE);
       centralSalt -= ss * K_SHARE;
       peripheralSalt -= ss * (1 - K_SHARE);
       availableWater -= sw;
@@ -170,7 +182,7 @@ export function simulate({
       if (w > 0) {
         availableWater += w;
         centralWater += w * K_SHARE;
-        peripheralWater += w * (1 - K_SHARE);
+        interstitialWater += w * (1 - K_SHARE);
         streamWaterTotal += w;
       }
       // 盐不由消化流提供，餐盐仍按时刻直接入可用盐（不经胃肠）
@@ -203,7 +215,7 @@ export function simulate({
     availableWater += emptyW;
     availableSalt += emptyS;
     centralWater += emptyW * K_SHARE;
-    peripheralWater += emptyW * (1 - K_SHARE);
+    interstitialWater += emptyW * (1 - K_SHARE);
     centralSalt += emptyS * K_SHARE;
     peripheralSalt += emptyS * (1 - K_SHARE);
 
@@ -229,7 +241,7 @@ export function simulate({
     }
     const redW = (centralWater - centralTargetWater) * exchangeFraction;
     centralWater -= redW;
-    peripheralWater += redW;
+    interstitialWater += redW;
     const redS = (centralSalt - centralTargetSalt) * exchangeFraction;
     centralSalt -= redS;
     peripheralSalt += redS;
@@ -253,12 +265,27 @@ export function simulate({
         ? FIXED_SALT_RATE
         : K_SALT_EXC * Math.max(0, availableSalt - SALT_CONC_BASE * availableWater);
 
+    // 4.5) 细胞内外水交换：先由上面把 central/peripheral 调平，再在 peripheral 内部按渗透梯度搬运。
+    // 只在间质与细胞内之间倒水，不改外围合计，也不改全身总量，故两条守恒式都不受影响。
+    {
+      const peripheralWater = interstitialWater + intracellularWater;
+      const osmIn = INTRACELL_SOLUTE / intracellularWater; // 细胞内溶质固定，水变则浓度变
+      const drift = (osm - osmIn) / OSM_BASE; // 细胞外变浓为正 → 水出细胞
+      const exchange = clamp(
+        drift * K_CELL_EXCHANGE * peripheralWater,
+        -0.05 * peripheralWater,
+        0.05 * peripheralWater
+      );
+      intracellularWater -= exchange;
+      interstitialWater += exchange;
+    }
+
     // 5) 产尿是内部转移：可用体液 → 膀胱；非负库存限幅，两池按份额配对回流
     const producedWater = Math.min(urineRate * DT, availableWater);
     const producedSalt = Math.min(saltRate * DT, availableSalt);
     const wBack = producedWater * (1 - K_SHARE);
     centralWater -= producedWater;
-    peripheralWater -= wBack;
+    interstitialWater -= wBack;
     centralWater += wBack;
     const sBack = producedSalt * (1 - K_SHARE);
     centralSalt -= producedSalt;
@@ -306,6 +333,7 @@ export function simulate({
 
     // 7) 每步守恒
     // 吸收流路径的上游水作为本子系统外部进项入账；原路径 streamWaterTotal 恒为 0，式子不变。
+    const peripheralWater = interstitialWater + intracellularWater; // 现算合计，细胞交换不改此和
     const errWholeW =
       W0 + drinkWater + mealWater + streamWaterTotal -
       (giWater + availableWater + bladderWater + sweatWater + voidWater + involuntaryVoidWater);
@@ -361,6 +389,9 @@ export function simulate({
     availableSalt,
     bladderWater,
     bladderSalt,
+    interstitialWater,
+    intracellularWater,
+    cellVolumeRatio: intracellularWater / INTRACELL_ML,
     maxErrWhole,
     maxErrPool,
     maxErrBladder,
@@ -534,6 +565,74 @@ near(
   '充分排尿时膀胱峰值与改动前一致（改动前字面量 150 mL）'
 );
 console.log('[测试9] 每 120 分钟排尿：不漏尿且膀胱峰值与改动前一致：通过');
+
+// ---- 测试 10：缺省不漂移：t=0 严格等渗；无外力驱动 60 分钟后仍在 0.99–1.01 ----
+const quiet60 = simulate({ duration: 60, drinks: [], meal: null, sweat: null });
+assert.ok(
+  Math.abs(quiet60.rows[0].cellVolumeRatio - 1) < 1e-12,
+  `t=0 细胞体积比须严格为 1，实际 ${quiet60.rows[0].cellVolumeRatio}`
+);
+assert.ok(
+  quiet60.rows[60].cellVolumeRatio > 0.99 && quiet60.rows[60].cellVolumeRatio < 1.01,
+  `无外力驱动 60 分钟细胞体积比应留在 0.99–1.01，实际 ${quiet60.rows[60].cellVolumeRatio.toFixed(6)}`
+);
+// 字面量 run({ duration: 60 })（含默认汗/饮/餐）同样不漂
+const default60 = simulate({ duration: 60 });
+assert.ok(
+  Math.abs(default60.rows[0].cellVolumeRatio - 1) < 1e-12,
+  `t=0 细胞体积比须严格为 1，实际 ${default60.rows[0].cellVolumeRatio}`
+);
+assert.ok(
+  default60.rows[60].cellVolumeRatio > 0.99 && default60.rows[60].cellVolumeRatio < 1.01,
+  `缺省 60 分钟细胞体积比应留在 0.99–1.01，实际 ${default60.rows[60].cellVolumeRatio.toFixed(6)}`
+);
+console.log('[测试10] 缺省不漂移：t=0 严格为 1、60 分钟留在 0.99–1.01：通过');
+
+// ---- 测试 11：高盐负荷 → 细胞外变浓 → 水出细胞 → 皱缩 ----
+const hypertonic = simulate({
+  duration: 60,
+  drinks: [],
+  sweat: null,
+  meal: { t: 1, water: 100, salt: 300 },
+});
+assert.ok(
+  hypertonic.rows[60].cellVolumeRatio < 0.99,
+  `高盐负荷 60 分钟后细胞应皱缩（<0.99），实际 ${hypertonic.rows[60].cellVolumeRatio.toFixed(6)}`
+);
+console.log('[测试11] 高盐负荷细胞皱缩：通过');
+
+// ---- 测试 12：纯水负荷 → 细胞外变稀 → 水进细胞 → 肿胀 ----
+const hypotonic = simulate({
+  duration: 60,
+  drinks: [{ t: 1, water: 2000 }],
+  meal: null,
+  sweat: null,
+  mealSalt: 0,
+});
+assert.ok(
+  hypotonic.rows[60].cellVolumeRatio > 1.01,
+  `纯水负荷 60 分钟后细胞应肿胀（>1.01），实际 ${hypotonic.rows[60].cellVolumeRatio.toFixed(6)}`
+);
+console.log('[测试12] 纯水负荷细胞肿胀：通过');
+
+// ---- 验收读数：缺省两室/三室对照（补偿输出，不改既有输出）----
+console.log('\n--- 三室细胞体积 ---');
+for (const [name, s] of [
+  ['缺省60', default60],
+  ['无外力60', quiet60],
+  ['高盐60', hypertonic],
+  ['纯水60', hypotonic],
+]) {
+  const a = s.rows[0];
+  const b = s.rows[s.rows.length - 1];
+  console.log(
+    `  ${name.padEnd(8)} t=0 cvr ${a.cellVolumeRatio.toFixed(6)} 间质 ${a.interstitialWater.toFixed(1)} 细胞内 ${a.intracellularWater.toFixed(1)}` +
+      ` | t=60 cvr ${b.cellVolumeRatio.toFixed(6)} 间质 ${b.interstitialWater.toFixed(1)} 细胞内 ${b.intracellularWater.toFixed(1)} osm ${b.osm.toFixed(2)}`
+  );
+}
+console.log(
+  `  与缺省对照：高盐 ${hypertonic.rows[60].cellVolumeRatio.toFixed(6)} < 缺省 ${default60.rows[60].cellVolumeRatio.toFixed(6)} < 纯水 ${hypotonic.rows[60].cellVolumeRatio.toFixed(6)}`
+);
 
 // ---- 输出：事件、轨迹、对照数字 ----
 console.log('\n--- 事件 ---');
