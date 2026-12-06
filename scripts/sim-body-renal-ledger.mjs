@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict';
 
 const TOL = 1e-9;
+const BLADDER_CAP = 500; // 【设计】成人膀胱最大容量 400–600 mL，取中值；与尿意投影 180+320=500 同口径
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export const START = { water: 10000, salt: 1000, nitrogen: 1, ureaNitrogen: 0.5, acid: 0.5, buffer: 20 };
 const KEYS = ['water', 'salt', 'nitrogen', 'acid'];
@@ -52,6 +53,7 @@ const clone = (s) => ({
     drink: cloneVec(s.external.drink), meal: cloneVec(s.external.meal),
     sweat: cloneVec(s.external.sweat), void: cloneVec(s.external.void),
     defecate: cloneVec(s.external.defecate), insensible: cloneVec(s.external.insensible),
+    overflow: cloneVec(s.external.overflow),
   },
   sources: { ...s.sources },
   seen: s.seen,
@@ -94,6 +96,7 @@ export function initial() {
       void: vec(),
       defecate: vec(),
       insensible: vec(),
+      overflow: vec(), // 膀胱满后不自主漏出的尿（离开身体）
     },
     sources: { buffer: 0 }, // 净排酸对应的新增缓冲
     compensationPh: 7.4, // 动脉血 pH 读数（循环→泌尿），慢变量，只供下游读
@@ -112,6 +115,7 @@ export function validate(s) {
     assert.ok(s.external.void[k] >= -TOL, `外部排尿累计 ${k} 不得为负`);
     assert.ok(s.external.defecate[k] >= -TOL, `外部排便累计 ${k} 不得为负`);
     assert.ok(s.external.insensible[k] >= -TOL, `外部不显性失水累计 ${k} 不得为负`);
+    assert.ok(s.external.overflow[k] >= -TOL, `外部不自主漏尿累计 ${k} 不得为负`);
     assert.ok(s.toBladder[k] >= -TOL, `累计进膀胱 ${k} 不得为负`);
   }
   assert.ok(s.available.buffer >= -TOL, '可用缓冲不得为负');
@@ -122,21 +126,21 @@ export function validate(s) {
   near(
     START.water + s.external.drink.water + s.external.meal.water,
     s.gi.water + s.available.water + s.bladder.water + s.external.sweat.water + s.external.void.water
-    + s.external.defecate.water + s.external.insensible.water,
+    + s.external.defecate.water + s.external.insensible.water + s.external.overflow.water,
     '水守恒'
   );
   near(
     START.salt + s.external.meal.salt,
     s.gi.salt + s.available.salt + s.bladder.salt + s.external.sweat.salt + s.external.void.salt
-    + s.external.defecate.salt,
+    + s.external.defecate.salt + s.external.overflow.salt,
     '盐守恒'
   );
   near(
     START.nitrogen + s.external.meal.nitrogen,
-    s.gi.nitrogen + s.tissue.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen + s.external.defecate.nitrogen,
+    s.gi.nitrogen + s.tissue.nitrogen + s.available.nitrogen + s.bladder.nitrogen + s.external.void.nitrogen + s.external.defecate.nitrogen + s.external.overflow.nitrogen,
     '氮守恒'
   );
-  near(START.acid, s.available.acid + s.bladder.acid + s.external.void.acid, '酸守恒');
+  near(START.acid, s.available.acid + s.bladder.acid + s.external.void.acid + s.external.overflow.acid, '酸守恒');
   near(START.buffer + s.sources.buffer, s.available.buffer, '缓冲守恒');
 
   // 局部等式：膀胱子账（各物质同式）
@@ -245,11 +249,20 @@ export function applyEvent(state, event) {
       assert.ok(af <= next.available.buffer, '旧碱滤过不得超过现有缓冲');
       assert.equal(af, ar, '本场景假设旧碱全回收');
       assert.ok(f.nitrogen <= next.available.ureaNitrogen, '滤过尿素氮不得超过现存');
+      // 膀胱容量上限：存不下的部分按同一比例漏出身体；toBladder 只记实际存进膀胱的量，
+      // 这样子账等式 toBladder[k] = bladder[k] + external.void[k] 保持不变。
+      const room = Math.max(0, BLADDER_CAP - next.bladder.water);
+      const netWater = f.water - r.water;
+      const storedWater = Math.min(netWater, room);
+      const overflowRatio = netWater > 0 ? (netWater - storedWater) / netWater : 0;
       for (const k of ABSORBABLE) {
         const net = f[k] - r[k];
+        const overflow = k === 'water' ? netWater - storedWater : net * overflowRatio;
+        const stored = net - overflow;
         next.available[k] -= net;
-        next.bladder[k] += net;
-        next.toBladder[k] += net;
+        next.bladder[k] += stored;
+        next.toBladder[k] += stored;
+        next.external.overflow[k] += overflow;
       }
       next.available.ureaNitrogen -= f.nitrogen - r.nitrogen;
       // 旧碱滤过又回吸：净零；buffer 保有，不新增。
@@ -471,6 +484,32 @@ near(ledgerBefore.available.water, 10050, '驱动推进后可用水锚点未变'
 near(ledgerBefore.available.salt, 1010, '驱动推进后可用盐锚点未变');
 validate(ledgerBefore);
 console.log('[测试7] 肾素纯驱动接口：通过（启始0、低灌注升、超时回落、不动水盐）');
+
+// ---- 测试 8：膀胱不超容量（连续产尿远超容量，存不下的走 overflow 漏出）----
+
+let capped = initial();
+for (let i = 1; i <= 8; i++) {
+  capped = applyEvent(capped, {
+    id: `kidney-cap-${i}`, kind: 'kidney', at: `t=${i}`,
+    filter: { water: 200, salt: 20, nitrogen: 0 },
+    reabsorb: { water: 0, salt: 0, nitrogen: 0 },
+  });
+}
+assert.ok(capped.bladder.water <= BLADDER_CAP + 1e-9,
+  `膀胱不得超容量：${capped.bladder.water} mL > ${BLADDER_CAP} mL`);
+assert.ok(capped.external.overflow.water > 0, '产尿远超容量时应有不自主漏尿');
+validate(capped);
+console.log('[测试8] 膀胱不超容量：通过（超出进 overflow，validate 全过）');
+
+// ---- 测试 9：正常节奏不漏尿（既有对账场景 overflow 全为零）----
+
+for (const [name, s] of [
+  ['主场', main], ['无排尿', noVoid], ['部分排尿', partial],
+  ['两次饮水+咸饭', gdAbsorbed], ['净排酸补碱', afterFull],
+]) {
+  assert.equal(s.external.overflow.water, 0, `${name} 正常节奏不应有不自主漏尿`);
+}
+console.log('[测试9] 正常节奏不漏尿：通过（既有对账场景 overflow.water === 0）');
 
 // ---- 输出：事件流、盆余额、四本账 ----
 

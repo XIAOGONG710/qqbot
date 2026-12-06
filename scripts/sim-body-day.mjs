@@ -820,7 +820,8 @@ function settleTo(snap, target, opts = {}) {
     const gutProtein = gut.reduce((sum, pool) => sum + snap.digestion[pool].protein, 0);
     assert.ok(Math.abs(fluid.gi.nitrogen - gutProtein * LIVER.AA_N_PER_PROTEIN_G) < 1e-7,
       `t=${t} 蛋白吸收和排便按同一份消化流水移交氮`);
-    const urea = fluid.available.ureaNitrogen + fluid.bladder.nitrogen + fluid.external.void.nitrogen;
+    const urea = fluid.available.ureaNitrogen + fluid.bladder.nitrogen
+      + fluid.external.void.nitrogen + fluid.external.overflow.nitrogen; // 膀胱满后漏出的尿同样是尿素氮的出口
     assert.ok(Math.abs(urea - RENAL_START.ureaNitrogen - snap.liver.totals.precursorN) < 1e-7,
       `t=${t} 尿素氮只由肝生成，滤过在同一份肾账转移`);
     assert.ok(Math.abs(fluid.tissue.nitrogen - snap.liver.totals.tissueN) < 1e-7,
@@ -1193,7 +1194,8 @@ renalValidate(baseSnap.fluid);
 const waterLhs = RENAL_START.water + baseSnap.fluid.external.drink.water + baseSnap.fluid.external.meal.water;
 const waterRhs = baseSnap.fluid.gi.water + baseSnap.fluid.available.water + baseSnap.fluid.bladder.water
   + baseSnap.fluid.external.sweat.water + baseSnap.fluid.external.void.water
-  + baseSnap.fluid.external.defecate.water + baseSnap.fluid.external.insensible.water;
+  + baseSnap.fluid.external.defecate.water + baseSnap.fluid.external.insensible.water
+  + baseSnap.fluid.external.overflow.water; // 膀胱满后漏出的水同样是离开身体的出口
 assert.ok(Math.abs(waterLhs - waterRhs) < 1e-6, `水量守恒：${waterLhs} vs ${waterRhs}`);
 assert.equal(baseSnap.fluid.external.meal.water, 300, '早餐水只计一次');
 assert.equal(baseSnap.fluid.external.drink.water, 500, '午后饮水只计一次');

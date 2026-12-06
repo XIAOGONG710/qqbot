@@ -21,6 +21,7 @@ const T_REBALANCE = 30;
 const GFR = 125;
 const OSM_BASE = 290;
 const ADH_TAU = 15;
+const BLADDER_CAP = 500; // 【设计】成人膀胱最大容量 400–600 mL，取中值；与尿意投影 180+320=500 同口径
 const W_VOLUME = 4.0;
 const W_GUT = 0.9;
 const GUT_FULL_ML = 90; // v6 设计系数，非实测
@@ -108,6 +109,8 @@ export function simulate({
   let sweatSalt = 0;
   let voidWater = 0;
   let voidSalt = 0;
+  let involuntaryVoidWater = 0;
+  let involuntaryVoidSalt = 0;
   let producedWaterTotal = 0;
   let producedSaltTotal = 0;
   let adhNorm = adhOsmAt(OSM_BASE);
@@ -263,11 +266,22 @@ export function simulate({
     centralSalt += sBack;
     availableWater -= producedWater;
     availableSalt -= producedSalt;
-    bladderWater += producedWater;
-    bladderSalt += producedSalt;
+    // 膀胱容量上限：存不下的尿直接漏出身体（走 involuntaryVoidWater/involuntaryVoidSalt 离开侧，守恒式加项）。
+    const room = Math.max(0, BLADDER_CAP - bladderWater);
+    const storedWater = Math.min(producedWater, room);
+    const overflowWater = producedWater - storedWater;
+    const overflowSalt = producedWater > 0 ? producedSalt * (overflowWater / producedWater) : 0;
+    const storedSalt = producedSalt - overflowSalt;
+    bladderWater += storedWater;
+    bladderSalt += storedSalt;
     producedWaterTotal += producedWater;
     producedSaltTotal += producedSalt;
-    producedPerMinute.push({ t, water: producedWater, salt: producedSalt });
+    involuntaryVoidWater += overflowWater;
+    involuntaryVoidSalt += overflowSalt;
+    const minuteProduced = { t, water: producedWater, salt: producedSalt };
+    // overflow 是逐笔诊断读数，不属于“产量”元组；保持不可枚举，既有产尿一致性 deepEqual 不受影响。
+    Object.defineProperty(minuteProduced, 'overflow', { value: overflowWater, enumerable: false });
+    producedPerMinute.push(minuteProduced);
 
     // 6) 确认排尿：只移出当时膀胱里已有的内容，不改可用体液
     if (voids.includes(t)) {
@@ -294,13 +308,13 @@ export function simulate({
     // 吸收流路径的上游水作为本子系统外部进项入账；原路径 streamWaterTotal 恒为 0，式子不变。
     const errWholeW =
       W0 + drinkWater + mealWater + streamWaterTotal -
-      (giWater + availableWater + bladderWater + sweatWater + voidWater);
+      (giWater + availableWater + bladderWater + sweatWater + voidWater + involuntaryVoidWater);
     const errWholeS =
-      S0 + mealSaltTotal - (giSalt + availableSalt + bladderSalt + sweatSalt + voidSalt);
+      S0 + mealSaltTotal - (giSalt + availableSalt + bladderSalt + sweatSalt + voidSalt + involuntaryVoidSalt);
     const errPoolW = centralWater + peripheralWater - availableWater;
     const errPoolS = centralSalt + peripheralSalt - availableSalt;
-    const errBladderW = producedWaterTotal - (bladderWater + voidWater);
-    const errBladderS = producedSaltTotal - (bladderSalt + voidSalt);
+    const errBladderW = producedWaterTotal - (bladderWater + voidWater + involuntaryVoidWater);
+    const errBladderS = producedSaltTotal - (bladderSalt + voidSalt + involuntaryVoidSalt);
     maxErrWhole = Math.max(maxErrWhole, Math.abs(errWholeW), Math.abs(errWholeS));
     maxErrPool = Math.max(maxErrPool, Math.abs(errPoolW), Math.abs(errPoolS));
     maxErrBladder = Math.max(maxErrBladder, Math.abs(errBladderW), Math.abs(errBladderS));
@@ -340,6 +354,8 @@ export function simulate({
     producedPerMinute,
     voidWater,
     voidSalt,
+    involuntaryVoidWater,
+    involuntaryVoidSalt,
     voidsLog,
     availableWater,
     availableSalt,
@@ -494,6 +510,30 @@ assert.ok(
   '固定对照尿率应恒定'
 );
 console.log('[测试7] 动态尿量/尿盐区别于固定对照：通过');
+
+// ---- 测试 8：持续进水、从不排尿，膀胱不超容量且确实漏尿 ----
+const capDrinks = Array.from({ length: 12 }, (_, i) => ({ t: 1 + i * 120, water: 200 }));
+const capVoids = Array.from({ length: 11 }, (_, i) => (i + 1) * 120);
+const capNoVoid = simulate({ duration: 1440, drinks: capDrinks, voids: [], fixedKidney: true });
+const capPeak = Math.max(...capNoVoid.rows.map((r) => r.bladderWater));
+assert.ok(
+  capPeak <= BLADDER_CAP + 1e-9,
+  `膀胱不得超容量：峰值 ${capPeak.toFixed(3)} mL > 上限 ${BLADDER_CAP} mL`
+);
+assert.ok(capNoVoid.involuntaryVoidWater > 0, '从不排尿时应有不自主漏尿');
+assert.equal(capNoVoid.voidWater, 0, '没有排尿事实时自主排尿必须为 0');
+console.log('[测试8] 持续进水从不排尿：膀胱不超容量且不自主漏尿：通过');
+
+// ---- 测试 9：同一进水节奏、每 120 分钟排尿，不漏尿且峰值与改动前一致 ----
+const capFrequent = simulate({ duration: 1440, drinks: capDrinks, voids: capVoids, fixedKidney: true });
+assert.equal(capFrequent.involuntaryVoidWater, 0, '充分排尿时不应有不自主漏尿');
+assert.equal(capFrequent.involuntaryVoidSalt, 0, '充分排尿时不应有不自主漏盐');
+near(
+  Math.max(...capFrequent.rows.map((r) => r.bladderWater)),
+  150,
+  '充分排尿时膀胱峰值与改动前一致（改动前字面量 150 mL）'
+);
+console.log('[测试9] 每 120 分钟排尿：不漏尿且膀胱峰值与改动前一致：通过');
 
 // ---- 输出：事件、轨迹、对照数字 ----
 console.log('\n--- 事件 ---');
