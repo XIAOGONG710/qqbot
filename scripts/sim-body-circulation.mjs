@@ -68,6 +68,8 @@ const LINK = Object.freeze({
   SYM_HR: 18, SYM_TONE: 0.2,        // 交感超出静息的部分 → 心率与阻力
   HEAT_TONE: 0.2,                   // 核心温 37.0 起、38.5 满：皮肤血管局部扩张、阻力降
   COLD_TONE: 0.15,                  // 核心温 36.5 起、35.5 满：皮肤血管局部收缩、阻力升
+  // 免疫病程强度(0–1) → 循环：发烧心率升、皮肤血管扩张阻力降；满强度取 +10 bpm / ×(1−0.1)。
+  IMMUNE_HR: 10, IMMUNE_TONE: 0.1,
 });
 const CAO2 = 1.34 * P.HB * P.SPO2 / 100 + 0.003 * P.PAO2; // mL O2/L ≈171，全程固定
 // 静息基线肾供血：由既有静息量推导，不另立一套真相。
@@ -112,9 +114,12 @@ export function simulate({
   // N3 注入：核心温(°C)/交感张力(0–1)，均为 (sec) => number|null；
   // 缺省（undefined/null）时整条新链路不进入运算。
   coreTempOf = null, sympatheticOf = null,
+  // N4 注入：免疫病程强度(0–1)，(sec) => number|null；缺省时不影响任何输出。
+  immuneOf = null,
 } = {}) {
   assert.ok(coreTempOf == null || typeof coreTempOf === 'function', 'coreTempOf 须是 (sec) => number|null');
   assert.ok(sympatheticOf == null || typeof sympatheticOf === 'function', 'sympatheticOf 须是 (sec) => number|null');
+  assert.ok(immuneOf == null || typeof immuneOf === 'function', 'immuneOf 须是 (sec) => number|null');
   assert.ok(Number.isFinite(preloadBias) && preloadBias > 0, '前负荷偏置须为有限正数');
   assert.ok(Number.isFinite(pvPreloadExp) && pvPreloadExp >= 0, 'PV 前负荷弹性须为有限非负数');
   assert.ok(Number.isFinite(afterloadSensitivity) && afterloadSensitivity >= 0, '后负荷敏感度须为有限非负数');
@@ -202,6 +207,18 @@ export function simulate({
         const excess = clamp01((sym - LINK.SYM_BASE) / (1 - LINK.SYM_BASE));
         extraHr += LINK.SYM_HR * excess;
         toneScale *= 1 + LINK.SYM_TONE * excess;
+      }
+    }
+
+    // N4 — 免疫病程强度 → 循环：发烧心率升、皮肤血管扩张阻力降。
+    // 只取有限数，clamp01 后叠加到 N3 已有的 extraHr/toneScale 上；
+    // 不碰前负荷、每搏量与压力反射。immuneOf 缺省时此块不进入，逐位不变。
+    if (immuneOf) {
+      const course = immuneOf(t);
+      if (course != null && Number.isFinite(course)) {
+        const c = clamp01(course);
+        extraHr += LINK.IMMUNE_HR * c;
+        toneScale *= 1 - LINK.IMMUNE_TONE * c;
       }
     }
 
@@ -524,6 +541,34 @@ assert.ok(sym120.hr >= base120.hr + 6,
   `交感兴奋须抬心率 ≥6 bpm：${sym120.hr.toFixed(2)} vs ${base120.hr.toFixed(2)}`);
 assert.ok(sym120.tpr > base120.tpr, '交感兴奋须同时升阻力');
 console.log('[测试23] 交感张力抬心率、升阻力：通过');
+
+// ===========================================================================
+// N4 新增白盒断言：免疫病程强度接进循环（不改前面任何一条）
+// ===========================================================================
+
+// 24. immuneOf 缺省：300s 末秒 hr/sv/map/co 与改动前逐位相同（字面量取自改动前输出）
+const defImmune = simulate({ until: 300 }).rows.at(-1);
+assert.equal(defImmune.hr, 70, '缺省 300s 末秒 hr 逐位不变');
+assert.equal(defImmune.sv, 69.99999999999999, '缺省 300s 末秒 sv 逐位不变');
+assert.equal(defImmune.map, 93.1, '缺省 300s 末秒 map 逐位不变');
+assert.equal(defImmune.co, 4.8999999999999995, '缺省 300s 末秒 co 逐位不变');
+console.log('[测试24] 免疫缺省：300s 末秒 hr/sv/map/co 逐位不变：通过');
+
+// 25. 满强度病程：心率比缺省高 8–12 bpm；MAP 不降（阻力降但心率顶上来）
+const fever = simulate({ until: 300, immuneOf: () => 1 }).rows.at(-1);
+const feverDhr = fever.hr - defImmune.hr;
+assert.ok(feverDhr >= 8 && feverDhr <= 12,
+  `发烧心率须比缺省高 8–12 bpm：${fever.hr.toFixed(2)} vs ${defImmune.hr.toFixed(2)}`);
+assert.ok(fever.map > defImmune.map,
+  `发烧 MAP 不应低于缺省：${fever.map.toFixed(3)} vs ${defImmune.map.toFixed(3)}`);
+console.log('[测试25] 满强度病程：心率 +8–12 bpm 且 MAP 不降：通过');
+
+// 26. 半强度病程：心率增量约为满强度的一半（±1 bpm）
+const halfFever = simulate({ until: 300, immuneOf: () => 0.5 }).rows.at(-1);
+const halfDhr = halfFever.hr - defImmune.hr;
+assert.ok(Math.abs(halfDhr - feverDhr / 2) <= 1,
+  `半强度心率增量须约为满强度一半：${halfDhr.toFixed(2)} vs ${(feverDhr / 2).toFixed(2)} bpm`);
+console.log('[测试26] 半强度病程：心率增量约为满强度一半：通过');
 
 // ===========================================================================
 // 实现：纯函数，按秒推进；容量两池 + 反射滞后量，其余现算

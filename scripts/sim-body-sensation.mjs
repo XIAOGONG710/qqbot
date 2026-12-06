@@ -26,6 +26,9 @@ const P = Object.freeze({
   W_MALAISE: Object.freeze({ heat: 0.15, thirst: 0.15, fatigue: 0.2, pain: 0.2, hunger: 0.15, dyspnea: 0.15 }),
 });
 
+// 低血糖对整体不适的增益（合成系数，待联验）：只抬整体不适，不冒充任何通道。
+const K_HYPO_MALAISE = 0.35;
+
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
 const FORBIDDEN_FACT_WORDS = [
@@ -61,7 +64,7 @@ function normalizeState(previous) {
   return { minute, channels, gain: Number.isFinite(src.gain) ? src.gain : 1 };
 }
 
-function finalize(state) {
+function finalize(state, hypoglycemia = 0) {
   const gain = clamp(Number.isFinite(state.gain) ? state.gain : 1, P.GAIN_MIN, P.GAIN_MAX);
   const sensations = {};
   let malaiseLevel = 0, confSum = 0, anyAttributable = false;
@@ -80,6 +83,9 @@ function finalize(state) {
     confSum += P.W_MALAISE[name] * confidence;
     if (confidence >= P.MIN_CONF && rawLevel >= P.WEAK_MAX) anyAttributable = true;
   }
+  // 低血糖是独立的不适来源，不是「饿」；只在有读数时叠加，缺省加 0 逐位不变。
+  // 不新增通道、不改写已有通道读数，所以 sensations 键集合与数值都不受影响。
+  malaiseLevel += K_HYPO_MALAISE * hypoglycemia * 100;
   return {
     version: 1,
     minute: state.minute,
@@ -101,6 +107,7 @@ function finalize(state) {
 // 主出口：同 previous + 同 input + 同 minutes → 逐字段一致；minutes<=0 不推进。
 export function senseBody(previous, input = {}, minutes = 0) {
   const dt = Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
+  const hypo = Number.isFinite(input.hypoglycemia) ? clamp(input.hypoglycemia, 0, 1) : 0;
   const base = normalizeState(previous);
   base.gain = clamp(Number.isFinite(input.interoceptiveGain) ? input.interoceptiveGain : base.gain, P.GAIN_MIN, P.GAIN_MAX);
   if (dt === 0) {
@@ -108,7 +115,7 @@ export function senseBody(previous, input = {}, minutes = 0) {
       const c = base.channels[name];
       c.present = Number.isFinite(input[name]);
     }
-    return finalize(base);
+    return finalize(base, hypo);
   }
   for (const [name, cfg] of Object.entries(P.CHANNELS)) {
     const c = base.channels[name];
@@ -121,7 +128,7 @@ export function senseBody(previous, input = {}, minutes = 0) {
     c.present = present;
   }
   base.minute += dt;
-  return finalize(base);
+  return finalize(base, hypo);
 }
 
 if (import.meta.main) {
@@ -201,6 +208,34 @@ if (import.meta.main) {
   const normal = senseBody(null, mild, 10);
   near(whole.malaise.level, normal.malaise.level * 1.4, '汇总不能二次放大已缩放通道');
   console.log('[5] dt=0 不推进 + 增益钳位：通过');
+
+  // 6. 缺省 hypoglycemia：既有默认输入跑 30 分钟，与改动前输出逐位相同（字面量取自改动前）。
+  const defInput = Object.fromEntries(Object.keys(P.CHANNELS).map((k) => [k, 12]));
+  let def30 = null;
+  for (let t = 1; t <= 30; t++) def30 = senseBody(def30, defInput, 1);
+  const DEF_BEFORE = {
+    heat: 15.215838865986814,
+    thirst: 8.13612565348735,
+    fatigue: 6.062455946132156,
+    pain: 11.304127107029226,
+    hunger: 7.1860888264355145,
+    dyspnea: 14.945884019084641,
+  };
+  for (const [name, expected] of Object.entries(DEF_BEFORE)) {
+    assert.equal(def30.sensations[name].level, expected, `${name} 缺省逐位不变`);
+  }
+  assert.equal(def30.malaise.level, 10.295907215381423, '缺省整体不适逐位不变');
+  assert.equal(def30.malaise.confidence, 0.20591814430762848, '缺省整体不适置信逐位不变');
+  assert.equal(def30.malaise.unknown, true, '缺省整体不适未知逐位不变');
+  console.log('[6] 缺省 hypoglycemia 逐位不变：通过');
+
+  // 7. 同一组输入注入 hypoglycemia:0.9：整体不适至少 +20，通道键集合不变。
+  let hypo30 = null;
+  for (let t = 1; t <= 30; t++) hypo30 = senseBody(hypo30, { ...defInput, hypoglycemia: 0.9 }, 1);
+  assert.ok(hypo30.malaise.level - def30.malaise.level >= 20, '低血糖让整体不适至少 +20');
+  assert.deepEqual(Object.keys(hypo30.sensations).sort(), Object.keys(def30.sensations).sort(), 'sensations 键集合不变');
+  console.log(`[7] 低血糖 0.9：整体不适 ${F(def30.malaise.level, 4)} → ${F(hypo30.malaise.level, 4)}`
+    + `（+${F(hypo30.malaise.level - def30.malaise.level, 4)}），通道键集合不变：通过`);
 
   // ===========================================================================
   // 输出：真运行读数（由逐分钟状态算出，不是写死曲线）

@@ -415,6 +415,9 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     postureOf: (sec) => effortAt(sec) > 0 ? '走动' : poseFlow.posture.get(sec),
     coreTempOf: opts.connectThermalToCirc === false || prevCoreTemp == null ? null : () => prevCoreTemp,
     sympatheticOf: opts.connectSympatheticToCirc === false || prevSympathetic == null ? null : () => prevSympathetic,
+    // 免疫→循环：发烧心率升、外周阻力降。用本分钟已推进的病程强度（:886 设的 b.immune）；
+    // 首分钟还没设时按 0 给。缺省不接。
+    immuneOf: opts.connectImmuneToCirc === false ? null : () => b.immune?.course ?? 0,
   });
   b.circulation = circ.state;
 
@@ -492,6 +495,12 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   const hour = (t / 60) % 24;
   // 血糖也进这里：低血糖是 HPA 轴的强刺激，靠它把皮质醇抬起来。
   // 胰岛素/胰高血糖素仍由血糖环自己算（见 sim-body-endocrine.mjs:122 的 if），不受这条影响。
+  // 生殖按天推进：挪到神经之前，好让血清素波动在同一分钟就进神经。
+  if (t % 1440 === 0) b.reproductive = reproductiveAdvance(b.reproductive, t * 60000, {});
+  const rp = reproductiveReadouts(b.reproductive);
+  // 低血糖强度 0–1：血池克数按 1 g ↔ 1 mmol/L 换算（同 sim-body-glucose.mjs 的量纲说明），
+  // 3.9 以下开始有反应，0.9 mmol/L 的落差走满。
+  const hypoglycemia = clamp((3.9 - glucose) / 0.9, 0, 1);
   const input = {
     stress, osmolality, renin: b.renin, hour, glucose,
     proteinInflux: b.gut ? b.gut.proteinInflux : 0,
@@ -507,13 +516,14 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     coreTemp: b.thermal.core / THERM.C_CORE,
     sleepDebt: b.sleepPhase.S,
     gutAfferent: b.gut ? b.gut.vagalAfferent : 0,
+    // 悬着的两个信号：低血糖只推交感、血清素波动只压清醒基线，取值范围都是 0–1。
+    hypoglycemia: opts.connectHypoglycemia === false ? null : hypoglycemia,
+    serotoninDip: opts.connectSerotoninDip === false ? null : rp.serotoninDip,
   };
   b.neural = neuralAdvanceSegments(b.neural, neuralSegmentsOf(movement,
     neuralTiming.sleepSegments, baseNeuralInput));
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
-  if (t % 1440 === 0) b.reproductive = reproductiveAdvance(b.reproductive, t * 60000, {});
-  const rp = reproductiveReadouts(b.reproductive);
 
   b.readouts = {
     cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
@@ -556,6 +566,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     pain: b.ankle.injuryId ? b.ankle.pain * 100 : null,
     hunger: b.readouts.perceivedHunger,
     dyspnea: lastResp.breathlessness,
+    // 低血糖的「难受」是独立来源，不冒充饿，也不新增通道。
+    hypoglycemia: opts.connectHypoglycemiaToSensation === false ? null : hypoglycemia,
   }, 1);
   if (opts.onBodyFlow) opts.onBodyFlow(t, circ.rows, resp.rows);
   const breathingWater = resp.rows.reduce((sum, row) => sum + row.insensibleWater / 60, 0);
@@ -1935,6 +1947,14 @@ assert.ok(withSymLink.body.readouts.hr > noSymLink.body.readouts.hr,
   `交感→循环接通后心率须更高：${withSymLink.body.readouts.hr} vs ${noSymLink.body.readouts.hr}`);
 console.log(`[交感→循环] 五分钟走路：断开 ${noSymLink.body.readouts.hr.toFixed(3)} bpm → 接通 ${withSymLink.body.readouts.hr.toFixed(3)} bpm，平均压 ${noSymLink.body.readouts.map.toFixed(3)} → ${withSymLink.body.readouts.map.toFixed(3)}`);
 console.log('[身体底层] 九系统代表读数、B01–B06 全天接线、复算/重启、运动反馈断开对照：通过');
+
+// 免疫→循环这条边在 day 层确实接通了：同一段发烧，断开与接通的心率必须不同，且接通更高。
+const feverFacts = [F('immune-link-fever', K.ILL, at(DAY1, '00:05'), { onset: 0.9 })];
+const [noImmuneLink, withImmuneLink] = [false, true].map((connectImmuneToCirc) =>
+  localDay(feverFacts, 60, { connectImmuneToCirc }));
+assert.ok(withImmuneLink.body.readouts.hr > noImmuneLink.body.readouts.hr,
+  `免疫→循环接通后心率须更高：${withImmuneLink.body.readouts.hr} vs ${noImmuneLink.body.readouts.hr}`);
+console.log(`[免疫→循环] 发烧 60 分钟：断开 ${noImmuneLink.body.readouts.hr.toFixed(3)} bpm → 接通 ${withImmuneLink.body.readouts.hr.toFixed(3)} bpm，病程 ${withImmuneLink.body.readouts.immuneCourse.toFixed(3)}，平均压 ${noImmuneLink.body.readouts.map.toFixed(3)} → ${withImmuneLink.body.readouts.map.toFixed(3)}`);
 
 const subminuteBase = [
   F('seconds-sleep', K.SLEEP, 1, { second: 10 }),

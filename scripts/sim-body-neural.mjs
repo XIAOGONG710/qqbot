@@ -18,6 +18,9 @@ export const P = {
   // 内感受噪声
   NOISE: 0.06,
   FEAR_GAIN: 0.15,
+  // P2：身体里悬着的两个信号接进神经——低血糖只推交感，血清素波动只压清醒基线。
+  K_HYPO_SYM: 0.25,
+  K_SERO_AROUSAL: 0.05,
 };
 
 const SEC_PER_MIN = 60; // 一分钟内整秒子步数
@@ -61,6 +64,7 @@ function stepSecond(s, {
   stress = null, hr = null, spo2 = null, coreTemp = null, glucose = null,
   asleep = null, motorCommand = null, session = null, gutAfferent = null,
   sleepDebt = null, brainSupply = null, osmolality = null, bladderWater = null, hunger = null, exertionFeedback = null,
+  hypoglycemia = null, serotoninDip = null,
 } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (asleep != null) next.asleep = !!asleep;
@@ -76,7 +80,9 @@ function stepSecond(s, {
   const coreIn = coreTemp ?? 37;
 
   // ---- 自主两套独立：交感与副交感各自有目标，不是互补 ----
-  const symTarget = clamp(0.3 + stressIn * 0.5 + (100 - spo2In) * 0.02 + (coreIn - 37) * 0.2, 0.05, 1);
+  // 低血糖是脑干反应：只加交感张力，不碰副交感与睡眠债；缺省加 0，逐位不变。
+  const hypoDrive = hypoglycemia == null ? 0 : P.K_HYPO_SYM * clamp(hypoglycemia, 0, 1);
+  const symTarget = clamp(0.3 + stressIn * 0.5 + (100 - spo2In) * 0.02 + (coreIn - 37) * 0.2 + hypoDrive, 0.05, 1);
   const parTarget = clamp(0.5 - stressIn * 0.35 + (next.asleep ? 0.1 : 0), 0.05, 1);
   next.sym += (symTarget - next.sym) * secRate(TAU_SYM_SEC);
   next.par += (parTarget - next.par) * secRate(TAU_PAR_SEC);
@@ -89,8 +95,10 @@ function stepSecond(s, {
   // Independent design proxies: low substrate and low perfusion limit alertness.
   const glucoseLimit = glucose == null ? 0 : clamp((4 - glucose) / 4, 0, 1) * 0.3;
   const perfusionLimit = brainSupply == null ? 0 : clamp((0.8 - brainSupply) / 0.8, 0, 1) * 0.4;
+  // 血清素波动只压清醒时的静息觉醒度；睡着时睡眠结构不归它管，缺省减 0 逐位不变。
+  const seroDrop = next.asleep || serotoninDip == null ? 0 : P.K_SERO_AROUSAL * clamp(serotoninDip, 0, 1);
   next.arousal = clamp(awakeBase + (next.sym - next.par) + next.fast
-    - Math.max(glucoseLimit, perfusionLimit), 0, 1);
+    - Math.max(glucoseLimit, perfusionLimit) - seroDrop, 0, 1);
 
   // ---- 睡眠债：醒着累积、睡着消解；认知残留只缓慢回落 ----
   if (sleepDebt != null) {
@@ -293,4 +301,32 @@ if (import.meta.main) {
   console.log(`  醒着一小时睡眠债 ${awakeDebt.toFixed(3)}，睡着两小时后 ${s.sleepDebt.toFixed(3)}`);
   console.log(`  安静心跳感觉 ${calm.interoception.hr.toFixed(1)}  紧张 ${tense.interoception.hr.toFixed(1)}（真实都是 70）`);
   console.log('  只核张力、睡眠债与估计的方向，不宣称真实心搏变异性或认知表现。');
+
+  // ---- 测试 8：两个新信号都缺省时逐位不变（字面量取自改动前 300 秒输出） ----
+  const unchanged = advanceSeconds(initial(), {}, 300);
+  assert.equal(unchanged.arousal, 0.42450448013840614, '缺省 300 秒觉醒度逐位不变');
+  assert.equal(unchanged.sym, 0.42332324866235055, '缺省 300 秒交感逐位不变');
+  assert.equal(unchanged.par, 0.4488187685239444, '缺省 300 秒副交感逐位不变');
+  assert.equal(unchanged.sleepDebt, 0.3048442712567793, '缺省 300 秒睡眠债逐位不变');
+
+  // ---- 测试 9：低血糖 0.9 跑 120 秒，交感至少高 0.1，且不碰副交感/睡眠债 ----
+  const hypoBase = advanceSeconds(initial(), {}, 120);
+  const hypoOn = advanceSeconds(initial(), { hypoglycemia: 0.9 }, 120);
+  assert.ok(hypoOn.sym - hypoBase.sym >= 0.1, `低血糖须抬高交感至少 0.1：${hypoBase.sym} → ${hypoOn.sym}`);
+  assert.equal(hypoOn.par, hypoBase.par, '低血糖不碰副交感');
+  assert.equal(hypoOn.sleepDebt, hypoBase.sleepDebt, '低血糖不碰睡眠债');
+
+  // ---- 测试 10：血清素 0.8 醒着跑 120 秒，觉醒度降低、睡眠债不变；睡着时该段不生效 ----
+  const seroBase = advanceSeconds(initial(), { asleep: false }, 120);
+  const seroOn = advanceSeconds(initial(), { asleep: false, serotoninDip: 0.8 }, 120);
+  assert.ok(seroOn.arousal < seroBase.arousal, `血清素波动须压低觉醒度：${seroBase.arousal} → ${seroOn.arousal}`);
+  assert.equal(seroOn.sleepDebt, seroBase.sleepDebt, '血清素波动不碰睡眠债');
+  assert.equal(seroOn.sym, seroBase.sym, '血清素波动不碰交感');
+  const asleepBase = advanceSeconds(initial(), { asleep: true }, 120);
+  const asleepOn = advanceSeconds(initial(), { asleep: true, serotoninDip: 0.8 }, 120);
+  assert.equal(asleepOn.arousal, asleepBase.arousal, '睡着时血清素波动不生效');
+
+  console.log('[测试8] 缺省不变：两个新信号缺省时 300 秒四项读数与改动前逐位相同：通过');
+  console.log('[测试9] 低血糖只推交感：120 秒抬高 ≥0.1，副交感与睡眠债不变：通过');
+  console.log('[测试10] 血清素只压清醒觉醒度：120 秒降低，睡眠债/交感不变，睡着不生效：通过');
 }
