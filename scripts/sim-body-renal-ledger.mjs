@@ -56,6 +56,7 @@ const clone = (s) => ({
     overflow: cloneVec(s.external.overflow),
   },
   sources: { ...s.sources },
+  cells: { ...s.cells },
   seen: s.seen,
   applied: s.applied,
 });
@@ -73,15 +74,36 @@ export const near = (a, b, msg) =>
     `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
   );
 
-// 细胞内外水分布（读数）：由血浆渗透压偏离 290 mOsm/kg 推，<1 皱缩、>1 肿胀。
-// 【设计】这是纯读数，不是池：真池在 scripts/sim-body-watersalt.mjs（interstitial/intracellular 两室），
-// 但 day 走的是本账，所以这里按渗透压给一个读数，不参与任何守恒。系数 2.5 是让 ±10 mOsm 落在 ±8.6%，
-// 与 watersalt 里高盐/纯水两组自测的同量级（0.914 / 1.034）不倒挂，不宣称临床标定。
-export const cellVolumeRatio = (s) => {
+// 细胞内外水分布：真池，不是读数。两格合计恒为 PERIPHERAL_ML，交换只在格间挪水。
+// 细胞内有固定溶质（蛋白、钾、磷等不可透），浓度随水变；细胞外按血浆盐浓度算。
+// 每分钟按浓度差推一次交换量，与 sim-body-watersalt.mjs 的两室实现同量级（系数 0.02 / 分钟）。
+// 【设计】系数与两室容积是设计初值，不宣称临床标定；只验方向与守恒。
+export const PERIPHERAL_ML = 7000;
+export const INTERSTITIAL_ML = 2100;
+export const INTRACELL_ML = 4900;
+const OSM_BASE = 290; // mOsm/kg：基准血浆渗透压
+const INTRACELL_SOLUTE = OSM_BASE * INTRACELL_ML; // 细胞内不可透溶质，以基准渗透压折算
+const K_CELL_EXCHANGE = 0.3;
+export const cellVolumeRatio = (s) => s.cells.intracellular / INTRACELL_ML;
+
+// 结算一分钟的细胞内外交换。总水不变，只改两格。
+export function exchange(s, minutes = 1) {
+  const dt = Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
+  if (dt === 0) return s;
+  const { interstitial, intracellular } = s.cells;
+  if (intracellular <= 0 || interstitial <= 0) return s;
+  const osmIn = INTRACELL_SOLUTE / intracellular;
   const concentration = s.available.water > 0 ? s.available.salt / s.available.water : 1;
-  const osm = 290 * concentration / (START.salt / START.water);
-  return clamp(1 + (290 - osm) / 290 * 2.5, 0.85, 1.15);
-};
+  // 用未钳制的真值：day 里的 osmolality 读数钳在 280–320 是给下游看的，
+  // 细胞交换要按真浓度算，否则血盐再高细胞也不继续皱，跟水盐守恒对不上。
+  const osmOut = 290 * concentration / (START.salt / START.water);
+  const delta = clamp(K_CELL_EXCHANGE * (osmOut - osmIn) * dt, -0.05 * interstitial, 0.05 * intracellular);
+  if (Math.abs(delta) < 1e-12) return s;
+  const next = clone(s);
+  next.cells.intracellular = intracellular - delta;
+  next.cells.interstitial = interstitial + delta;
+  return next;
+}
 
 // ---- 状态与校验 ----
 
@@ -109,6 +131,9 @@ export function initial() {
       overflow: vec(), // 膀胱满后不自主漏出的尿（离开身体）
     },
     sources: { buffer: 0 }, // 净排酸对应的新增缓冲
+    // 细胞内外水分两格：合计恒为 PERIPHERAL_ML（7000），交换只在两格之间挪水，
+    // 不改 available.water（总水）也不改任何守恒式。中心血浆 3000 不进这里。
+    cells: { interstitial: 2100, intracellular: 4900 },
     compensationPh: 7.4, // 动脉血 pH 读数（循环→泌尿），慢变量，只供下游读
     toBladder: vec(), // 累计进膀胱（肾产尿 + 净排酸新增酸）
     applied: [],
@@ -559,6 +584,26 @@ const rhs = {
 for (const k of Object.keys(lhs)) {
   console.log(`  ${k}：${lhs[k].toFixed(3)} = ${rhs[k].toFixed(3)}  残差 ${(lhs[k] - rhs[k]).toExponential(2)}`);
 }
+
+// ---- 测试 4：细胞内外水交换 ----
+const cellsBalanced = initial();
+assert.equal(exchange(cellsBalanced, 1), cellsBalanced, '基线交换应恒等返回，不产生新状态');
+near(cellVolumeRatio(cellsBalanced), 1, '基线细胞体积比须为 1');
+
+const salty = clone(initial());
+salty.available.salt *= 1.2;
+const afterSalty = exchange(salty, 30);
+near(afterSalty.cells.interstitial + afterSalty.cells.intracellular, PERIPHERAL_ML, '高盐后两格合计仍为 7000');
+assert.ok(cellVolumeRatio(afterSalty) < 0.99,
+  `高盐应让细胞皱缩，实际 ${cellVolumeRatio(afterSalty).toFixed(6)}`);
+
+const diluted = clone(initial());
+diluted.available.water += 1000;
+const afterDilute = exchange(diluted, 30);
+near(afterDilute.cells.interstitial + afterDilute.cells.intracellular, PERIPHERAL_ML, '稀释后两格合计仍为 7000');
+assert.ok(cellVolumeRatio(afterDilute) > 1.01,
+  `稀释应让细胞肿胀，实际 ${cellVolumeRatio(afterDilute).toFixed(6)}`);
+console.log('[测试4] 细胞内外水交换：通过（平衡恒等、高盐皱缩、稀释肿胀、两格和守恒）');
 
 console.log('\n--- 说明 ---');
 console.log('  尿液进膀胱不是体外排出：kidney/netAcid 只把物质从可用体液移到膀胱，全身总量未变；');

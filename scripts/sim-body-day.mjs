@@ -15,6 +15,7 @@ import { run as runDigestion } from './sim-body-digestion.mjs';
 import {
   applyEvent as renalApply, initial as renalInitial,
   validate as renalValidate, START as RENAL_START, advanceRenin, cellVolumeRatio as renalCellVolume,
+  exchange as renalExchange,
 } from './sim-body-renal-ledger.mjs';
 import {
   newState as glucoseNewState, advance as glucoseAdvance, P as GLU,
@@ -950,6 +951,8 @@ function settleTo(snap, target, opts = {}) {
         lactateIn: snap.energy.totals.lactateIn, aminoIn: snap.energy.totals.aminoIn,
       };
     }
+    // 7d) 细胞内外水的交换：总水不变，只按渗透压在两格之间挪，每分钟结算一次。
+    snap.fluid = renalExchange(snap.fluid, 1);
     snap.t = t;
     if (opts.onMinute) opts.onMinute(snap, t);
   }
