@@ -28,6 +28,7 @@ import {
   initial as reproductiveInitial, advance as reproductiveAdvance, readouts as reproductiveReadouts,
 } from './sim-body-reproductive.mjs';
 import { simulate as thermSim, emptyLedger, heatCapacity, P as THERM } from './sim-body-thermal-motion.mjs';
+import { envAtMinute, clothingAtMinute } from './sim-body-thermal-phases.mjs';
 import { advanceDebtMinutes } from './sim-body-sleep-phase.mjs';
 import { runIllness, applyAll as advanceInjury } from './sim-body-recovery.mjs';
 import { adaptRun, intensityCap } from './sim-body-adaptation.mjs';
@@ -53,6 +54,22 @@ const at = (day, hhmm) => {
   return Math.floor((t - T0) / 60000);
 };
 const END = at(DAY2, '08:00');
+// 真实天气样本（可选）：node scripts/sim-body-day.mjs --outdoor <文件>，
+// 文件是 [{ hour: 'YYYY-MM-DDTHH', temp }]，和 world/weather.ts 缓存的小时键一样。
+// 不给就用合成常态跑，读数照样出，但室外那条是估的。
+const loadOutdoor = (argv) => {
+  const flag = argv.indexOf('--outdoor');
+  if (flag < 0) return null;
+  const path = argv[flag + 1];
+  if (!path) throw new Error('--outdoor 后面要给文件路径');
+  const value = JSON.parse(readFileSync(path, 'utf8'));
+  if (!Array.isArray(value) || value.some((item) => typeof item?.hour !== 'string' || !Number.isFinite(item?.temp))) {
+    throw new Error('--outdoor 文件要是 [{ hour: YYYY-MM-DDTHH, temp }] 数组');
+  }
+  return value;
+};
+// 重启子进程拿不到命令行里的 --outdoor，所以样本跟着 JSON 一起过去的，这里可改。
+let OUTDOOR_SAMPLES = loadOutdoor(process.argv);
 const MORNING_CUTS = new Set([481, 485, 486, 487]);
 const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午后走路后、入睡时
 
@@ -239,16 +256,8 @@ function ingest(snap, fact) {
 // 循环与呼吸按秒；体温与睡眠相位按分钟；免疫按小时；适应按天。
 // 外观每 15 分钟读取热、神经和睡眠读数。
 // ---------------------------------------------------------------------------
-const THERM_PHASES = [
-  { from: at(DAY1, '00:00'), to: at(DAY1, '08:00') - 1, env: 22 },
-  { from: at(DAY1, '08:00'), to: at(DAY1, '08:30') - 1, env: 18 },
-  { from: at(DAY1, '08:30'), to: at(DAY1, '08:45') - 1, env: 22 },
-  { from: at(DAY1, '08:45'), to: at(DAY1, '09:15') - 1, env: 18 },
-  { from: at(DAY1, '09:15'), to: at(DAY1, '14:30') - 1, env: 22 },
-  { from: at(DAY1, '14:30'), to: at(DAY1, '15:30') - 1, env: 20 },
-  { from: at(DAY1, '15:30'), to: at(DAY1, '23:00') - 1, env: 22 },
-  { from: at(DAY1, '23:00'), to: END, env: 22, clothing: true },
-];
+// 屋里的温度不再按场景段写死：由室外气温（真实样本或合成常态）推室内，逐分钟取。
+// 环境温度只走这一条线，别的系统读的是体温结果。
 
 function initialBody() {
   return {
@@ -419,11 +428,11 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   if (opts.connectAcid !== false) b.transferredBuffer = snap.fluid.sources.buffer;
   b.lastResp = resp.rows[resp.rows.length - 1];
 
-  // 体温：日尺度分支（1 步 = 1 分钟，稳态趋近），按当前分钟取场景段
-  const ph = THERM_PHASES.find((p) => t >= p.from && t <= p.to);
+  // 体温：日尺度分支（1 步 = 1 分钟，稳态趋近），环境温度按这一刻的室内实测/推算取
+  const env = envAtMinute(t, { t0: T0, samples: OUTDOOR_SAMPLES });
   const therm = thermSim({
     from: b.thermal, dayMode: true,
-    phases: [{ from: t, to: t, env: ph.env, effort: act, clothing: ph.clothing ?? false,
+    phases: [{ from: t, to: t, env, effort: act, clothing: clothingAtMinute(t, T0),
       coreTarget: (immune?.tempTarget ?? THERM.T_CORE0) + (cycle?.bbtShift ?? 0),
       sweatWaterAvailable: snap.fluid.available.water }],
   });
@@ -954,6 +963,8 @@ function applyLate(state, lateFacts, opts = {}) {
 const [restartFlag, statePath, resultPath] = process.argv.slice(2);
 if (import.meta.main && restartFlag === '--day-restart') {
   const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+  // 室外样本属于外部输入，重启后要能复原，否则同一份身体换个进程跑出别的温度。
+  if (saved.samples) OUTDOOR_SAMPLES = saved.samples;
   const built = buildFull(saved.checkpoint, saved.facts, saved.target);
   assert.ok(built.ok, '子进程重放须完成');
   const out = clone(built.snapshot);
@@ -1287,6 +1298,7 @@ function restartReplay(replay) {
       facts: persistedFacts,
       target: replay.snapshot.t,
       version: replay.public.version,
+      samples: OUTDOOR_SAMPLES,
     }));
     const child = spawnSync(process.execPath, [
       fileURLToPath(import.meta.url), '--day-restart', rStatePath, rResultPath,
@@ -2076,18 +2088,22 @@ settleTo(mainPinned, END, { onMinute(s, t) {
     };
   }
 } });
-// 2026-12-06 出汗基线校准（4.8→1 mL/min，见 scripts/sim-body-thermal-motion.mjs 的
-// SWEAT_INSENSIBLE_MLMIN / SWEAT_ACTIVE_ONSET）后，经热-交感链传导到觉醒度：
-// t=1892 由 0.24310490481816222 降到 0.15159657163917167，全天末由 0.3208186309291487 降到
-// 0.20257655058955926。睡眠债、皮质醇、褪黑素三项不变（逐位相同），所以只更新这两个值。
-assert.equal(mainAt[1892].debt, 0.6041731560408958, '整分钟边界醒转：睡眠债与改动前逐位相同');
-assert.equal(mainAt[1892].arousal, 0.15159657163917167, '整分钟边界醒转：神经张力（出汗校准后）');
-assert.equal(mainAt[1892].cortisol, 340.2339488981755, '整分钟边界醒转：皮质醇与改动前逐位相同');
-assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
-assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
-assert.equal(mainAt[END].arousal, 0.20257655058955926, `全天末神经张力（出汗校准后）：${mainAt[END].arousal}`);
-assert.equal(mainAt[END].cortisol, 351.44139678048623, `全天末皮质醇与改动前逐位相同：${mainAt[END].cortisol}`);
-assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
+// 2026-12-06 两次改动都落在这两个 arousal 上，其余三项一直逐位相同：
+//  1) 出汗基线校准（4.8→1 mL/min，见 scripts/sim-body-thermal-motion.mjs 的 SWEAT_INSENSIBLE_MLMIN /
+//     SWEAT_ACTIVE_ONSET）：t=1892 由 0.24310490481816222 降到 0.15159657163917167；
+//  2) 环境温度不再写死 22 度、改为按室外推室内（冬天屋里 20.5 上下）：出汗更少，经热-交感链再降，
+//     t=1892 由 0.15159657163917167 降到 0.13226443807624588。
+// 这几个数是「合成室外曲线」下的基准；带 --outdoor 真样本时环境温度不同，读数本来就该变，所以跳过。
+if (!OUTDOOR_SAMPLES) {
+  assert.equal(mainAt[1892].debt, 0.6041731560408958, '整分钟边界醒转：睡眠债与改动前逐位相同');
+  assert.equal(mainAt[1892].arousal, 0.13226443807624588, '整分钟边界醒转：神经张力（出汗校准 + 室内温度后）');
+  assert.equal(mainAt[1892].cortisol, 340.2339488981755, '整分钟边界醒转：皮质醇与改动前逐位相同');
+  assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
+  assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
+  assert.equal(mainAt[END].arousal, 0.1767717003394053, `全天末神经张力（出汗校准 + 室内温度后）：${mainAt[END].arousal}`);
+  assert.equal(mainAt[END].cortisol, 351.44139678048623, `全天末皮质醇与改动前逐位相同：${mainAt[END].cortisol}`);
+  assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
+}
 const relative = (a, b) => Math.abs(a - b) / Math.abs(a);
 const splitTables = {
   sleepDebt: [splitSeen[242].debt, 0.6407192575109502],
