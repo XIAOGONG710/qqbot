@@ -34,12 +34,21 @@ export const P = {
   FAT0: 12000,         // g，脂肪储备初值【设计】按 60 kg、体脂 20% 取 12 kg
   K_LIPOLYSIS: 0.05,   // g/min 每单位「胰岛素低于基线的缺口」分解多少脂肪【设计】
   GLYCEROL_FRACTION: 0.1, // 脂肪分解释放出来的甘油占比，其余为游离脂肪酸【设计】
-  AMINO_PER_DAY: 60,   // g/天，肌肉蛋白分解上限，留着下一步用，这一单先不实现
+  // 「血糖低了」的第二条路：肌肉分解释放氨基酸送肝糖异生。60 kg 成人每天糖异生耗氨基酸 40–60 g，
+  // 所以日上限取 AMINO_PER_DAY=60 g；K_PROT 决定缺口多大才开始动员。
+  K_PROT: 0.04,        // g/min 每 1 g「血糖低于基线的缺口」分解多少肌肉蛋白【设计】非临床速率
+  AMINO_PER_DAY: 60,   // g/天，肌肉蛋白分解上限（分时按 1440 min 折算）
+  // 报警读数沿用本文件 6.5/10 mmol/L 那两条阈值用的 g↔mmol/L 1:1 换算【设计】。
+  HYPO_MILD: 3.9,      // mmol/L（=g 血池），报警起点
+  HYPO_SEVERE: 3.0,    // mmol/L（=g 血池），报警拉满
 };
 const ACTIVITY_WINDOWS = [[80, 110]]; // 餐后活动分钟，其余为休息
 const NO_ACTIVITY = () => 0;
 const activityAt = (t) => (ACTIVITY_WINDOWS.some(([a, b]) => t >= a && t < b) ? 1 : 0);
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+// 低血糖报警强度：血糖掉到 3.9 以下开始报警、到 3.0 拉满，只出 0–1 的数。
+// 真人这一段是肾上腺素在顶（心慌、出汗、手抖），谁去用它（神经、表情、说话）由上层决定，这里不接线。
+export const hypoSeverityOf = (pool) => clamp((P.HYPO_MILD - pool) / (P.HYPO_MILD - P.HYPO_SEVERE), 0, 1);
 const peakT = (arr) => arr.reduce((bi, v, i, a) => (v > a[bi] ? i : bi), 0) + 1;
 
 // 被 import 时只暴露下面的纯函数，不跑红灯断言与样例输出。
@@ -58,9 +67,11 @@ for (let t = 1; t <= DURATION; t++) {
   near(r.mealIn, digest.flows[t - 1].absorb.carb * CARB_TO_GLUCOSE, `t=${t} 餐糖逐分钟等于消化吸收碳水`);
   // 守恒把两条去处也算进来：转脂肪的和从尿里排的同样是「离开血池」，不能凭空消失。
   // 转脂进了脂肪池，所以它已经含在 fatStore 里，不再单列；尿糖和脂解（FFA 那份离开）留在左端。
+  // 右端多出的 proteolysis 是蛋白分解的糖：来自未跟踪的肌肉蛋白，模型只跟踪糖和脂肪，
+  // 所以这是一笔外部进项，少了它逐分钟账就少一块。
   near(r.glucosePool + r.liverGlycogen + r.muscleGlycogen + r.fatStore
     + r.cum.excretion + r.cum.lipolysis,
-    P.B0 + P.G0 + P.M0 + P.FAT0 + r.cum.mealIn + r.cum.glycerolIn - r.cum.utilization,
+    P.B0 + P.G0 + P.M0 + P.FAT0 + r.cum.mealIn + r.cum.glycerolIn + r.cum.proteolysis - r.cum.utilization,
     `t=${t} 血池+肝糖原+肌肉糖原+脂肪守恒`);
   assert.ok(r.lipogenesis >= 0 && r.excretion >= 0, `t=${t} 两条去处不得为负`);
   assert.ok(r.lipogenesis + r.excretion <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
@@ -79,8 +90,10 @@ near(main.totals.mealIn,
   + (main.state.reserve.liverGlycogen - P.G0)
   + (main.state.reserve.muscleGlycogen - P.M0)
   + (main.state.reserve.fatStore - P.FAT0)
-  - main.totals.glycerolIn,
-  '总餐糖进项=组织利用+尿糖+脂解+血池/肝/肌肉/脂肪增量−甘油造糖');
+  // 甘油和蛋白分解都不是餐糖：前者来自脂肪池、后者来自未跟踪的肌肉蛋白，
+  // 两者都是总账的外部进项，必须从餐糖进项一侧扣掉才闭合。
+  - main.totals.glycerolIn - main.totals.proteolysis,
+  '总餐糖进项=组织利用+尿糖+脂解+血池/肝/肌肉/脂肪增量−甘油造糖−蛋白造糖');
 assert.ok(main.rows.some((r) => r.storage > 0), '餐后应出现储存');
 console.log('[测试1] 真实流水逐分钟守恒、四路分账、无双扣：通过');
 
@@ -90,9 +103,11 @@ const fast = simulate({ flows: emptyDigest.flows });
 near(fast.totals.mealIn, 0, '空腹餐糖为零');
 assert.ok(fast.totals.liverOut > 0, '空腹须有肝净输出支撑');
 near(fast.totals.liverOut, P.G0 - fast.state.reserve.liverGlycogen, '空腹肝输出=肝糖原净下降');
+// 右端加蛋白造糖：空腹时肝糖原尚未见底，身体也会小量分解肌肉蛋白补糖，
+// 这是「空腹身体自己造糖」的进项，不是为了让断言好过而放宽阈值。
 near(fast.state.circulation.glucosePool + fast.state.reserve.liverGlycogen,
-  P.B0 + P.G0 - P.REST_USE * DURATION + fast.totals.glycerolIn,
-  '空腹血池+肝糖原=初值−实际时长×静息消耗+甘油造糖（非假冒临床值）');
+  P.B0 + P.G0 - P.REST_USE * DURATION + fast.totals.glycerolIn + fast.totals.proteolysis,
+  '空腹血池+肝糖原=初值−实际时长×静息消耗+甘油造糖+蛋白造糖（非假冒临床值）');
 assert.ok(fast.state.circulation.glucosePool > 0, '空腹血池不得归零');
 console.log('[测试2] 空腹实际时长×静息消耗、肝输出支撑：通过');
 
@@ -176,6 +191,58 @@ for (const r of stress.rows) {
 }
 console.log('[测试7] 极端餐糖护栏（库存/上限/双扣）：通过');
 
+// ---- 测试 8：饿两天，肝糖原见底后靠糖异生兜住血糖 ----
+const fast2dFlows = Array.from({ length: 2880 }, (_, i) => ({ t: i + 1, absorb: { carb: 0 } }));
+const fast2d = simulate({ flows: fast2dFlows });
+const glucoseMin2d = Math.min(...fast2d.rows.map((r) => r.glucosePool));
+// 真人饿两天空腹血糖稳在 3.5–4.5 之间（Marliss 1970 一类饥饿研究），不该掉进 3.9 以下的报警区。
+// 掉到 3.5 以下说明造糖跟不上静息消耗，那是造糖这一头还缺东西。
+assert.ok(glucoseMin2d >= 3.5, `饿两天血糖全程不得低于 3.5：${glucoseMin2d.toFixed(3)}`);
+const emptyIdx = fast2d.rows.findIndex((r) => r.liverGlycogen <= 1e-9);
+assert.ok(emptyIdx >= 0, '饿两天肝糖原应见底');
+for (let i = emptyIdx; i < fast2d.rows.length; i++) {
+  near(fast2d.rows[i].liverGlycogen, 0, `t=${i + 1} 肝糖原见底后不再下降`);
+}
+assert.ok(fast2d.totals.proteolysis > 0, '饿两天须有肌肉蛋白分解造糖');
+const protBefore = fast2d.rows.slice(0, emptyIdx).reduce((s, r) => s + r.proteolysis, 0) / Math.max(1, emptyIdx);
+const protAfter = fast2d.rows.slice(emptyIdx).reduce((s, r) => s + r.proteolysis, 0) / (fast2d.rows.length - emptyIdx);
+// 肝糖原还在时缺口只有零点几克（肝输出在顶），见底后缺口拉大、速率接近日上限；
+// 实测约 2.5 倍，这里取 2 倍作「明显变快」的下界，不把阈值贴到实测值上。
+assert.ok(protAfter > protBefore * 2,
+  `肝糖原见底后蛋白分解应明显变快：${protBefore.toFixed(5)} → ${protAfter.toFixed(5)} g/min`);
+// 扛住了就不该报警：这是「身体自调节成功」的反面证据，比触发报警更难做对。
+assert.equal(fast2d.totals.hypoMinutes, 0,
+  `饿两天血糖全程在 ${glucoseMin2d.toFixed(2)} 以上，不该进报警区`);
+const track = [0, 360, 720, 1080, 1440, 1800, 2160, 2520, 2880]
+  .map((m) => `t=${m}:${(m === 0 ? P.B0 : fast2d.rows[m - 1].glucosePool).toFixed(2)}`);
+console.log(`[测试8] 饿两天血糖轨迹（每 6 h）：${track.join('  ')}；全程最低 ${glucoseMin2d.toFixed(2)}、`
+  + `未进报警区（阈值 ${P.HYPO_MILD}）；肝糖原见底 t=${emptyIdx + 1}；`
+  + `蛋白分解均速 ${protBefore.toFixed(5)}→${protAfter.toFixed(5)} g/min，累计 ${fast2d.totals.proteolysis.toFixed(2)} g`);
+
+// ---- 测试 9：报警读数只在 0–1，正常吃饱不报 ----
+near(hypoSeverityOf(P.HYPO_MILD), 0, `血糖 ${P.HYPO_MILD} 不报警`);
+near(hypoSeverityOf((P.HYPO_MILD + P.HYPO_SEVERE) / 2), 0.5, '血糖 3.45 报警半程');
+near(hypoSeverityOf(P.HYPO_SEVERE), 1, `血糖 ${P.HYPO_SEVERE} 报警拉满`);
+for (const r of fast2d.rows) {
+  assert.ok(r.hypoSeverity >= 0 && r.hypoSeverity <= 1, `t=${r.t} 报警强度须在 0–1`);
+  near(r.hypoSeverity, hypoSeverityOf(r.glucosePool), `t=${r.t} 报警读数取本步血池`);
+}
+assert.equal(main.totals.hypoMinutes, 0, '正常吃饱的场景不报警');
+console.log('[测试9] 报警阈值 3.9→0 / 3.45→0.5 / 3.0→1，正常餐无报警：通过');
+
+// ---- 测试 10：断掉肝输出，糖异生独自兜底的上限在哪 ----
+// 这一条量的是「造糖这条路的力气」：肝一点都不出糖时，蛋白分解要顶多少、血糖还能稳在几。
+// 结果是它顶得住（血糖仍 4.0 附近、蛋白累计翻倍），所以报警读数在这两个场景里都亮不起来——
+// 这是模型的自调节偏强，不是读数写错了。要让报警亮，得等真有低血糖来源（见 ADR 里的欠项）。
+const noLiver2d = simulate({ flows: fast2dFlows, connectLiver: false });
+const noLiverMin = Math.min(...noLiver2d.rows.map((r) => r.glucosePool));
+assert.ok(noLiverMin >= 3.5, `断肝两天血糖仍应撑在 3.5 以上：${noLiverMin.toFixed(3)}`);
+assert.ok(noLiver2d.totals.proteolysis > fast2d.totals.proteolysis * 1.5,
+  `断肝后蛋白分解应顶上来：${fast2d.totals.proteolysis.toFixed(2)} → ${noLiver2d.totals.proteolysis.toFixed(2)} g`);
+console.log(`[测试10] 断肝两天：血糖最低 ${noLiverMin.toFixed(2)}、仍不进报警区；`
+  + `蛋白累计 ${fast2d.totals.proteolysis.toFixed(2)} → ${noLiver2d.totals.proteolysis.toFixed(2)} g（多顶了 `
+  + `${(noLiver2d.totals.proteolysis - fast2d.totals.proteolysis).toFixed(2)} g）`);
+
 // ---- 输出 ----
 const range = (key) => {
   const xs = main.rows.map((r) => r[key]);
@@ -212,7 +279,7 @@ export function simulate({ flows, activity = NO_ACTIVITY, connectMeal = true, co
   const st = newState();
   const rows = [];
   const totals = { mealIn: 0, liverOut: 0, storage: 0, musclePick: 0, muscleUse: 0, utilization: 0,
-    lipolysis: 0, ffaRelease: 0, glycerolIn: 0 };
+    lipolysis: 0, ffaRelease: 0, glycerolIn: 0, proteolysis: 0, hypoMinutes: 0 };
   for (let t = 1; t <= flows.length; t++) {
     const row = advance(st, flows[t - 1], t, activity, connectMeal, connectLiver, totals);
     rows.push(row);
@@ -247,6 +314,13 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const glycerolIn = lipolysis * P.GLYCEROL_FRACTION; // 甘油进肝的糖异生入口，最终进血池
   const ffaRelease = lipolysis * (1 - P.GLYCEROL_FRACTION); // 只作读数，本单不参与利用计算
 
+  // 血糖掉到基线以下时，肌肉分解释放氨基酸，进肝的糖异生入口；每天封顶 AMINO_PER_DAY。
+  // 模型只跟踪糖和脂肪，肌肉蛋白总量不计账：这份糖等于承认了一个很小的外部进项，守恒式要补上。
+  const gluGap = Math.max(0, P.B0 - poolBefore);
+  const proteolysis = Math.min(P.AMINO_PER_DAY / 1440, P.K_PROT * gluGap);
+  assert.ok(proteolysis >= 0 && proteolysis <= P.AMINO_PER_DAY / 1440 + 1e-9,
+    `t=${t} 蛋白分解须非负且不超日上限`);
+
   // 互补：肝储存与肝输出同一步只留一个（防双扣）；肌肉不是肝，断肝时照常摄糖。
   let storage = 0;
   let musclePick = 0;
@@ -273,7 +347,9 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
     `t=${t} 肝产糖各入口须为有限非负数`);
   const directStorage = Math.min(toStorage, Math.max(0, P.G_MAX - (glyBefore + storage - liverOut)));
   const storageOverflow = toStorage - directStorage;
-  const hepaticIn = lactateIn + aminoIn + glycerolIn + storageOverflow;
+  // lactateIn / aminoIn / toStorage 是外部（肝模型）传进来的；proteolysis 是身体自己分解肌肉蛋白放出的，
+  // 两者都进同一条糖异生入口，但来源不同，不能混成一个变量。
+  const hepaticIn = lactateIn + aminoIn + proteolysis + glycerolIn + storageOverflow;
 
   // 肌肉糖原只在活动时分解，补进血池：肝产糖之外的另一个进项，静息时 activity=0 一点不动。
   const mUse = Math.min(mBefore, P.K_MUSE * activity(t));
@@ -291,6 +367,8 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const excretion = Math.min(afterLipo, Math.max(0, afterLipo - P.RENAL_THRESHOLD) * P.K_RENAL);
 
   const newPool = afterLipo - excretion;
+  // 用本步算完的血池取报警强度，而不是上一步的 poolBefore。
+  const hypoSeverity = hypoSeverityOf(newPool);
   const newGly = glyBefore + storage + directStorage - liverOut;
   const newM = mBefore + musclePick - mUse;
   // 脂肪池两头都动：转脂进来的加上，脂解出去的减掉。
@@ -304,6 +382,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   // 脂肪池少了整份 lipolysis，其中甘油经 hepaticIn 回到血池、FFA 不再回来；右端 hepaticIn 已含甘油，
   // 左端补一份 lipolysis 抵消 newFat 里的扣减，守恒式才闭合。
   // 转脂（lipogenesis）已经在 newFat 里，不再单列；尿糖（excretion）是真正离开的，留在左端。
+  // proteolysis 已含在右端的 hepaticIn 里（本步进项），不必再单列；逐分钟与总账那两条才要显式补。
   near(newPool + newGly + newM + newFat + excretion + lipolysis,
     poolBefore + glyBefore + mBefore + fatBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
 
@@ -323,6 +402,8 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   totals.lipolysis = (totals.lipolysis ?? 0) + lipolysis;
   totals.ffaRelease = (totals.ffaRelease ?? 0) + ffaRelease;
   totals.glycerolIn = (totals.glycerolIn ?? 0) + glycerolIn;
+  totals.proteolysis = (totals.proteolysis ?? 0) + proteolysis;
+  totals.hypoMinutes = (totals.hypoMinutes ?? 0) + (hypoSeverity > 0 ? 1 : 0);
 
   if (hepatic) {
     totals.lactateIn = (totals.lactateIn ?? 0) + lactateIn;
@@ -333,7 +414,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const cum = { ...totals };
   return {
     t, mealIn, liverOut, storage, musclePick, muscleUse: mUse, utilization, lipogenesis, excretion, insulin, glucagon,
-    lipolysis, ffaRelease,
+    lipolysis, ffaRelease, proteolysis, hypoSeverity,
     ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
     poolBefore, glyBefore, mBefore, glucosePool: newPool, liverGlycogen: newGly, muscleGlycogen: newM,
     fatStore: newFat, cum,
