@@ -18,7 +18,7 @@ QQ 和 DSH 桌面上的她共用同一个 Hindsight，但接缝是临时拼的�
 **他（男朋友档）在 DSH 桌面上和在 QQ 上是同一段关系，用同一个 bank。**
 
 1. **QQ 告诉 DSH 他的 bank 在哪。** bank ID 带哈希（算法在 `long-term.ts`），DSH 插件不自己算；QQ 启动时把 `{ ownerBank, commonBank, legacyBank }` 写进 `<数据目录>/memory/owner-bank.json`（`memory/owner-bank.ts`，没变就不重写）。
-2. **DSH 写他的 bank。** 桌面上每轮对话的自动记录、`memory_save` 都写 `ownerBank`（`document_id` 仍以 `dsh-` 开头）。没有 `owner-bank.json` 时照旧写 `linmengyao`。QQ 工作模式里的活（`rememberWorkTask`）也写他的 bank。
+2. **DSH 写他的 bank。** 桌面上每轮对话的自动记录、`memory_save` 都写 `ownerBank`（`document_id` 仍以 `dsh-` 开头）。没有 `owner-bank.json` 时照旧写 `linmengyao`。~~QQ 工作模式里的活（`rememberWorkTask`）也写他的 bank。~~（2026-12-06 注：`rememberWorkTask` 已随 `55736af0`（11-25）删掉，工作模式的活不再自动写他的 bank；这一句只作当时的决策记录。）
 3. **DSH 只读：他的 bank + 公共库里她自己的东西 + 老的 `linmengyao`（接缝之前的历史，只读）。** 别人的 bank 一个都不读。公共库只取她自己的日记 / 周记 / 阶段总结（`document_id` 以 `diary:` / `week:` / `phase:` 开头）；别人的聊天片段和没有来源的整合观察不取。没有 `owner-bank.json` 时只读 `linmengyao` + 公共库（同样过滤），**绝不退回去读所有人的**。
 4. **`owner-bank.json` 里的 ID 只认她名下的**（前缀 `linmengyao`、字符只能是字母数字 `-` `_`），被改成指向别处或带路径的不认。
 5. **`invalidateSimilar` 只动 DSH 自己写的**（`document_id` 以 `dsh-` 开头）。他的 bank 里还有 QQ 聊天的片段，原来的「相似的旧事实软失效」会把它们误当旧事实失效。
