@@ -33,11 +33,13 @@ const at = (day, hhmm) => {
 // 多出来的碳水没有去处（没有糖转脂、也没有尿糖），只能堆在血池里。先按它吃得下的量喂。
 // 水量按实测补：入 1800 ml/天时细胞外液每天掉 1.4 升（平均压三天降 4、心率升 3.4），
 // 3200 ml/天仍掉 0.67 升，4200 ml/天又反过来涨（平均压七天升 3.3），所以配到 3900 ml/天。
-const FEED = { water: 400, carb: 13.75, protein: 15, fat: 35, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
+const FEED = { water: 400, carb: 31.25, protein: 15, fat: 35, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
 const FEED_TIMES = ['07:00', '11:00', '15:00', '19:00'];
 const FLUSH_ML = 50;
-const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液，每次 400 ml
+const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液，每次 350 ml
 const MAINTAIN_ML = 350;
+// 一天的水：鼻饲 4×400 + 冲管 4×50 + 维持 6×350 = 3900 ml。这个数是实测出来的——
+// 1800 ml 时细胞外液每天掉 1.4 升、平均压一周降 4；3200 ml 仍掉 0.67 升；4200 ml 反过来涨。
 const SLEEP_AT = '22:30';
 const WAKE_AT = '06:30';
 const PASSIVE_TIMES = ['09:00', '16:00'];
@@ -83,11 +85,7 @@ function carePlan(dayIndex) {
 const facts = Array.from({ length: days }, (_, i) => carePlan(i)).flat();
 const until = days * MINUTES_PER_DAY;
 const sampleMinutes = [];
-for (let d = 0; d < days; d += 1) {
-  // 采样放在每次放尿之后十分钟，量到的才是这四小时攒下的量，不是袋底。
-  for (const hour of [0, 6, 12, 18]) sampleMinutes.push(d * MINUTES_PER_DAY + hour * 60 + 40);
-}
-sampleMinutes.push(until - 1);
+for (let m = 0; m < until; m += 10) sampleMinutes.push(m);
 
 const started = Date.now();
 const rows = careWeekProbe(facts, until, sampleMinutes);
@@ -97,8 +95,11 @@ const f = (v, digits = 1) => (typeof v === 'number' ? v.toFixed(digits) : String
 console.log(`--- 护理周（${days} 天，${facts.length} 条事实，模拟 ${until} 分钟，用时 ${elapsed} ms）---`);
 console.log('天  时刻   睡  心率  平均压  血氧 核心温 皮肤温 血糖  肝糖原 膀胱  睡债  觉醒度');
 for (const row of rows) {
+  // 采样是每十分钟一点，表格只按原来的四小时一刻钟打，免得满屏。
+  const minuteOfDay = row.minute % MINUTES_PER_DAY;
+  if (!(minuteOfDay % 60 === 40 && [0, 6, 12, 18].includes(Math.floor(minuteOfDay / 60)) || row.minute === until - 1)) continue;
   const day = Math.floor(row.minute / MINUTES_PER_DAY) + 1;
-  const clock = String(Math.floor((row.minute % MINUTES_PER_DAY) / 60)).padStart(2, '0') + ':' + String(row.minute % 60).padStart(2, '0');
+  const clock = String(Math.floor(minuteOfDay / 60)).padStart(2, '0') + ':' + String(minuteOfDay % 60).padStart(2, '0');
   console.log([
     String(day).padStart(2), clock.padStart(6), row.asleep ? ' 睡 ' : ' 醒 ',
     f(row.hr).padStart(5), f(row.map).padStart(7), f(row.spo2).padStart(5),
@@ -108,6 +109,11 @@ for (const row of rows) {
     f(row.sleepDebt, 2).padStart(5), f(row.arousal, 3).padStart(6),
   ].join('  '));
 }
+const span = (key) => {
+  const values = rows.map((r) => r[key]).filter((v) => typeof v === 'number');
+  return values.length === 0 ? '—' : `${Math.min(...values).toFixed(2)}~${Math.max(...values).toFixed(2)}`;
+};
+console.log(`全程实测：血糖 ${span('glucose')} g、肝糖原 ${span('liverGlycogen')} g、心率 ${span('hr')} bpm、平均压 ${span('map')} mmHg、核心温 ${span('coreTemp')} °C`);
 
 // 出没出事的判据。这些区间是宽的安全带，不是生理校准值：
 // 越过就说明这具身体在护理规程下撑不住，得回头看是哪条账漏了。

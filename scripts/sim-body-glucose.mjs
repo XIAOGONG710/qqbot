@@ -21,6 +21,11 @@ export const P = {
   LAG: 0.12,        // 内分泌滞后系数（时间常数约 8 min）
   K_STORE: 0.02,    // g/min 每 mU/L 胰岛素超出基线
   K_OUTPUT: 0.0025, // g/min 每 pg/mL 胰高血糖素超出基线
+  // 两条「血糖高于基线时的去处」。没有它们，吃进去超过 REST_USE 的碳水只能在血池里堆。
+  LIPO_THRESHOLD: 6.5, // g 血池，约 6.5 mmol/L：超过这条线开始转脂肪储存【设计】非临床分流阈值
+  K_LIPO: 0.15,        // 每分钟转掉超出阈值的比例
+  RENAL_THRESHOLD: 10, // g 血池，约 10 mmol/L：肾糖阈，超过才开始从尿里排【设计】
+  K_RENAL: 0.02,       // 每分钟排掉超出阈值的比例
 };
 const ACTIVITY_WINDOWS = [[80, 110]]; // 餐后活动分钟，其余为休息
 const NO_ACTIVITY = () => 0;
@@ -42,8 +47,12 @@ assert.equal(main.rows.length, DURATION, `须产出 t=1..${DURATION}`);
 for (let t = 1; t <= DURATION; t++) {
   const r = main.rows[t - 1];
   near(r.mealIn, digest.flows[t - 1].absorb.carb * CARB_TO_GLUCOSE, `t=${t} 餐糖逐分钟等于消化吸收碳水`);
-  near(r.glucosePool + r.liverGlycogen,
+  // 守恒把两条去处也算进来：转脂肪的和从尿里排的同样是「离开血池」，不能凭空消失。
+  near(r.glucosePool + r.liverGlycogen + r.cum.lipogenesis + r.cum.excretion,
     P.B0 + P.G0 + r.cum.mealIn - r.cum.utilization, `t=${t} 血池+肝糖原守恒`);
+  assert.ok(r.lipogenesis >= 0 && r.excretion >= 0, `t=${t} 两条去处不得为负`);
+  assert.ok(r.lipogenesis + r.excretion <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
+    `t=${t} 去处合计不得超过可用血糖`);
   assert.ok(r.storage <= r.poolBefore + 1e-9, `t=${t} 储存不得超出血糖池`);
   assert.ok(r.liverOut <= r.glyBefore + 1e-9, `t=${t} 肝输出不得超过肝糖原`);
   assert.ok(r.utilization <= r.poolBefore + r.mealIn + r.liverOut - r.storage + 1e-9,
@@ -53,8 +62,10 @@ for (let t = 1; t <= DURATION; t++) {
 }
 near(main.totals.mealIn, digest.state.absorbed.carb, '餐糖合计=消化累计吸收碳水');
 near(main.totals.mealIn,
-  main.totals.utilization + (main.state.circulation.glucosePool - P.B0)
-  + (main.state.reserve.liverGlycogen - P.G0), '总餐糖进项=组织利用+血池与肝糖原增量');
+  main.totals.utilization + main.totals.lipogenesis + main.totals.excretion
+  + (main.state.circulation.glucosePool - P.B0)
+  + (main.state.reserve.liverGlycogen - P.G0),
+  '总餐糖进项=组织利用+转脂+尿糖+血池与肝糖原增量');
 assert.ok(main.rows.some((r) => r.storage > 0), '餐后应出现储存');
 console.log('[测试1] 真实流水逐分钟守恒、四路分账、无双扣：通过');
 
@@ -116,7 +127,9 @@ const b2 = main.rows[peakIdx + 40].glucosePool;
 const b3 = main.rows[peakIdx + 80].glucosePool;
 assert.ok(b2 < b1 && b3 < b2, `休息后应逐步回落：${b1.toFixed(2)} → ${b2.toFixed(2)} → ${b3.toFixed(2)}`);
 const afterActivityPeak = peakT(active.rows.map((r) => r.glucosePool));
-assert.ok(afterActivityPeak >= ae && afterActivityPeak < DURATION - 80, '活动主线也须覆盖吸收峰后的休息');
+// 加了转脂和尿糖两条去处以后，血糖在餐后早期就见顶（口服负荷 30–60 分钟达峰），
+// 不再像只有组织利用一条出路时那样一路堆到吸收尾段才见顶；这里改约束峰值落在餐后早期。
+assert.ok(afterActivityPeak <= 90, `活动主线峰值应落在餐后 90 分钟内：t=${afterActivityPeak}`);
 assert.ok(active.rows[afterActivityPeak + 79].glucosePool < active.rows[afterActivityPeak + 9].glucosePool,
   '活动后休息期间血池应从餐后峰值回落');
 console.log('[测试5] 吸收峰后休息逐步回落：通过');
@@ -232,11 +245,19 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   const useRate = P.REST_USE * (1 + P.ACT_EXTRA * activity(t)) * DT;
   const utilization = Math.min(Math.max(available, 0), useRate);
 
-  const newPool = available - utilization;
+  // 出口一：血糖高过阈值，多出来的按比例转成脂肪储存（不发散，也不凭空消失）
+  const afterUse = Math.max(available, 0) - utilization;
+  const lipogenesis = Math.min(afterUse, Math.max(0, afterUse - P.LIPO_THRESHOLD) * P.K_LIPO);
+  // 出口二：血糖高过肾糖阈，多出来的从尿里排
+  const afterLipo = afterUse - lipogenesis;
+  const excretion = Math.min(afterLipo, Math.max(0, afterLipo - P.RENAL_THRESHOLD) * P.K_RENAL);
+
+  const newPool = afterLipo - excretion;
   const newGly = glyBefore + storage + directStorage - liverOut;
   assert.ok(newPool >= -1e-9, `t=${t} 血池为负`);
   assert.ok(newGly >= -1e-9 && newGly <= P.G_MAX + 1e-9, `t=${t} 肝糖原越界：${newGly}`);
-  near(newPool + newGly, poolBefore + glyBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
+  near(newPool + newGly + lipogenesis + excretion,
+    poolBefore + glyBefore + mealIn + hepaticIn + directStorage - utilization, `t=${t} 单步守恒`);
 
   st.circulation.glucosePool = newPool;
   st.reserve.liverGlycogen = newGly;
@@ -244,6 +265,8 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   totals.liverOut += liverOut;
   totals.storage += storage;
   totals.utilization += utilization;
+  totals.lipogenesis = (totals.lipogenesis ?? 0) + lipogenesis;
+  totals.excretion = (totals.excretion ?? 0) + excretion;
 
   if (hepatic) {
     totals.lactateIn = (totals.lactateIn ?? 0) + lactateIn;
@@ -253,7 +276,7 @@ export function advance(st, flow, t, activity, connectMeal, connectLiver, totals
   }
   const cum = { ...totals };
   return {
-    t, mealIn, liverOut, storage, utilization, insulin, glucagon,
+    t, mealIn, liverOut, storage, utilization, lipogenesis, excretion, insulin, glucagon,
     ...(hepatic && { lactateIn, aminoIn, directStorage, storageOverflow }),
     poolBefore, glyBefore, glucosePool: newPool, liverGlycogen: newGly, cum,
   };

@@ -1204,7 +1204,9 @@ assert.ok(Math.abs(exportedC - baseSnap.liver.totals.bloodC - baseSnap.liver.tot
 assert.equal(baseSnap.liver.state.glucoseBloodC, 0, '已交接的入血份额不再留在肝模型');
 assert.equal(baseSnap.liver.state.glucoseStoreC, 0, '储存份额只进入唯一糖原池');
 const endBlood = GLU.B0 + glucoseTotals.mealIn + glucoseTotals.lactateIn + glucoseTotals.aminoIn
-  + glucoseTotals.storageOverflow + glucoseTotals.liverOut - glucoseTotals.storage - glucoseTotals.utilization;
+  + glucoseTotals.storageOverflow + glucoseTotals.liverOut - glucoseTotals.storage - glucoseTotals.utilization
+  // 转脂肪和尿糖这两条也是离开血池的量，等式少一项就闭不上。
+  - (glucoseTotals.lipogenesis ?? 0) - (glucoseTotals.excretion ?? 0);
 const endGlycogen = GLU.G0 + glucoseTotals.storage + glucoseTotals.directStorage - glucoseTotals.liverOut;
 assert.ok(Math.abs(endBlood - baseSnap.energy.circulation.glucosePool) < 1e-7, '血糖累计来源和去向闭合');
 assert.ok(Math.abs(endGlycogen - baseSnap.energy.reserve.liverGlycogen) < 1e-7, '肝糖原累计进出闭合');
@@ -1217,7 +1219,9 @@ const fullResult = glucoseAdvance(fullReserve, { t: 1, absorb: { carb: 0 } }, 1,
 assert.equal(fullResult.storageOverflow, 2);
 assert.equal(fullResult.directStorage, 0);
 assert.equal(fullResult.mealIn + fullResult.liverOut, 0);
-assert.equal(fullResult.glucosePool + fullResult.utilization, GLU.B0 + 2);
+// 溢出进血那 2 g 之后，血池会越过转脂阈值先分走一点，所以去处要把两条出口一并算上。
+assert.equal(fullResult.glucosePool + fullResult.utilization
+  + fullResult.lipogenesis + fullResult.excretion, GLU.B0 + 2);
 console.log('[测试1] 真实逐分钟吸收、糖碳守恒、水量守恒：通过');
 
 // ---- 测试 2：早餐/饮水重复投递不额外计；同 ID 冲突拒绝 ----
