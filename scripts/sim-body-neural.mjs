@@ -21,6 +21,8 @@ export const P = {
   // P2：身体里悬着的两个信号接进神经——低血糖只推交感，血清素波动只压清醒基线。
   K_HYPO_SYM: 0.25,
   K_SERO_AROUSAL: 0.05,
+  // 发烧时那种全身不痛快的嗜睡：只压清醒时的觉醒度，不动交感（交感那条已由免疫→循环承担）
+  K_IMMUNE_AROUSAL: 0.06,
 };
 
 const SEC_PER_MIN = 60; // 一分钟内整秒子步数
@@ -64,7 +66,7 @@ function stepSecond(s, {
   stress = null, hr = null, spo2 = null, coreTemp = null, glucose = null,
   asleep = null, motorCommand = null, session = null, gutAfferent = null,
   sleepDebt = null, brainSupply = null, osmolality = null, bladderWater = null, hunger = null, exertionFeedback = null,
-  hypoglycemia = null, serotoninDip = null,
+  hypoglycemia = null, serotoninDip = null, immuneCourse = null,
 } = {}) {
   const next = { ...s, log: s.log.slice(-19) };
   if (asleep != null) next.asleep = !!asleep;
@@ -97,8 +99,10 @@ function stepSecond(s, {
   const perfusionLimit = brainSupply == null ? 0 : clamp((0.8 - brainSupply) / 0.8, 0, 1) * 0.4;
   // 血清素波动只压清醒时的静息觉醒度；睡着时睡眠结构不归它管，缺省减 0 逐位不变。
   const seroDrop = next.asleep || serotoninDip == null ? 0 : P.K_SERO_AROUSAL * clamp(serotoninDip, 0, 1);
+  // 免疫细胞因子（病程 0–1）只压清醒时的觉醒度；睡着时不重复扣，缺省减 0 逐位不变。
+  const immuneDrop = next.asleep || immuneCourse == null ? 0 : P.K_IMMUNE_AROUSAL * clamp(immuneCourse, 0, 1);
   next.arousal = clamp(awakeBase + (next.sym - next.par) + next.fast
-    - Math.max(glucoseLimit, perfusionLimit) - seroDrop, 0, 1);
+    - Math.max(glucoseLimit, perfusionLimit) - seroDrop - immuneDrop, 0, 1);
 
   // ---- 睡眠债：醒着累积、睡着消解；认知残留只缓慢回落 ----
   if (sleepDebt != null) {
@@ -326,7 +330,19 @@ if (import.meta.main) {
   const asleepOn = advanceSeconds(initial(), { asleep: true, serotoninDip: 0.8 }, 120);
   assert.equal(asleepOn.arousal, asleepBase.arousal, '睡着时血清素波动不生效');
 
+  // ---- 测试 11：免疫细胞因子 0.9 醒着跑 120 秒，只压觉醒度，交感不动；睡着时不重复扣 ----
+  const immuneBase = advanceSeconds(initial(), { asleep: false }, 120);
+  const immuneOn = advanceSeconds(initial(), { asleep: false, immuneCourse: 0.9 }, 120);
+  assert.ok(immuneOn.arousal < immuneBase.arousal, `病程须压低觉醒度：${immuneBase.arousal} → ${immuneOn.arousal}`);
+  assert.equal(immuneOn.sym, immuneBase.sym, '病程不碰交感（那条已由免疫→循环承担）');
+  assert.equal(immuneOn.par, immuneBase.par, '病程不碰副交感');
+  assert.equal(immuneOn.sleepDebt, immuneBase.sleepDebt, '病程不碰睡眠债');
+  const immuneAsleep = advanceSeconds(initial(), { asleep: true, immuneCourse: 0.9 }, 120);
+  const immuneAsleepBase = advanceSeconds(initial(), { asleep: true }, 120);
+  assert.equal(immuneAsleep.arousal, immuneAsleepBase.arousal, '睡着时病程不再扣一次');
+
   console.log('[测试8] 缺省不变：两个新信号缺省时 300 秒四项读数与改动前逐位相同：通过');
+  console.log('[测试11] 病程只压清醒觉醒度：120 秒降低，交感/副交感/睡眠债不变，睡着不重复扣：通过');
   console.log('[测试9] 低血糖只推交感：120 秒抬高 ≥0.1，副交感与睡眠债不变：通过');
   console.log('[测试10] 血清素只压清醒觉醒度：120 秒降低，睡眠债/交感不变，睡着不生效：通过');
 }

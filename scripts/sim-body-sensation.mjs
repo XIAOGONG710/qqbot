@@ -28,6 +28,8 @@ const P = Object.freeze({
 
 // 低血糖对整体不适的增益（合成系数，待联验）：只抬整体不适，不冒充任何通道。
 const K_HYPO_MALAISE = 0.35;
+// 痛经的难受：按 0–100 的痛经读数换算成同一口径，权重与低血糖同档（都是说不清的下腹不适，不是可定位的伤）。
+const K_DYSMENORRHEA_MALAISE = 0.15;
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const near = (a, b, msg, tol = 1e-9) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
@@ -64,7 +66,7 @@ function normalizeState(previous) {
   return { minute, channels, gain: Number.isFinite(src.gain) ? src.gain : 1 };
 }
 
-function finalize(state, hypoglycemia = 0) {
+function finalize(state, hypoglycemia = 0, dysmenorrheaPain = 0) {
   const gain = clamp(Number.isFinite(state.gain) ? state.gain : 1, P.GAIN_MIN, P.GAIN_MAX);
   const sensations = {};
   let malaiseLevel = 0, confSum = 0, anyAttributable = false;
@@ -86,6 +88,8 @@ function finalize(state, hypoglycemia = 0) {
   // 低血糖是独立的不适来源，不是「饿」；只在有读数时叠加，缺省加 0 逐位不变。
   // 不新增通道、不改写已有通道读数，所以 sensations 键集合与数值都不受影响。
   malaiseLevel += K_HYPO_MALAISE * hypoglycemia * 100;
+  // 痛经只推整体不适，不冒充受伤的 pain 通道（没有坐标、没有归因）。
+  malaiseLevel += K_DYSMENORRHEA_MALAISE * dysmenorrheaPain;
   return {
     version: 1,
     minute: state.minute,
@@ -108,6 +112,7 @@ function finalize(state, hypoglycemia = 0) {
 export function senseBody(previous, input = {}, minutes = 0) {
   const dt = Number.isFinite(minutes) ? Math.max(0, minutes) : 0;
   const hypo = Number.isFinite(input.hypoglycemia) ? clamp(input.hypoglycemia, 0, 1) : 0;
+  const dys = Number.isFinite(input.dysmenorrheaPain) ? clamp(input.dysmenorrheaPain, 0, 100) : 0;
   const base = normalizeState(previous);
   base.gain = clamp(Number.isFinite(input.interoceptiveGain) ? input.interoceptiveGain : base.gain, P.GAIN_MIN, P.GAIN_MAX);
   if (dt === 0) {
@@ -115,7 +120,7 @@ export function senseBody(previous, input = {}, minutes = 0) {
       const c = base.channels[name];
       c.present = Number.isFinite(input[name]);
     }
-    return finalize(base, hypo);
+    return finalize(base, hypo, dys);
   }
   for (const [name, cfg] of Object.entries(P.CHANNELS)) {
     const c = base.channels[name];
@@ -128,7 +133,7 @@ export function senseBody(previous, input = {}, minutes = 0) {
     c.present = present;
   }
   base.minute += dt;
-  return finalize(base, hypo);
+  return finalize(base, hypo, dys);
 }
 
 if (import.meta.main) {
@@ -181,6 +186,15 @@ if (import.meta.main) {
   assert.equal(strong.malaise.unknown, false, '单路强信号可被归因，不再是说不清');
   console.log(`[3] 说不清的不适：整体 ${F(vague.malaise.level, 2)} 置信 ${F(vague.malaise.confidence)} 未知 ${vague.malaise.unknown}；`
     + `单路强信号未知 ${strong.malaise.unknown}：通过`);
+
+  // 3b. 痛经只推整体不适，不冒充受伤的 pain 通道。
+  const zeroCh = Object.fromEntries(Object.keys(P.CHANNELS).map((k) => [k, 0]));
+  const noDys = senseBody(null, { ...zeroCh }, 60);
+  const dysOn = senseBody(null, { ...zeroCh, dysmenorrheaPain: 80 }, 60);
+  assert.ok(dysOn.malaise.level > noDys.malaise.level,
+    `痛经须推高整体不适：${noDys.malaise.level} → ${dysOn.malaise.level}`);
+  assert.equal(dysOn.channels.pain.level, noDys.channels.pain.level, '痛经不冒充受伤的 pain 通道');
+  console.log(`[3b] 痛经推整体不适：${F(noDys.malaise.level, 2)} → ${F(dysOn.malaise.level, 2)}，pain 通道不变：通过`);
 
   // 4. 严禁据感受确认疾病/摄入/睡醒：序列化输出不得出现事实词或事实字段。
   const text = JSON.stringify(vague);

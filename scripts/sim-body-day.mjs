@@ -549,6 +549,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     // 悬着的两个信号：低血糖只推交感、血清素波动只压清醒基线，取值范围都是 0–1。
     hypoglycemia: opts.connectHypoglycemia === false ? null : hypoglycemia,
     serotoninDip: opts.connectSerotoninDip === false ? null : rp.serotoninDip,
+    // 发烧时那种说不清的难受与嗜睡：只压觉醒度，交感那条早已由免疫→循环承担。
+    immuneCourse: opts.connectImmuneToNeural === false ? null : (b.immune?.course ?? 0),
   };
   b.neural = neuralAdvanceSegments(b.neural, neuralSegmentsOf(movement,
     neuralTiming.sleepSegments, baseNeuralInput));
@@ -571,8 +573,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     adaptation: b.adaptation.adaptation, exertionFeedback,
     // 细胞内外水：细胞体积比 1 = 正常，<1 皱缩（失水/高渗），>1 肿胀（低渗）。只出读数，暂不接下游。
     cellVolume: snap.fluid ? renalCellVolume(snap.fluid) : null,
-    interstitialWater: snap.fluid?.interstitialWater ?? null,
-    intracellularWater: snap.fluid?.intracellularWater ?? null,
+    interstitialWater: snap.fluid?.cells?.interstitial ?? null,
+    intracellularWater: snap.fluid?.cells?.intracellular ?? null,
     ...localRead(b.sensory.local, t, { phase: rp.phase }),
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
@@ -600,6 +602,8 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     pain: b.ankle.injuryId ? b.ankle.pain * 100 : null,
     hunger: b.readouts.perceivedHunger,
     dyspnea: lastResp.breathlessness,
+    // 痛经只推整体不适，不冒充受伤的 pain 通道；缺供血时是 null，原样透出，不补 0。
+    dysmenorrheaPain: rp.dysmenorrheaPain,
     // 低血糖的「难受」是独立来源，不冒充饿，也不新增通道。
     hypoglycemia: opts.connectHypoglycemiaToSensation === false ? null : hypoglycemia,
   }, 1);
