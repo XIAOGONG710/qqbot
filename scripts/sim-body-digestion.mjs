@@ -173,6 +173,26 @@ function transfer(s, from, to, k, amt, flow) {
   }
 }
 
+// 胃容量硬约束：进餐/饮水后超过 CAP.stomach 的部分按当前胃内容成分比例当场反流到 s.out。
+// s.totalMeal 记「吃进去多少」，不因反流回退；s.out 已在上游守恒式里算作出体路径。
+function refluxExcess(s, flow, ev) {
+  const vol = s.stomach.w + sum(s.stomach, SOLIDS);
+  const excess = vol - CAP.stomach;
+  if (excess <= 0) return;
+  const ratio = excess / vol;
+  let w = 0;
+  let solids = 0;
+  let salt = 0;
+  for (const k of KEYS) {
+    const amt = s.stomach[k] * ratio;
+    transfer(s, s.stomach, s.out, k, amt, flow); // w 走 transfer，foodW 阴影自动同比分流
+    if (k === 'w') w += amt;
+    else if (k === 'salt') salt += amt;
+    else solids += amt;
+  }
+  flow.reflux = { id: ev.id, w, solids, salt };
+}
+
 function handleEvent(s, ev, flow) {
   if (ev.kind === 'meal') {
     const comp = compositionOf(ev);
@@ -206,9 +226,11 @@ function handleEvent(s, ev, flow) {
     s.grease = ev.greasiness ?? 0;
     if ((ev.temp ?? 37) < 20) s.cold = 1;
     flow.meals.push(ev.id);
+    refluxExcess(s, flow, ev);
   } else if (ev.kind === 'drink') {
     s.stomach.w += ev.w;
     s.totalMeal.w += ev.w; // 饮水不进 foodW 分账
+    refluxExcess(s, flow, ev);
   } else if (ev.kind === 'vomit') {
     flow.vomit = { id: ev.id, w: s.stomach.w, foodW: s.stomach.foodW, solids: sum(s.stomach, SOLIDS), salt: s.stomach.salt };
     for (const k of KEYS) { s.out[k] += s.stomach[k]; s.stomach[k] = 0; }
@@ -640,6 +662,37 @@ try {
 }
 assert.deepEqual(urgeA, urgeB, '相同库存与时间下，成分标注不同不得改变便意序列');
 console.log('[测试21] urge 仅由库存与时间驱动、成分表不直接赋值：通过');
+
+// ---- 测试 22：胃容量硬约束——2500 mL 餐当场反流，全程胃总量不超 CAP，守恒不破 ----
+const hugeMeal = { id: 'huge', t: 1, kind: 'meal', w: 2200, carb: 150, protein: 50, fat: 50, res: 50 };
+let hugeSnap = null;
+let peakStomachVol = 0;
+const hugeReflux = [];
+for (let t = 1; t <= 400; t++) {
+  const { flows, state: s } = run({ events: [hugeMeal], from: hugeSnap, until: t });
+  hugeSnap = s;
+  // advance 每步都跑 checkConservation：守恒若破会直接抛出，这里只累计读数。
+  peakStomachVol = Math.max(peakStomachVol, s.stomach.w + sum(s.stomach, SOLIDS));
+  if (flows[0].reflux) hugeReflux.push(flows[0].reflux);
+}
+assert.ok(peakStomachVol <= CAP.stomach + 1e-6,
+  `2500 mL 餐全程胃总量须 <= CAP.stomach：峰值 ${peakStomachVol.toFixed(3)}`);
+assert.ok(hugeReflux.length > 0 && hugeReflux.some((f) => f.w > 0),
+  '2500 mL 餐须至少出现一次反流，且反流水量 > 0');
+near(hugeSnap.totalMeal.w,
+  hugeSnap.stomach.w + hugeSnap.intestine.w + hugeSnap.colon.w + hugeSnap.stool.w
+    + hugeSnap.absorbed.w + hugeSnap.out.w,
+  '2500 mL 餐 400 分钟后水守恒（进=留+吸收+排出）');
+assert.equal(hugeSnap.totalMeal.w, hugeMeal.w, '反流不得回退「吃进去多少」');
+console.log(`[测试22] 2500 mL 餐胃容量硬约束：胃峰值 ${peakStomachVol.toFixed(1)} <= ${CAP.stomach} mL，反流 ${hugeReflux.length} 次：通过`);
+
+// ---- 测试 23：BASE_EVENTS 正常餐不反流，饱腹感/饥饿/腹胀峰值逐位不变 ----
+const normal = run({ events: BASE_EVENTS });
+assert.equal(normal.flows.filter((f) => f.reflux).length, 0, 'BASE_EVENTS 正常餐不得出现反流');
+assert.equal(Math.max(...normal.rows.map((r) => r.satiety)), 30.453619635593643, '正常餐饱腹感峰值逐位不变');
+assert.equal(Math.max(...normal.rows.map((r) => r.hunger)), 78.90091391744643, '正常餐饥饿峰值逐位不变');
+assert.equal(Math.max(...normal.rows.map((r) => r.bloating)), 8.447447193222986, '正常餐腹胀峰值逐位不变');
+console.log('[测试23] 正常餐无反流、饱腹感/饥饿/腹胀峰值逐位不变：通过');
 
 // ---- 输出 ----
 console.log('\n--- 事件 ---');
