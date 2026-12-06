@@ -70,7 +70,7 @@ export function applyMove(ledger, ev) {
   };
 }
 
-export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, from = null, dayMode = false } = {}) {
+export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, from = null, dayMode = false, skinFlowOf = null } = {}) {
   const vent = (ph) => (ventilation === null ? (ph.wind ?? false) : ventilation);
   let core = from ? from.core : P.T_CORE0 * P.C_CORE;
   let skin = from ? from.skin : P.T_SKIN0 * P.C_SKIN;
@@ -101,7 +101,11 @@ export function simulate({ phases, ventilation = null, initialFuel = P.FUEL0, fr
       const target = (ph.coreTarget ?? P.T_CORE0) + P.DAY_EFFORT_HEAT * effort
         + (clothing ? 0.15 : 0) + (env > 28 ? 0.25 : 0) + (env < 15 ? -0.25 : 0);
       coreT += (target - coreT) * (1 - Math.exp(-1 / P.DAY_TAU));
-      skinT += (coreT - 3 + 0.1 * (env - 22) - skinT) * 0.25;
+      // 皮肤血流倍率钳在 0.5–3：1→envCouple 逐位 0.1，3→0.2，≤0.5→0.075。
+      // 血流越大，把环境的热/冷更多带到体表；缺省（不传 skinFlowOf）走 flowRatio=1。
+      const flowRatio = skinFlowOf == null ? 1 : (skinFlowOf(t) ?? 1);
+      const envCouple = 0.1 * (1 + 0.5 * clamp(flowRatio - 1, -0.5, 2));
+      skinT += (coreT - 3 + envCouple * (env - 22) - skinT) * 0.25;
       if (!shivering && coreT < 36.4) shivering = true;
       if (shivering && coreT > 36.7) shivering = false;
       if (shivering) {
@@ -482,4 +486,39 @@ console.log('所有系数与读数为合成设计示例，无运行时/临床含
   near(restO2.deficit, 0, '静止无氧差');
   console.log('[N10-力学/供氧] 同负荷速度快则力量小 + 力-长度/力-速度端点与组合 + 循环侧供氧上限压低则做功能力下降：通过');
 }
+}
+
+// ===========================================================================
+// 测试8（Q1）：皮肤血流接进日尺度散热。只新增断言，不改前面任何一条。
+// 这一段必须在 import.meta.main 里：模块被 import 时不许往 stdout 打印，
+// 否则 sim-body-contracts.test.mjs 用 JSON.parse 读子进程输出会炸。
+// ===========================================================================
+if (import.meta.main) {
+  // 8a. 缺省不变：现有日尺度主场不传 skinFlowOf，末行逐位等于改动前取到的字面量。
+  const dayPhaseQ1 = { from: 1, to: 10, effort: 0.7, env: 30 };
+  const plainBefore = { Tcore: 37.189924021915566, Tskin: 34.83848804697245, evap: 0, drip: 0 };
+  const sweatBefore = { Tcore: 36.78785793910914, Tskin: 34.58630425573972, evap: 3.0999999999999996, drip: 0 };
+  const plainNow = simulate({ dayMode: true, phases: [dayPhaseQ1] }).rows.at(-1);
+  const sweatNow = simulate({ dayMode: true, phases: [{ ...dayPhaseQ1, sweatWaterAvailable: 100 }] }).rows.at(-1);
+  for (const [label, before, now] of [['主场', plainBefore, plainNow], ['外源汗', sweatBefore, sweatNow]]) {
+    assert.equal(now.Tcore, before.Tcore, `${label} 缺省 Tcore 与改动前逐位相同`);
+    assert.equal(now.Tskin, before.Tskin, `${label} 缺省 Tskin 与改动前逐位相同`);
+    assert.equal(now.evap, before.evap, `${label} 缺省 evap 与改动前逐位相同`);
+    assert.equal(now.drip, before.drip, `${label} 缺省 drip 与改动前逐位相同`);
+  }
+  console.log(`  缺省主场末行：Tcore ${plainNow.Tcore} / Tskin ${plainNow.Tskin}（evap ${plainNow.evap} / drip ${plainNow.drip}）`);
+
+  // 8b. 热环境扩张：env 30 那段，skinFlowOf: () => 3 的末行 Tskin 高于缺省。
+  const hotBase = simulate({ dayMode: true, phases: [dayPhaseQ1] }).rows.at(-1).Tskin;
+  const hotDilate = simulate({ dayMode: true, phases: [dayPhaseQ1], skinFlowOf: () => 3 }).rows.at(-1).Tskin;
+  assert.ok(hotDilate > hotBase, `热环境血流 3 倍 → 皮肤更暖：${hotDilate} > ${hotBase}`);
+
+  // 8c. 冷环境收缩：env 5 那段，skinFlowOf: () => 0.2 的末行 Tskin 高于缺省（血流少、体表更接近核心）。
+  const coldPhase = { ...dayPhaseQ1, env: 5 };
+  const coldBase = simulate({ dayMode: true, phases: [coldPhase] }).rows.at(-1).Tskin;
+  const coldConstrict = simulate({ dayMode: true, phases: [coldPhase], skinFlowOf: () => 0.2 }).rows.at(-1).Tskin;
+  assert.ok(coldConstrict > coldBase, `冷环境血流 0.2 倍 → 皮肤更暖：${coldConstrict} > ${coldBase}`);
+
+  console.log('[测试8] Q1 皮肤血流接进散热：缺省逐位不变 + 热扩张/冷收缩推高 Tskin：通过');
+  console.log(`  末行 Tskin 对照：env30 缺省 ${hotBase} → 倍率3 ${hotDilate}；env5 缺省 ${coldBase} → 倍率0.2 ${coldConstrict}`);
 }

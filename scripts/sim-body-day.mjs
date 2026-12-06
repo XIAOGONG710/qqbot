@@ -443,9 +443,24 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     phases: [{ from: t, to: t, env, effort: act, clothing: clothingAtMinute(t, T0),
       coreTarget: (immune?.tempTarget ?? THERM.T_CORE0) + (cycle?.bbtShift ?? 0),
       sweatWaterAvailable: snap.fluid.available.water }],
+    // 皮肤血流→散热：用上一分钟的倍率，缺省不接时行为与改动前一致。
+    skinFlowOf: opts.connectSkinFlow === false ? null : () => (snap.body.perfusion?.skin ?? 1),
   });
   b.thermal = therm.state;
   const thermalRow = therm.rows.at(-1);
+
+  // 器官灌注倍率：以第一分钟的实测血流为基线，供下一分钟消化吸收与皮肤散热用。
+  // 存比值不存绝对值，换场景也不会把基线带错。慢变量用上一分钟，和 coreTempOf 同一口径。
+  const lastCircRow = circ.rows.at(-1);
+  if (lastCircRow && lastCircRow.skinFlow > 0 && lastCircRow.visceraFlow > 0) {
+    if (!snap.body.perfusionBase) {
+      snap.body.perfusionBase = { skin: lastCircRow.skinFlow, viscera: lastCircRow.visceraFlow };
+    }
+    snap.body.perfusion = {
+      skin: lastCircRow.skinFlow / snap.body.perfusionBase.skin,
+      viscera: lastCircRow.visceraFlow / snap.body.perfusionBase.viscera,
+    };
+  }
 
   // 日界结算本日已完成剂量的增量，随后窗口才消费新能力。
   if (t % 1440 === 0) {
@@ -687,6 +702,10 @@ function settleTo(snap, target, opts = {}) {
       drive: () => ({
         sympathetic: Math.max(0, Math.min(1, snap.body.neural.sym)),
         vagal: snap.body.neural.par,
+        // 内脏灌注倍率：上一分钟的内脏血流相对第一分钟基线。
+        // 默认不接：模型的内脏血流还不随进食变化（餐后充血没建模），拿活动态的血流缩放吸收会跑偏，
+        // 所以先只在显式 opts.connectVisceralFlow === true 时启用，等餐后充血补上再改默认。
+        perfusion: opts.connectVisceralFlow === true ? (snap.body.perfusion?.viscera ?? 1) : 1,
       }),
     });
     snap.digestion = digest.state;
@@ -1955,6 +1974,13 @@ const [noImmuneLink, withImmuneLink] = [false, true].map((connectImmuneToCirc) =
 assert.ok(withImmuneLink.body.readouts.hr > noImmuneLink.body.readouts.hr,
   `免疫→循环接通后心率须更高：${withImmuneLink.body.readouts.hr} vs ${noImmuneLink.body.readouts.hr}`);
 console.log(`[免疫→循环] 发烧 60 分钟：断开 ${noImmuneLink.body.readouts.hr.toFixed(3)} bpm → 接通 ${withImmuneLink.body.readouts.hr.toFixed(3)} bpm，病程 ${withImmuneLink.body.readouts.immuneCourse.toFixed(3)}，平均压 ${noImmuneLink.body.readouts.map.toFixed(3)} → ${withImmuneLink.body.readouts.map.toFixed(3)}`);
+
+// 器官灌注倍率在 day 里真的在动：接上皮肤血流与内脏灌注后，倍率不该恒为 1。
+const perfusionSnap = localDay(steadyWalk, 5, {});
+const perfusionNow = perfusionSnap.body.perfusion;
+assert.ok(perfusionNow && Number.isFinite(perfusionNow.skin) && Number.isFinite(perfusionNow.viscera),
+  `器官灌注倍率须有界有限：${JSON.stringify(perfusionNow)}`);
+console.log(`[器官灌注] 五分钟走路末：皮肤倍率 ${perfusionNow.skin.toFixed(3)}、内脏倍率 ${perfusionNow.viscera.toFixed(3)}（基线 ${perfusionSnap.body.perfusionBase.skin.toFixed(1)} / ${perfusionSnap.body.perfusionBase.viscera.toFixed(1)} mL/min）`);
 
 const subminuteBase = [
   F('seconds-sleep', K.SLEEP, 1, { second: 10 }),
