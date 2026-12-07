@@ -1121,8 +1121,12 @@ function settleTo(snap, target, opts = {}) {
       connectAdaptation, opts, { sleepSegments });
 
     // 汗由热模型定量，体液账只扣一次。蒸发和滴落只消耗体表余额。
+    // 汗盐按生理浓度给：汗液 NaCl 约 0.9 g/L，而这本账的盐是抽象量（START.salt 1000 对 10 L 水，
+    // 约合 11 单位/克 NaCl），所以一克汗带 0.001 克盐、约合 0.011 单位。原来写 secreted/15
+    // （一克汗带 1/15 单位、约合 6 克 NaCl）高了五十倍，护理周里两天就能把盐池抽掉三成，
+    // 血浆渗透压跟着降、水往细胞里跑、MCV 一路漂到 113。
     if (secreted > 0) {
-      const salt = Math.min(secreted / 15, snap.fluid.available.salt);
+      const salt = Math.min(secreted * 0.011, snap.fluid.available.salt);
       snap.fluid = renalApply(snap.fluid, { id: `sweat-${t}`, kind: 'sweat', water: secreted, salt });
       snap.totals.sweat += secreted;
     }
@@ -1351,6 +1355,15 @@ export function careWeekProbe(facts, until, sampleMinutes, options = {}) {
       // 查体单上另外几项：血常规四项与呼吸频率，同样取 b.readouts，缺数原样 null。
       rbcPerL: r.rbcPerL, hemoglobinGL: r.hemoglobinGL, mcvFl: r.mcvFl,
       wbcPerL: r.wbcPerL, pltPerL: r.pltPerL, respRate: r.respRate,
+      // 水盐比：细胞体积由血浆渗透压驱动，而渗透压就靠这一比。只看水位看不出「水多盐少」。
+      availableSalt: s.fluid?.available?.salt ?? null,
+      bladderSalt: s.fluid?.bladder?.salt ?? null,
+      giSalt: s.fluid?.gi?.salt ?? null,
+      // 盐的去向：入口之外，只有汗、尿、粪、膀胱满溢四条路能带走盐。
+      sweatSalt: s.fluid?.external?.sweat?.salt ?? null,
+      voidSalt: s.fluid?.external?.void?.salt ?? null,
+      defecateSalt: s.fluid?.external?.defecate?.salt ?? null,
+      overflowSalt: s.fluid?.external?.overflow?.salt ?? null,
     });
   } });
   return rows;
@@ -2764,7 +2777,9 @@ if (!OUTDOOR_SAMPLES) {
   assert.equal(mainAt[1892].cortisol, 340.2339551607065, '整分钟边界醒转：皮质醇（交感→循环慢回路后）');
   assert.equal(mainAt[1892].melatonin, 78.89741249956798, '整分钟边界醒转：褪黑素与改动前逐位相同');
   assert.equal(mainAt[END].debt, 0.6192812426713471, `全天末债与改动前逐位相同：${mainAt[END].debt}`);
-  assert.equal(mainAt[END].arousal, 0.1768432572621843, `全天末神经张力（交感→循环慢回路后）：${mainAt[END].arousal}`);
+  // 汗盐改按生理浓度之后，这条跟着动了一点：汗带走的水少了、盐也少了，血浆渗透压不再往下掉，
+  // 慢回路（渗透压→ADH/醛固酮→血量→压力）末段的张力因此高了 0.0028。另外七条仍逐位不变。
+  assert.equal(mainAt[END].arousal, 0.1796207570885478, `全天末神经张力（交感→循环慢回路后）：${mainAt[END].arousal}`);
   assert.equal(mainAt[END].cortisol, 351.4414010772651, `全天末皮质醇（交感→循环慢回路后）：${mainAt[END].cortisol}`);
   assert.equal(mainAt[END].melatonin, 54.610572607431365, `全天末褪黑素与改动前逐位相同：${mainAt[END].melatonin}`);
 }

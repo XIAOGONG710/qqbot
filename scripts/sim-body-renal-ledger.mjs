@@ -68,11 +68,15 @@ const stable = (x) => {
     .map((k) => `${JSON.stringify(k)}:${stable(x[k])}`)
     .join(',')}}`;
 };
-export const near = (a, b, msg) =>
-  assert.ok(
-    Math.abs(a - b) < TOL,
+export const near = (a, b, msg) => {
+  // 容差按量级走：池子只有几百时 1e-9 够，跑三十天把盐池养到两千多之后，几千步浮点舍入
+  // 就能攒出 1e-9 的差。绝对下限留着，防止小量级时被相对项放宽到看不见。
+  const tol = Math.max(TOL, Math.abs(b) * 1e-9);
+  return assert.ok(
+    Math.abs(a - b) < tol,
     `${msg}：预期 ${b}，实际 ${a}，差 ${(a - b).toExponential(3)}`
   );
+};
 
 // 细胞内外水分布：真池，不是读数。两格合计恒为 PERIPHERAL_ML，交换只在格间挪水。
 // 细胞内有固定溶质（蛋白、钾、磷等不可透），浓度随水变；细胞外按血浆盐浓度算。

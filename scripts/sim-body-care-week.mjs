@@ -34,7 +34,7 @@ const at = (day, hhmm) => {
 // 多出来的碳水没有去处（没有糖转脂、也没有尿糖），只能堆在血池里。先按它吃得下的量喂。
 // 水量按实测补：入 1800 ml/天时细胞外液每天掉 1.4 升（平均压三天降 4、心率升 3.4），
 // 3200 ml/天仍掉 0.67 升，4200 ml/天又反过来涨（平均压七天升 3.3），所以配到 3900 ml/天。
-const FEED = { water: 400, carb: 31.25, protein: 15, fat: 35, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
+const FEED = { water: 400, carb: 31.25, protein: 15, fat: 35, res: 8, salt: 22, temp: 37, spiciness: 0, greasiness: 0.5 };
 const FEED_TIMES = ['07:00', '11:00', '15:00', '19:00'];
 const FLUSH_ML = 50;
 const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液
@@ -175,6 +175,11 @@ const perUnit = (key, unit, digits = 2) => {
 console.log(`血常规与呼吸实测：RBC ${perUnit('rbcPerL', 1e12)}×10¹²/L、血红蛋白 ${span('hemoglobinGL', 1)} g/L、`
   + `MCV ${span('mcvFl', 1)} fL、白细胞 ${perUnit('wbcPerL', 1e9)}×10⁹/L、血小板 ${perUnit('pltPerL', 1e9, 0)}×10⁹/L、`
   + `呼吸 ${span('respRate', 0)} 次/分`);
+// 盐的去向：细胞体积由血浆渗透压决定，渗透压就看「盐÷水」这一比。水位在掉不代表浓度在升。
+console.log(`盐与渗透实测：可用盐 ${span('availableSalt', 1)} g、胃肠盐 ${span('giSalt', 1)} g、`
+  + `膀胱盐 ${span('bladderSalt', 2)} g、可用水 ${span('availableWater', 0)} ml`);
+console.log(`盐的出口：汗 ${span('sweatSalt', 1)} g、尿 ${span('voidSalt', 1)} g、`
+  + `粪 ${span('defecateSalt', 1)} g、满溢 ${span('overflowSalt', 1)} g`);
 console.log(`化验实测：肌酐 ${span('creatinineUmolPerL')} µmol/L、BUN ${span('bunMmolPerL')} mmol/L、`
   + `TG ${span('tgMmolPerL')}、TC ${span('tcMmolPerL')}、LDL ${span('ldlMmolPerL')}、HDL ${span('hdlMmolPerL')} mmol/L、`
   + `ALT ${span('altUL')}、AST ${span('astUL')} U/L`);
