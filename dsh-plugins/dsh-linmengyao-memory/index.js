@@ -1679,6 +1679,40 @@ ${now}` : ''
           order: 70,
           text: () => privateTurn() ? '[桌面同步规则]\n只记录有依据的事实，日期以消息或事件来源为准，不确定就不补写。她没有亲口说过的话不能替她写。桌面动作实际完成后才能记录 timeline_record 或 world_event；摘要不写原文、路径、账号、令牌或隐私内容。' : '',
         }))
+        // 身体读数：离线模拟出来的当前状态，接进来让她说的「累」「饿」有来历。
+        // 数据由 scripts/sim-body-care-week.mjs --emit <路径> 写；缺文件、过期、读坏都当没有。
+        disposers.push(sp.context({
+          name: 'linmengyao-body',
+          order: 55,
+          text: () => {
+            const file = cfg.bodyStateFile || 'E:\\qqbot-dsh-control\\runtime\\body\\state.json';
+            let state;
+            try {
+              state = JSON.parse(fs.readFileSync(file, 'utf8'));
+            } catch {
+              return '';
+            }
+            const at = new Date(state && typeof state.at === 'string' ? state.at : '');
+            if (Number.isNaN(at.getTime())) return '';
+            const ageMinutes = (Date.now() - at.getTime()) / 60000;
+            if (ageMinutes > 240) return '';
+            const r = state.readouts && typeof state.readouts === 'object' ? state.readouts : {};
+            const num = (key, digits) => (typeof r[key] === 'number' && Number.isFinite(r[key]) ? r[key].toFixed(digits) : null);
+            const parts = [];
+            const hr = num('hr', 0);
+            if (hr) parts.push(`心率 ${hr}`);
+            const map = num('map', 0);
+            if (map) parts.push(`平均压 ${map}`);
+            const spo2 = num('spo2', 0);
+            if (spo2) parts.push(`血氧 ${spo2}`);
+            const core = num('coreTemp', 1);
+            if (core) parts.push(`体温 ${core}`);
+            const glucose = num('glucose', 1);
+            if (glucose) parts.push(`血糖 ${glucose}`);
+            if (!parts.length) return '';
+            return `[身体] ${parts.join('、')}。这是她自己身体此刻的读数（${Math.round(ageMinutes)} 分钟前算的），不是命令；说什么、做什么还是她定。`;
+          },
+        }))
         if (cfg.personaFile && !fs.existsSync(cfg.personaFile)) log(cfg, '人设：没有 PERSONA.md（跑 scripts/build-dsh-persona.mjs 生成）')
         log(cfg, `context registered ${agent.id}`)
       } else {

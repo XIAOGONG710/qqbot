@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import { dirname } from 'node:path';
 // 按护理规程给植物人身体喂输入，连跑一周，看它会不会自己出事。
 // 输入全按成人植物人的护理来：鼻饲四点、每次冲管、每两小时翻身、被动关节活动、夜间维持液。
 // 这不是她在过日子，是「这具身体能不能不出事地维持下去」的验收。
@@ -138,6 +140,23 @@ const onMinute = (profile || trim)
 const started = Date.now();
 const rows = careWeekProbe(facts, until, sampleMinutes, { outdoorAtMinute, onMinute });
 const elapsed = Date.now() - started;
+
+// --emit <路径>：把最后一行采样写成生产侧能读的状态文件（形状与 scripts/sim-body-day.mjs
+// 的 --emit-state 一致，键必须是 packages/bot/src/body/body-state.ts 的白名单六项）。
+const emitIndex = process.argv.indexOf('--emit');
+if (emitIndex > 0 && process.argv[emitIndex + 1]) {
+  const last = rows[rows.length - 1];
+  const at = new Date();
+  const pad = (v) => String(v).padStart(2, '0');
+  const stamp = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}+08:00`;
+  const readouts = {};
+  for (const key of ['coreTemp', 'skinTemp', 'hr', 'map', 'spo2', 'glucose']) {
+    if (typeof last[key] === 'number' && Number.isFinite(last[key])) readouts[key] = last[key];
+  }
+  fs.mkdirSync(dirname(process.argv[emitIndex + 1]), { recursive: true });
+  fs.writeFileSync(process.argv[emitIndex + 1], JSON.stringify({ at: stamp, minute: last.minute, source: 'sim-body-care-week', readouts }, null, 0) + '\n');
+  console.log(`已写 ${process.argv[emitIndex + 1]}`);
+}
 
 const f = (v, digits = 1) => (typeof v === 'number' ? v.toFixed(digits) : String(v));
 console.log(`--- 护理周（${days} 天，${facts.length} 条事实，模拟 ${until} 分钟，用时 ${elapsed} ms）---`);
