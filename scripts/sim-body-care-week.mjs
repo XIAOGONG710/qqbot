@@ -13,7 +13,7 @@ const days = (() => {
   const flag = process.argv.indexOf('--days');
   if (flag < 0) return 7;
   const value = Number(process.argv[flag + 1]);
-  assert.ok(Number.isInteger(value) && value >= 1 && value <= 30, '--days 要 1..30 的整数');
+  assert.ok(Number.isInteger(value) && value >= 1 && value <= 180, '--days 要 1..180 的整数');
   return value;
 })();
 
@@ -118,8 +118,25 @@ const outdoorMinutes = (() => {
 })();
 const outdoorAtMinute = (minute) => outdoorMinutes.has(minute);
 
+// --profile：每过一天打一次这一天花了多少毫秒，用来找长跑变慢的来源。
+const profile = process.argv.includes('--profile');
+// 实验用：每天把已经消费过的事实从快照里删掉，看慢是不是来自事实集变大。
+const trim = process.argv.includes('--trim');
+let lastMark = performance.now();
+const onMinute = (profile || trim)
+  ? (s, minute) => {
+    if (minute % 1440 !== 0) return;
+    if (profile) {
+      const now = performance.now();
+      console.error(`[profile] 第 ${minute / 1440} 天 ${Math.round(now - lastMark)} ms`);
+      lastMark = now;
+    }
+    if (trim) s.facts = s.facts.filter((f) => f.at > s.t);
+  }
+  : undefined;
+
 const started = Date.now();
-const rows = careWeekProbe(facts, until, sampleMinutes, { outdoorAtMinute });
+const rows = careWeekProbe(facts, until, sampleMinutes, { outdoorAtMinute, onMinute });
 const elapsed = Date.now() - started;
 
 const f = (v, digits = 1) => (typeof v === 'number' ? v.toFixed(digits) : String(v));

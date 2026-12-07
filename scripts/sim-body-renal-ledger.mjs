@@ -24,6 +24,11 @@ const vec = (o = {}) => ({
 const cloneVec = (v) => ({ ...v });
 const SEEN_CHUNK = 64;
 const seenFind = (s, id) => {
+  if (s instanceof Map) {
+    return s.has(id) ? { found: true, canon: s.get(id) } : { found: false };
+  }
+  // 从旧 checkpoint 恢复、或 Map 被 JSON 反序列化成 {}：都当空表，不抛错。
+  if (!s || !Array.isArray(s.chunks)) return { found: false };
   for (const c of s.chunks) {
     // Numeric _n is bookkeeping in earlier checkpoints, never an event receipt.
     if (Object.hasOwn(c, id) && typeof c[id] === 'string') return { found: true, canon: c[id] };
@@ -31,6 +36,12 @@ const seenFind = (s, id) => {
   return { found: false };
 };
 const seenAdd = (s, id, canon) => {
+  if (s instanceof Map) {
+    s.set(id, canon); // 原地写：clone 共享引用，validate 通过后才走到这里
+    return s;
+  }
+  // 旧 checkpoint 恢复出的分块表、或 JSON 反序列化出的 {}：前者沿用，后者当空表重开。
+  if (!Array.isArray(s?.chunks)) return new Map([[id, canon]]);
   const chunks = s.chunks.slice();
   const last = chunks[chunks.length - 1];
   const hasLegacyCount = typeof last?._n === 'number';
@@ -113,7 +124,7 @@ export function exchange(s, minutes = 1) {
 
 export function initial() {
   return {
-    seen: { chunks: [] }, // 分块 id -> 规范化串，clone 共享引用、写入只复制最后一块
+    seen: new Map(), // id → 规范化串；clone 共享、提交时原地写（不复制整表） // 分块 id -> 规范化串，clone 共享引用、写入只复制最后一块
     gi: { water: 0, salt: 0, nitrogen: 0 },
     tissue: vec(), // 组织保留氮：氮的新出口，只由 tissueRetain 事件移入
     available: {
