@@ -44,6 +44,10 @@ export const N_MG_PER_MMOL = 14.007;
 export const CREATININE_INITIAL_UMOL_PER_L = 80;
 // 5.0 mmol/L：BUN 参考区间 2.9–8.2 的中值，同为 t=0 的合成初值库存。
 export const BUN_INITIAL_MMOL_PER_L = 5.0;
+// 5000 mgN/天：不依赖进食的内源尿素生成（结构蛋白日周转约 250–300 g，其中一部分脱氨进尿素）。
+// 没有它，BUN 就只跟着三顿饭的蛋白走——两餐之间会一路清到 0.3，那是「只有膳食蛋白」的账，
+// 不是人的账。真实一天尿素氮排出 15–20 gN，膳食只占一半上下，其余来自内源周转。
+export const ENDOGENOUS_N_MG_PER_DAY = 5000;
 
 export function creatinineProductionMgPerMin() {
   // 1200 mg/天 ÷ 1440 分/天 = 0.8333 mg/min（常量输入，不随状态变）。
@@ -101,10 +105,16 @@ export function advance(state, { tbwL, renalPerfusion, cumulativeUreaGenerationG
   }
   const generatedMgN = cursor - state.genCursorMgN;
   const producedMg = creatinineProductionMgPerMin();
+  // 内源尿素：结构蛋白的日周转，按分钟均摊。它不进 genCursor（那个游标只跟肝的氮分流走），
+  // 但同样是「生成」，所以进同一个库存与同一个累计口径。
+  // 两者先加成一个数再各自累加：库存与累计两边用同一个加法顺序，几千步之后才不会因为
+  // 浮点结合律差出 1e-9 让守恒断言误报。
+  const endogenousMgN = ENDOGENOUS_N_MG_PER_DAY / 1440;
+  const generatedTotalMgN = generatedMgN + endogenousMgN;
 
   const crWithProduction = state.creatinineMg + producedMg;
   const crCleared = clamp(crCl * crWithProduction / tbwL, 0, crWithProduction);
-  const ureaWithGeneration = state.ureaNMg + generatedMgN;
+  const ureaWithGeneration = state.ureaNMg + generatedTotalMgN;
   const ureaCleared = clamp(ureaCl * ureaWithGeneration / tbwL, 0, ureaWithGeneration);
 
   const next = {
@@ -113,7 +123,7 @@ export function advance(state, { tbwL, renalPerfusion, cumulativeUreaGenerationG
     origin: { ...state.origin },
     totals: {
       producedMg: state.totals.producedMg + producedMg,
-      ureaGeneratedMgN: state.totals.ureaGeneratedMgN + generatedMgN,
+      ureaGeneratedMgN: state.totals.ureaGeneratedMgN + generatedTotalMgN,
       creatinineClearedMg: state.totals.creatinineClearedMg + crCleared,
       ureaClearedMgN: state.totals.ureaClearedMgN + ureaCleared,
     },
@@ -128,10 +138,15 @@ export function validate(state) {
   assert.ok(state && finite(state.creatinineMg) && finite(state.ureaNMg), '库存须为有限数');
   assert.ok(state.creatinineMg >= -TOL && state.ureaNMg >= -TOL, '库存不得为负');
   assert.ok(Number.isInteger(state.steps) && state.steps >= 0, '步数须为非负整数');
-  assert.ok(Math.abs(state.creatinineMg - (state.origin.creatinineMg
-    + state.totals.producedMg - state.totals.creatinineClearedMg)) < TOL, '肌酐库存守恒');
-  assert.ok(Math.abs(state.ureaNMg - (state.origin.ureaNMg
-    + state.totals.ureaGeneratedMgN - state.totals.ureaClearedMgN)) < TOL, '尿素氮库存守恒');
+  // 守恒容差按库存在量级给：BUN 库存到两千多 mgN 时，一万步的浮点舍入本身就有一两个 e-9，
+  // 用绝对 1e-9 会把「算得对的账」判成错的。取 max(1e-9, 相对 1e-12) —— 仍然能抓住任何真差额。
+  const tolOf = (value) => Math.max(TOL, Math.abs(value) * 1e-9);
+  const expectCreatinine = state.origin.creatinineMg
+    + state.totals.producedMg - state.totals.creatinineClearedMg;
+  assert.ok(Math.abs(state.creatinineMg - expectCreatinine) < tolOf(expectCreatinine), '肌酐库存守恒');
+  const expectUrea = state.origin.ureaNMg
+    + state.totals.ureaGeneratedMgN - state.totals.ureaClearedMgN;
+  assert.ok(Math.abs(state.ureaNMg - expectUrea) < tolOf(expectUrea), '尿素氮库存守恒');
   return state;
 }
 

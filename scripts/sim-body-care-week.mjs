@@ -120,7 +120,7 @@ const elapsed = Date.now() - started;
 
 const f = (v, digits = 1) => (typeof v === 'number' ? v.toFixed(digits) : String(v));
 console.log(`--- 护理周（${days} 天，${facts.length} 条事实，模拟 ${until} 分钟，用时 ${elapsed} ms）---`);
-console.log('天  时刻   睡  心率  平均压  血氧 核心温 皮肤温 血糖  肝糖原 膀胱  睡债  觉醒度');
+console.log('天  时刻   睡  心率  平均压  血氧 核心温 皮肤温 血糖  肝糖原 膀胱  睡债  觉醒度  肌酐   BUN');
 for (const row of rows) {
   // 采样是每十分钟一点，表格只按原来的四小时一刻钟打，免得满屏。
   const minuteOfDay = row.minute % MINUTES_PER_DAY;
@@ -134,6 +134,7 @@ for (const row of rows) {
     f(row.glucose, 2).padStart(5), f(row.liverGlycogen, 1).padStart(6),
     f(row.bladder, 0).padStart(5),
     f(row.sleepDebt, 2).padStart(5), f(row.arousal, 3).padStart(6),
+    f(row.creatinineUmolPerL).padStart(5), f(row.bunMmolPerL, 2).padStart(5),
   ].join('  '));
 }
 const span = (key) => {
@@ -161,6 +162,9 @@ if (outdoorRows.length) {
 }
 
 console.log(`全程实测：血糖 ${span('glucose')} g、肝糖原 ${span('liverGlycogen')} g、心率 ${span('hr')} bpm、平均压 ${span('map')} mmHg、核心温 ${span('coreTemp')} °C`);
+console.log(`化验实测：肌酐 ${span('creatinineUmolPerL')} µmol/L、BUN ${span('bunMmolPerL')} mmol/L、`
+  + `TG ${span('tgMmolPerL')}、TC ${span('tcMmolPerL')}、LDL ${span('ldlMmolPerL')}、HDL ${span('hdlMmolPerL')} mmol/L、`
+  + `ALT ${span('altUL')}、AST ${span('astUL')} U/L`);
 
 // 出没出事的判据。这些区间是宽的安全带，不是生理校准值：
 // 越过就说明这具身体在护理规程下撑不住，得回头看是哪条账漏了。
@@ -179,6 +183,17 @@ for (const row of rows) {
   check('肝糖原不为负', row.liverGlycogen >= 0, `${where} ${f(row.liverGlycogen)} g`);
   check('膀胱', row.bladder >= 0 && row.bladder <= 700, `${where} ${f(row.bladder, 0)} ml`);
   check('睡眠债', row.sleepDebt >= 0 && row.sleepDebt <= 5, `${where} ${f(row.sleepDebt, 2)}`);
+  // 化验项：按成人参考区间给宽安全带。缺数（null）算问题——这个阶段要的就是「每一项都算得出来、都不越界」。
+  check('肌酐缺失', typeof row.creatinineUmolPerL === 'number', `${where} null`);
+  check('肌酐', row.creatinineUmolPerL >= 40 && row.creatinineUmolPerL <= 110, `${where} ${f(row.creatinineUmolPerL)} µmol/L`);
+  check('BUN缺失', typeof row.bunMmolPerL === 'number', `${where} null`);
+  check('BUN', row.bunMmolPerL >= 2.0 && row.bunMmolPerL <= 10, `${where} ${f(row.bunMmolPerL, 2)} mmol/L`);
+  check('甘油三酯', row.tgMmolPerL >= 0.3 && row.tgMmolPerL <= 5, `${where} ${f(row.tgMmolPerL, 2)} mmol/L`);
+  check('总胆固醇', row.tcMmolPerL >= 3.0 && row.tcMmolPerL <= 6.5, `${where} ${f(row.tcMmolPerL, 2)} mmol/L`);
+  check('低密度脂蛋白', row.ldlMmolPerL >= 1.0 && row.ldlMmolPerL <= 4.5, `${where} ${f(row.ldlMmolPerL, 2)} mmol/L`);
+  check('高密度脂蛋白', row.hdlMmolPerL >= 0.7 && row.hdlMmolPerL <= 2.5, `${where} ${f(row.hdlMmolPerL, 2)} mmol/L`);
+  check('ALT', row.altUL >= 5 && row.altUL <= 50, `${where} ${f(row.altUL)} U/L`);
+  check('AST', row.astUL >= 5 && row.astUL <= 50, `${where} ${f(row.astUL)} U/L`);
 }
 
 if (problems.length > 0) {
@@ -187,5 +202,5 @@ if (problems.length > 0) {
   if (problems.length > 20) console.error(`  …还有 ${problems.length - 20} 条`);
   process.exitCode = 1;
 } else {
-  console.log(`\n${days} 天没出事：核心温、心率、血压、血氧、血糖、膀胱、睡眠债都在安全带里。`);
+  console.log(`\n${days} 天没出事：核心温、心率、血压、血氧、血糖、膀胱、睡眠债、肌酐、BUN、血脂、肝酶都在安全带里。`);
 }

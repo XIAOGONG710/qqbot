@@ -89,6 +89,9 @@ const loadEmitStatePath = (argv) => {
 const EMIT_STATE_PATH = loadEmitStatePath(process.argv);
 const MORNING_CUTS = new Set([481, 485, 486, 487]);
 const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午后走路后、入睡时
+// 化验读数用的总体水（L）：成人女性约 35 L。与肾账的 10 L「可用水」不是同一个量，
+// 原因是那个 10 L 是水盐守恒模型的简化池，不等于尿素/肌酐的分布体积（见 initialSnapshot 里的注释）。
+const LAB_TBW_L = 35;
 
 // ---------------------------------------------------------------------------
 // 事实：三类确认/消息严格分开；投递序(seq)与发生序(at)分开存放。
@@ -662,8 +665,7 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   // 化验库存推进：肌酐/BUN 各自走「生成 → 按 TBW 分布 → 按当刻清除率移除」。
   // TBW 取肾账可用水（L）；灌注取循环同刻行（相对倍率，非临床 GFR）；
   // 尿素前体累计只取肝账 totals.precursorN，不复制一份氮账；任一上游缺失则本拍读数 null。
-  const labTbwL = snap.fluid && Number.isFinite(snap.fluid.available.water) && snap.fluid.available.water > 0
-    ? snap.fluid.available.water / 1000 : null;
+  const labTbwL = LAB_TBW_L;
   const labUreaGenGN = Number.isFinite(snap.liver?.totals?.precursorN) ? snap.liver.totals.precursorN : null;
   const labMetNext = renalMetAdvance(b.metabolites, {
     tbwL: labTbwL, renalPerfusion: lastCirc?.renalPerfusion, cumulativeUreaGenerationGN: labUreaGenGN,
@@ -777,9 +779,12 @@ function initialSnapshot(history = null) {
       lipolysis: 0, ffaRelease: 0, glycerolIn: 0 },
   };
   const body = initialBody();
-  // 化验库存初值：TBW 取肾账基准可用水（START.water=10000 mL → 10 L），
-  // 与 runDigestion/renalInitial 同一口径；这份状态只服务于化验读数，不进任何既有守恒式。
-  body.metabolites = renalMetInitial(RENAL_START.water / 1000);
+  // 化验库存初值：用**真实总体水** TBW（成人女性约 35 L），不是肾账里那个 10 L 的「可用水」。
+  // 分开的理由：10 L 是这套水盐模型为了守恒做的简化池，它不代表尿素/肌酐在体内的分布体积——
+  // 真实尿素分布体积≈TBW 42 L（男）/35 L（女），肌酐≈0.5 L/kg。拿 10 L 当分母，清除率会被放大
+  // 三倍多，BUN 在护理周里两餐之间就掉到 0.3，那是尺度错、不是生理。这份状态只服务于化验读数，
+  // 不进任何既有守恒式，所以换分母不影响别处。
+  body.metabolites = renalMetInitial(LAB_TBW_L);
   if (history !== null) {
     assert.ok(Number.isInteger(history.day) && history.day >= 0, '长时状态须来自已完成的日界');
     Object.assign(body.adaptation, { age: history.age, adaptation: history.adaptation, reserve: history.reserve });
@@ -1939,10 +1944,10 @@ console.log(`[化验-静息60分钟] 肌酐 ${restExam.creatinineUmolPerL.toFixe
   + `HDL ${restExam.hdlMmolPerL.toFixed(2)} mmol/L，ALT ${restExam.altUL.toFixed(2)}，`
   + `AST ${restExam.astUL.toFixed(2)} U/L。`);
 
-// 上游一：肾灌注降到 0.4。用模块夹具直给低灌注（TBW 固定 10 L、无进食故无新尿素前体），
+// 上游一：肾灌注降到 0.4。用模块夹具直给低灌注（TBW 固定取 LAB_TBW_L、无进食故无新尿素前体），
 // 这样「灌注 → GFR/清除率 → 肌酐/BUN」是同一条 advance 路径，不混进其他变化。
-const labMetRest = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 1 });
-const labMetLow = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 0.4 });
+const labMetRest = renalMetRunFixed({ minutes: 60, tbwL: LAB_TBW_L, renalPerfusion: 1 });
+const labMetLow = renalMetRunFixed({ minutes: 60, tbwL: LAB_TBW_L, renalPerfusion: 0.4 });
 assert.ok(labMetLow.creatinineUmolPerL > labMetRest.creatinineUmolPerL, '低灌注肌酐须升');
 assert.ok(labMetLow.bunMmolPerL > labMetRest.bunMmolPerL, '低灌注 BUN 须升');
 const labUpRest = renalMetUpstream(1), labUpLow = renalMetUpstream(0.4);
@@ -1952,8 +1957,8 @@ console.log(`[化验-肾灌注] 灌注 ${labUpRest.renalPerfusion.toFixed(3)} �
   + `BUN ${labMetRest.bunMmolPerL.toFixed(2)} → ${labMetLow.bunMmolPerL.toFixed(2)} mmol/L。`);
 
 // BUN 的另一条上游：肝蛋白分解的尿素前体（累计 gN，夹具直给，仍走同一条 advance）。
-const labUreaNone = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 1, cumulativeUreaGenerationGN: 0 });
-const labUreaFed = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 1, cumulativeUreaGenerationGN: 0.2 });
+const labUreaNone = renalMetRunFixed({ minutes: 60, tbwL: LAB_TBW_L, renalPerfusion: 1, cumulativeUreaGenerationGN: 0 });
+const labUreaFed = renalMetRunFixed({ minutes: 60, tbwL: LAB_TBW_L, renalPerfusion: 1, cumulativeUreaGenerationGN: 0.2 });
 assert.ok(labUreaFed.bunMmolPerL > labUreaNone.bunMmolPerL, '肝前体氮增加 BUN 须升');
 assert.ok(Math.abs(labUreaFed.creatinineUmolPerL - labUreaNone.creatinineUmolPerL) < 1e-9,
   '前体氮不动肌酐');

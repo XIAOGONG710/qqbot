@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  MUSCLE_KG, CREATININE_MG_PER_KG_DAY, CREATININE_MG_PER_DAY, BASE_GFR_ML_PER_MIN,
+  MUSCLE_KG, CREATININE_MG_PER_KG_DAY, CREATININE_MG_PER_DAY, ENDOGENOUS_N_MG_PER_DAY, BASE_GFR_ML_PER_MIN,
   CREATININE_MW_MG_PER_MMOL, N_MG_PER_MMOL,
   CREATININE_INITIAL_UMOL_PER_L, BUN_INITIAL_MMOL_PER_L,
   creatinineProductionMgPerMin, gfrMlPerMin, creatinineClearanceLPerMin,
@@ -52,7 +52,7 @@ test('库存账逐分钟守恒：期末 = 期初 + 生成 − 清除（量纲 mg
   }
   assert.equal(s.steps, 60);
   near(s.totals.producedMg, 60 * creatinineProductionMgPerMin());
-  near(s.totals.ureaGeneratedMgN, 59 * 0.01 * 1000);
+  near(s.totals.ureaGeneratedMgN, 59 * 0.01 * 1000 + 60 * (ENDOGENOUS_N_MG_PER_DAY / 1440));
   near(s.creatinineMg, s.origin.creatinineMg + s.totals.producedMg - s.totals.creatinineClearedMg);
   near(s.ureaNMg, s.origin.ureaNMg + s.totals.ureaGeneratedMgN - s.totals.ureaClearedMgN);
 });
