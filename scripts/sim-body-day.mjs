@@ -23,7 +23,7 @@ import {
 import {
   advance as liverAdvance, newState as liverInitial, newTotals as liverTotals, P as LIVER,
 } from './sim-body-liver.mjs';
-import { simulate as circSim } from './sim-body-circulation.mjs';
+import { simulate as circSim, estimateArterialPressure } from './sim-body-circulation.mjs';
 import { simulate as respSim } from './sim-body-respiration.mjs';
 import {
   initial as reproductiveInitial, advance as reproductiveAdvance, readouts as reproductiveReadouts,
@@ -421,6 +421,69 @@ function advanceEndocrineWithSleepSegments(endocrine, input, sleepSegments) {
   return next;
 }
 
+// ---------------------------------------------------------------------------
+// 查体读数：红/白/血小板与收缩舒张压都从同一刻身体状态算出来，不写死成读数。
+// 每一项都在注释里写清「谁影响谁、为什么、量级从哪来」；上游变，读数必须跟着变。
+// ---------------------------------------------------------------------------
+// 红系：来源量取循环同刻行的 hct 与总全血容积。脚本里没有 totalBloodMl 这个字段，
+// 循环账里的 bv 就是总全血容积（mL，PV+RCV/中心+外周守恒），故取 lastCirc.bv。
+// 红细胞是渗透压计：血浆渗透压升高时细胞皱缩、MCV 下降；肾账 cellVolumeRatio
+// = 细胞内水 / 基线细胞内水，这里把「细胞水比例」当「细胞体积比例」用，是一阶近似，
+// 缺数时退回 1（正常体积）。90 fL 只是 ratio=1 时的常态基线，不是写死的读数。
+function adaptiveRedReadout({ hct, totalBloodMl, cellVolumeRatio }) {
+  if (!Number.isFinite(hct) || !(hct > 0) || !Number.isFinite(totalBloodMl) || !(totalBloodMl > 0)) {
+    return { mcvFl: null, rbcPerL: null, hemoglobinGL: null };
+  }
+  const ratio = Number.isFinite(cellVolumeRatio) && cellVolumeRatio > 0 ? cellVolumeRatio : 1;
+  const mcvFl = 90 * ratio;
+  const redCellVolumeMl = hct * totalBloodMl;
+  // 1 fL = 1e-12 mL：redCellVolumeMl/mcvFl*1e12 是红细胞【个数】；
+  // 除以 totalBloodMl 得到 个/mL，再乘 1000 换成临床 RBC 口径 个/L（静息约 5×10¹²/L）。
+  // 任务书给的式子停在 个/mL，这里只补这一步单位换算，不改变上游联动。
+  const rbcPerL = redCellVolumeMl / mcvFl * 1e12 / totalBloodMl * 1000;
+  // 340 g/L 是 MCHC（平均红细胞血红蛋白浓度）常态值。ratio 偏离 1 超过 5% 视为
+  // 脱水/稀释：细胞内水少了血红蛋白被浓缩，按 1+0.15×(ratio−1) 微调、上下限 0.9–1.1。
+  // 这是经验修正，不是实测标定；ratio=1 时逐位回到 340。
+  const mchc = Math.abs(ratio - 1) > 0.05
+    ? 340 * clamp(1 + 0.15 * (ratio - 1), 0.9, 1.1) : 340;
+  const hemoglobinGL = redCellVolumeMl * mchc / totalBloodMl;
+  return { mcvFl, rbcPerL, hemoglobinGL };
+}
+
+// 白系：方向性模型，不是感染分型。细菌感染（病程 course）抬白细胞，
+// 应激（皮质醇高于常态 340 nmol/L）也抬白细胞；0.6/0.4 是两条驱动的权重，
+// 4+6 把上限设在 10×10⁹/L。皮质醇取内分泌同刻读数，病程取免疫同刻状态。
+function adaptiveWbcPerL(course, cortisol) {
+  const c = clamp(Number.isFinite(course) ? course : 0, 0, 1);
+  const stress = clamp(((Number.isFinite(cortisol) ? cortisol : 340) - 340) / 200, 0, 1);
+  return 4.0e9 + 6.0e9 * clamp(0.6 * c + 0.4 * stress, 0, 1);
+}
+
+// 血小板：急性期反应是先降后升；这里只取「病程高峰轻度下降」这一段，
+// 满病程降 8%（250→230×10⁹/L），是简化，不是炎症分型或实测标定。
+function adaptivePltPerL(course) {
+  const c = clamp(Number.isFinite(course) ? course : 0, 0, 1);
+  return 250e9 * (1 - 0.08 * c);
+}
+
+// 收缩/舒张压：走 sim-body-circulation.mjs 已有的 Windkessel 出口
+// estimateArterialPressure({ sv, hr, tpr, map, arterialComplianceMlPerMmHg,
+//   ejectionFraction, ejectionDurationSec })，只加读数不改任何循环状态。
+// 顺应性：交感兴奋（b.neural.sym，静息基线 0.3）→血管张力升高→有效顺应性下降→脉压变宽；
+// 1.5 mL/mmHg 是 C 的常态基线，1−0.25×sym 超额、限幅 0.6–1.1。
+// 射血时长：心率越快射血期越短，按 sqrt(70/hr) 缩放（0.30 s 为 hr=70 的基线），是近似。
+function adaptivePressure(row, sym) {
+  if (!row || !Number.isFinite(sym)) return null;
+  const sympatheticExcess = clamp((sym - 0.3) / 0.7, 0, 1);
+  const compliance = 1.5 * clamp(1 - 0.25 * sympatheticExcess, 0.6, 1.1);
+  const ejectionTime = 0.30 * Math.sqrt(70 / row.hr);
+  return estimateArterialPressure({
+    sv: row.sv, hr: row.hr, tpr: row.tpr, map: row.map,
+    arterialComplianceMlPerMmHg: compliance,
+    ejectionDurationSec: ejectionTime,
+  });
+}
+
 function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, connectAdaptation, opts, neuralTiming) {
   const b = snap.body;
   const intensity = movement.dose;
@@ -578,11 +641,31 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   const er = endocrineReadouts(b.endocrine);
   const nr = neuralReadouts(b.neural);
 
+  // 查体：同一分钟的三条上游都在这里汇进读数。红系读循环同刻行 + 肾账细胞体积比；
+  // 白系/血小板读本分钟免疫病程 + 皮质醇；收缩舒张压读循环同刻行 + 本分钟交感张力。
+  const adaptiveRed = adaptiveRedReadout({
+    hct: lastCirc.hct,
+    totalBloodMl: lastCirc.bv, // 无 totalBloodMl 字段，取循环同刻 bv（总全血容积 mL）
+    cellVolumeRatio: snap.fluid ? renalCellVolume(snap.fluid) : null,
+  });
+  const adaptivePressureNow = adaptivePressure(lastCirc, b.neural.sym);
+  const adaptiveCourse = b.immune?.course ?? 0;
+
   b.readouts = {
     cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
     hr: lastCirc.hr,
     map: lastCirc.map,
-    hematocritFraction: lastCirc.hct,
+    hematocritFraction: lastCirc.hct, // Hct 直读，不在这里重算
+    // 红系三项：MCV 随细胞体积比变，RBC/Hb 从 Hct×BV 与 MCHC 算，都不是写死的常数。
+    mcvFl: adaptiveRed.mcvFl,
+    rbcPerL: adaptiveRed.rbcPerL,
+    hemoglobinGL: adaptiveRed.hemoglobinGL,
+    // 白系/血小板：病程与皮质醇驱动的方向性模型，感染前后读数必须不同。
+    wbcPerL: adaptiveWbcPerL(adaptiveCourse, er.cortisol),
+    pltPerL: adaptivePltPerL(adaptiveCourse),
+    // 收缩/舒张压：Windkessel 合成读数，取不到写 null；平均压仍是上面那个 map，不被估算改写。
+    sbp: adaptivePressureNow ? adaptivePressureNow.sbp : null,
+    dbp: adaptivePressureNow ? adaptivePressureNow.dbp : null,
     renalPerfusion: lastCirc.renalPerfusion, renin: b.renin, aldosterone: er.aldosterone,
     brainFlow: lastCirc.brainFlow,
     spo2: lastResp.spo2,
@@ -1731,6 +1814,70 @@ assert.equal(thighOnly.body.injuries.calf.injuryId, null);
 assert.equal(thighOnly.body.injuries.calf.bearingCap, 1);
 console.log(`[多部位损伤] 大腿+小腿 疼痛 ${multiInjury.body.sensation.sensations.pain.level.toFixed(2)}`
   + `、承重 ${minCap.toFixed(4)}（踝 ${multiInjury.body.injuries.ankle.bearingCap.toFixed(4)}）`);
+
+// ---- 新增验收：查体读数随身体状态变（既有多部位损伤断言一字未动）----
+// 静息 60 分钟：DBP<MAP<SBP，四项读数都在区间内；Hct 直读、不在这里重算。
+const restExamSnap = localDay([], 60);
+const restExam = restExamSnap.body.readouts;
+assert.ok(restExam.dbp < restExam.map && restExam.map < restExam.sbp,
+  `静息 DBP<MAP<SBP：${restExam.dbp} / ${restExam.map} / ${restExam.sbp}`);
+assert.ok(restExam.sbp >= 90 && restExam.sbp <= 140, `静息 SBP 90–140：${restExam.sbp}`);
+assert.ok(restExam.dbp >= 55 && restExam.dbp <= 90, `静息 DBP 55–90：${restExam.dbp}`);
+assert.ok(restExam.rbcPerL >= 3.5e12 && restExam.rbcPerL <= 5.5e12, `静息 RBC：${restExam.rbcPerL}`);
+assert.ok(restExam.hemoglobinGL >= 110 && restExam.hemoglobinGL <= 160, `静息 Hb：${restExam.hemoglobinGL}`);
+console.log(`[查体读数-静息] SBP ${restExam.sbp.toFixed(2)} / MAP ${restExam.map.toFixed(2)} / DBP ${restExam.dbp.toFixed(2)} mmHg，`
+  + `RBC ${(restExam.rbcPerL / 1e12).toFixed(3)}×10¹²/L，Hb ${restExam.hemoglobinGL.toFixed(1)} g/L，MCV ${restExam.mcvFl.toFixed(2)} fL。`);
+
+// 上游一：失水 500 mL。只从肾账出 500 mL 水、不带盐（纯水丢失→高渗），
+// 循环拿到的 openingWater 少 500→volumeScale 降、Hct 升；渗透压升→细胞皱缩→MCV 降。
+const dry500Snap = initialSnapshot();
+dry500Snap.fluid = renalApply(dry500Snap.fluid,
+  { id: 'exam-dehydrate-500', kind: 'sweat', water: 500, salt: 0 });
+settleTo(dry500Snap, 60);
+const dry500 = dry500Snap.body.readouts;
+assert.ok(dry500.rbcPerL > restExam.rbcPerL, `失水 RBC 须浓缩：${restExam.rbcPerL} → ${dry500.rbcPerL}`);
+assert.ok(dry500.hemoglobinGL > restExam.hemoglobinGL, `失水 Hb 须浓缩：${restExam.hemoglobinGL} → ${dry500.hemoglobinGL}`);
+assert.ok(dry500.mcvFl < restExam.mcvFl, `失水 MCV 须皱缩：${restExam.mcvFl} → ${dry500.mcvFl}`);
+console.log(`[查体读数-失水500mL] RBC ${(restExam.rbcPerL / 1e12).toFixed(3)} → ${(dry500.rbcPerL / 1e12).toFixed(3)}×10¹²/L，`
+  + `Hb ${restExam.hemoglobinGL.toFixed(1)} → ${dry500.hemoglobinGL.toFixed(1)} g/L，`
+  + `MCV ${restExam.mcvFl.toFixed(2)} → ${dry500.mcvFl.toFixed(2)} fL`
+  + `（细胞体积比 ${restExam.cellVolume.toFixed(4)} → ${dry500.cellVolume.toFixed(4)}）。`);
+
+// 上游二：心率 +20 bpm。用「直接调 hr 的夹具」：取静息循环行，只把 hr 加 20，
+// 并按 CO=HR×SV 同比例改 map（否则 Windkessel 出口的周期流量守恒校验会判为未知），
+// sv/tpr 原样；交感张力从静息 0.3 抬到 0.9（活动/应激时与心率同向，顺应性随之下滑）。
+// 这样射血时长 0.30×sqrt(70/hr) 与顺应性两条联动都走 readouts 的同一个出口。
+const hrRestRow = circSim({ until: 60, activityOf: () => 0, postureOf: () => '静坐' }).rows.at(-1);
+const hrFastRow = { ...hrRestRow, hr: hrRestRow.hr + 20,
+  map: hrRestRow.map * (hrRestRow.hr + 20) / hrRestRow.hr };
+const hrSlowPressure = adaptivePressure(hrRestRow, 0.3);
+const hrFastPressure = adaptivePressure(hrFastRow, 0.9);
+assert.ok(hrSlowPressure && hrFastPressure, '心率夹具两侧都须给出收缩/舒张压读数');
+assert.ok(hrFastPressure.sbp > hrSlowPressure.sbp,
+  `心率 +20 须抬 SBP：${hrSlowPressure.sbp} → ${hrFastPressure.sbp}`);
+assert.ok(Math.abs(hrFastPressure.dbp - hrSlowPressure.dbp)
+  < Math.abs(hrFastPressure.sbp - hrSlowPressure.sbp),
+  `心率 +20 时 DBP 变化须小于 SBP：ΔDBP=${Math.abs(hrFastPressure.dbp - hrSlowPressure.dbp).toFixed(2)}`
+  + ` vs ΔSBP=${Math.abs(hrFastPressure.sbp - hrSlowPressure.sbp).toFixed(2)}`);
+console.log(`[查体读数-心率+20] hr ${hrRestRow.hr.toFixed(2)} → ${hrFastRow.hr.toFixed(2)} bpm，`
+  + `SBP ${hrSlowPressure.sbp.toFixed(2)} → ${hrFastPressure.sbp.toFixed(2)} mmHg，`
+  + `DBP ${hrSlowPressure.dbp.toFixed(2)} → ${hrFastPressure.dbp.toFixed(2)} mmHg。`);
+
+// 上游三：感染病程 0.8。直接把病程夹具设到 0.8（下一分钟仍走同一条 readouts 路径），
+// 白细胞因细菌感染项升高，血小板因急性期高峰轻度下降。
+const infectedSnap = initialSnapshot();
+settleTo(infectedSnap, 59);
+infectedSnap.body.immune.course = 0.8;
+settleTo(infectedSnap, 60);
+const infected = infectedSnap.body.readouts;
+assert.ok(infected.wbcPerL > restExam.wbcPerL,
+  `感染 WBC 须高于静息：${restExam.wbcPerL} → ${infected.wbcPerL}`);
+assert.ok(infected.pltPerL < restExam.pltPerL,
+  `感染 PLT 须低于静息：${restExam.pltPerL} → ${infected.pltPerL}`);
+console.log(`[查体读数-感染0.8] WBC ${(restExam.wbcPerL / 1e9).toFixed(3)} → ${(infected.wbcPerL / 1e9).toFixed(3)}×10⁹/L，`
+  + `PLT ${(restExam.pltPerL / 1e9).toFixed(2)} → ${(infected.pltPerL / 1e9).toFixed(2)}×10⁹/L`
+  + `（病程 ${restExam.immuneCourse} → ${infected.immuneCourse}）。`);
+
 const request = F('try-walk', K.REQUEST, 2, { action: '走路', intensity: 1, context: { canWait: false } });
 const requestComparison = [false, true].map((injured) => {
   const snap = initialSnapshot();
