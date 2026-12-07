@@ -5,10 +5,30 @@ import { readFileSync } from 'node:fs';
 export interface BodyState {
     at: Date;
     minute: number;
-    readouts: { coreTemp?: number; skinTemp?: number; hr?: number; map?: number; spo2?: number; glucose?: number };
+    readouts: {
+        coreTemp?: number;
+        skinTemp?: number;
+        hr?: number;
+        map?: number;
+        spo2?: number;
+        glucose?: number;
+        // 化验子系统（2026-12-07）：数值是真算出来的库存读数，缺项就不出现这个键。
+        creatinineUmolPerL?: number;
+        bunMmolPerL?: number;
+        tgMmolPerL?: number;
+        tcMmolPerL?: number;
+        ldlMmolPerL?: number;
+        hdlMmolPerL?: number;
+        altUL?: number;
+        astUL?: number;
+    };
 }
 
-const READOUT_KEYS = ['coreTemp', 'skinTemp', 'hr', 'map', 'spo2', 'glucose'] as const;
+const READOUT_KEYS = [
+    'coreTemp', 'skinTemp', 'hr', 'map', 'spo2', 'glucose',
+    'creatinineUmolPerL', 'bunMmolPerL', 'tgMmolPerL', 'tcMmolPerL',
+    'ldlMmolPerL', 'hdlMmolPerL', 'altUL', 'astUL',
+] as const;
 
 /** 读一次身体快照；文件不存在、读不懂、或超过 maxAgeMinutes 分钟前就返回 null。 */
 export function readBodyState(path: string, now: Date, maxAgeMinutes: number): BodyState | null {

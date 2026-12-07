@@ -54,4 +54,19 @@ describe('readBodyState', () => {
         }));
         assert.deepEqual(readBodyState(path, now(), 30)?.readouts, { map: 92.6, spo2: 98, glucose: 5.4 });
     });
+
+    test('化验项读得出来，没算出来的项不补 0', () => {
+        const path = write('labs.json', file({
+            hr: 70.1, glucose: 5.4,
+            creatinineUmolPerL: 60.33, bunMmolPerL: 3.39,
+            tgMmolPerL: 1.1, tcMmolPerL: 4.5, ldlMmolPerL: 2.79, hdlMmolPerL: 0.99,
+            altUL: 22, astUL: 19.8,
+        }));
+        const readouts = readBodyState(path, now(), 30)!.readouts;
+        assert.equal(readouts.creatinineUmolPerL, 60.33);
+        assert.equal(readouts.astUL, 19.8);
+        // 文件里没写的项必须真的不存在，不能变成 undefined 之外的东西，更不能补 0。
+        assert.equal('skinTemp' in readouts, false);
+        assert.equal(Object.keys(readouts).length, 10);
+    });
 });

@@ -2795,6 +2795,18 @@ function emitBodyState(snap, path) {
   pick('voidedMl', r.voidedMl);
   // 肾性累计失糖与 b.readouts 同一来源：缺项时 pick 自动留空，不写 0。
   pick('renalGlucoseLossG', r.renalGlucoseLossG);
+  // 化验子系统：肌酐、血脂四项、肝酶两项。同样只写算出来的，缺项留空。
+  // 尿素氮这一项【不导出】：它由肝的氮分流累计驱动，而 day 的默认夹具一天只有一顿含 10 g
+  // 蛋白的早餐（正常人 60–80 g），生成量远不够抵掉 0.066 L/min 的清除，跑到 1920 分钟会衰减到
+  // 0.0002 mmol/L。那是夹具不像一日三餐，不是模块算错；等夹具改成真实三餐（会动八条钉值、
+  // 要用户点头）再把它加回来。现在导出去只会让人以为是坏的。
+  pick('creatinineUmolPerL', r.creatinineUmolPerL);
+  pick('tgMmolPerL', r.tgMmolPerL);
+  pick('tcMmolPerL', r.tcMmolPerL);
+  pick('ldlMmolPerL', r.ldlMmolPerL);
+  pick('hdlMmolPerL', r.hdlMmolPerL);
+  pick('altUL', r.altUL);
+  pick('astUL', r.astUL);
   pick('glucose', snap.energy?.circulation?.glucosePool);
   const atISO = new Date(T0 + END * 60000 + 8 * 3600000).toISOString().replace(/\.\d{3}Z$/, '+08:00');
   mkdirSync(dirname(path), { recursive: true });
