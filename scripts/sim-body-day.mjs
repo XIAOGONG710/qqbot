@@ -42,6 +42,12 @@ import {
 import {
   initial as neuralInitial, advanceSegments as neuralAdvanceSegments, readouts as neuralReadouts,
 } from './sim-body-neural.mjs';
+// 化验子系统：只新增读数与其私有库存状态，不接任何既有守恒式或下游行为。
+import {
+  initial as renalMetInitial, advance as renalMetAdvance, read as renalMetRead,
+  runFixed as renalMetRunFixed, upstream as renalMetUpstream,
+} from './sim-body-renal-metabolites.mjs';
+import { readouts as labLipidReadouts, FAT0_G as LAB_FAT0_G } from './sim-body-lipids.mjs';
 
 // ---------------------------------------------------------------------------
 // 时间：发生时刻等译为分钟序。非整秒细节另记缺口，不假装精度。
@@ -653,6 +659,24 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
   const adaptivePressureNow = adaptivePressure(lastCirc, b.neural.sym);
   const adaptiveCourse = b.immune?.course ?? 0;
 
+  // 化验库存推进：肌酐/BUN 各自走「生成 → 按 TBW 分布 → 按当刻清除率移除」。
+  // TBW 取肾账可用水（L）；灌注取循环同刻行（相对倍率，非临床 GFR）；
+  // 尿素前体累计只取肝账 totals.precursorN，不复制一份氮账；任一上游缺失则本拍读数 null。
+  const labTbwL = snap.fluid && Number.isFinite(snap.fluid.available.water) && snap.fluid.available.water > 0
+    ? snap.fluid.available.water / 1000 : null;
+  const labUreaGenGN = Number.isFinite(snap.liver?.totals?.precursorN) ? snap.liver.totals.precursorN : null;
+  const labMetNext = renalMetAdvance(b.metabolites, {
+    tbwL: labTbwL, renalPerfusion: lastCirc?.renalPerfusion, cumulativeUreaGenerationGN: labUreaGenGN,
+  });
+  if (labMetNext) b.metabolites = labMetNext;
+  const labMet = labMetNext ? renalMetRead(b.metabolites, { tbwL: labTbwL }) : null;
+  // 血脂读消化账当刻 fatInflux 与既有脂肪池；肝酶读既有肝能量储备（应激代理，非肝损伤）。
+  const labLipids = labLipidReadouts({
+    fatInfluxGPerMin: snap.body.gut?.fatInflux,
+    fatStoreG: snap.energy?.reserve?.fatStore,
+    energyReserveKcal: snap.liver?.state?.energyReserve,
+  });
+
   b.readouts = {
     cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
     hr: lastCirc.hr,
@@ -714,6 +738,15 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     dysmenorrheaPain: rp.dysmenorrheaPain,
     serotoninDip: rp.serotoninDip,
     bbtShift: rp.bbtShift,
+    // 化验子系统八项：取不到逐项 null，不填 0、不拿常数冒充算出来的。
+    creatinineUmolPerL: labMet ? labMet.creatinineUmolPerL : null,
+    bunMmolPerL: labMet ? labMet.bunMmolPerL : null,
+    tgMmolPerL: labLipids.tgMmolPerL,
+    tcMmolPerL: labLipids.tcMmolPerL,
+    ldlMmolPerL: labLipids.ldlMmolPerL,
+    hdlMmolPerL: labLipids.hdlMmolPerL,
+    altUL: labLipids.altUL,
+    astUL: labLipids.astUL,
   };
   b.sensation = senseBody(b.sensation, {
     heat: clamp((b.readouts.coreTemp - 37.2) * 50, 0, 100),
@@ -744,6 +777,9 @@ function initialSnapshot(history = null) {
       lipolysis: 0, ffaRelease: 0, glycerolIn: 0 },
   };
   const body = initialBody();
+  // 化验库存初值：TBW 取肾账基准可用水（START.water=10000 mL → 10 L），
+  // 与 runDigestion/renalInitial 同一口径；这份状态只服务于化验读数，不进任何既有守恒式。
+  body.metabolites = renalMetInitial(RENAL_START.water / 1000);
   if (history !== null) {
     assert.ok(Number.isInteger(history.day) && history.day >= 0, '长时状态须来自已完成的日界');
     Object.assign(body.adaptation, { age: history.age, adaptation: history.adaptation, reserve: history.reserve });
@@ -1297,9 +1333,16 @@ export function careWeekProbe(facts, until, sampleMinutes, options = {}) {
       bladder: s.fluid.bladder.water,
       availableWater: s.fluid.available.water,
       hunger: s.body.gut.hunger,
+      fatInflux: s.body.gut?.fatInflux ?? null, // 化验 TG 的上游，原样透出
+      liverEnergyReserve: s.liver?.state?.energyReserve ?? null, // 化验 ALT/AST 的上游，原样透出
       voidUrge: r.perceivedVoidUrge,
       arousal: r.arousal, cortisol: r.cortisol,
       renin: r.renin, aldosterone: r.aldosterone,
+      // 化验八项：新增读数，逐项取 b.readouts，缺数原样 null。
+      creatinineUmolPerL: r.creatinineUmolPerL, bunMmolPerL: r.bunMmolPerL,
+      tgMmolPerL: r.tgMmolPerL, tcMmolPerL: r.tcMmolPerL,
+      ldlMmolPerL: r.ldlMmolPerL, hdlMmolPerL: r.hdlMmolPerL,
+      altUL: r.altUL, astUL: r.astUL,
     });
   } });
   return rows;
@@ -1879,6 +1922,94 @@ assert.ok(infected.pltPerL < restExam.pltPerL,
 console.log(`[查体读数-感染0.8] WBC ${(restExam.wbcPerL / 1e9).toFixed(3)} → ${(infected.wbcPerL / 1e9).toFixed(3)}×10⁹/L，`
   + `PLT ${(restExam.pltPerL / 1e9).toFixed(2)} → ${(infected.pltPerL / 1e9).toFixed(2)}×10⁹/L`
   + `（病程 ${restExam.immuneCourse} → ${infected.immuneCourse}）。`);
+
+// ---- 新增验收：化验子系统八项读数（既有查体断言一字未动）----
+// 每项都打印「上游前值 → 上游后值 ⇒ 读数前值 → 读数后值」；夹具给不出的量写 null，不编。
+const labRange = (v, lo, hi, what) => assert.ok(Number.isFinite(v) && v >= lo && v <= hi,
+  `${what} 静息 60 分钟须落在 ${lo}–${hi}：${v}`);
+labRange(restExam.creatinineUmolPerL, 44, 97, '肌酐');
+labRange(restExam.bunMmolPerL, 2.9, 8.2, 'BUN');
+labRange(restExam.tgMmolPerL, 0.5, 1.7, 'TG');
+labRange(restExam.tcMmolPerL, 3, 5.2, 'TC');
+labRange(restExam.altUL, 7, 40, 'ALT');
+labRange(restExam.astUL, 7, 40, 'AST');
+console.log(`[化验-静息60分钟] 肌酐 ${restExam.creatinineUmolPerL.toFixed(2)} µmol/L，`
+  + `BUN ${restExam.bunMmolPerL.toFixed(2)} mmol/L，TG ${restExam.tgMmolPerL.toFixed(2)}，`
+  + `TC ${restExam.tcMmolPerL.toFixed(2)}，LDL ${restExam.ldlMmolPerL.toFixed(2)}，`
+  + `HDL ${restExam.hdlMmolPerL.toFixed(2)} mmol/L，ALT ${restExam.altUL.toFixed(2)}，`
+  + `AST ${restExam.astUL.toFixed(2)} U/L。`);
+
+// 上游一：肾灌注降到 0.4。用模块夹具直给低灌注（TBW 固定 10 L、无进食故无新尿素前体），
+// 这样「灌注 → GFR/清除率 → 肌酐/BUN」是同一条 advance 路径，不混进其他变化。
+const labMetRest = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 1 });
+const labMetLow = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 0.4 });
+assert.ok(labMetLow.creatinineUmolPerL > labMetRest.creatinineUmolPerL, '低灌注肌酐须升');
+assert.ok(labMetLow.bunMmolPerL > labMetRest.bunMmolPerL, '低灌注 BUN 须升');
+const labUpRest = renalMetUpstream(1), labUpLow = renalMetUpstream(0.4);
+console.log(`[化验-肾灌注] 灌注 ${labUpRest.renalPerfusion.toFixed(3)} → ${labUpLow.renalPerfusion.toFixed(3)}`
+  + `（GFR ${labUpRest.gfrMlPerMin.toFixed(1)} → ${labUpLow.gfrMlPerMin.toFixed(1)} mL/min）`
+  + ` ⇒ 肌酐 ${labMetRest.creatinineUmolPerL.toFixed(2)} → ${labMetLow.creatinineUmolPerL.toFixed(2)} µmol/L，`
+  + `BUN ${labMetRest.bunMmolPerL.toFixed(2)} → ${labMetLow.bunMmolPerL.toFixed(2)} mmol/L。`);
+
+// BUN 的另一条上游：肝蛋白分解的尿素前体（累计 gN，夹具直给，仍走同一条 advance）。
+const labUreaNone = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 1, cumulativeUreaGenerationGN: 0 });
+const labUreaFed = renalMetRunFixed({ minutes: 60, tbwL: 10, renalPerfusion: 1, cumulativeUreaGenerationGN: 0.2 });
+assert.ok(labUreaFed.bunMmolPerL > labUreaNone.bunMmolPerL, '肝前体氮增加 BUN 须升');
+assert.ok(Math.abs(labUreaFed.creatinineUmolPerL - labUreaNone.creatinineUmolPerL) < 1e-9,
+  '前体氮不动肌酐');
+console.log(`[化验-肝前体氮] 累计尿素前体 0.000 → 0.200 gN ⇒ BUN ${labUreaNone.bunMmolPerL.toFixed(2)}`
+  + ` → ${labUreaFed.bunMmolPerL.toFixed(2)} mmol/L，肌酐 ${labUreaNone.creatinineUmolPerL.toFixed(2)}`
+  + ` → ${labUreaFed.creatinineUmolPerL.toFixed(2)} µmol/L（不变）。`);
+
+// TC 的上游：脂肪池。移植 lipids 模块的显式式子，脂肪池 10% 动员幅度。
+const labTcBase = labLipidReadouts({ fatStoreG: LAB_FAT0_G }).tcMmolPerL;
+const labTcMobilized = labLipidReadouts({ fatStoreG: LAB_FAT0_G * 0.9 }).tcMmolPerL;
+assert.ok(labTcMobilized > labTcBase, '按任务书显式式子，脂肪池下降 TC 须升');
+console.log(`[化验-脂肪动员] 脂肪池 ${LAB_FAT0_G} → ${(LAB_FAT0_G * 0.9).toFixed(0)} g`
+  + ` ⇒ TC ${labTcBase.toFixed(2)} → ${labTcMobilized.toFixed(2)} mmol/L`
+  + `（显式式是升，与任务书括号「略降」相反，见 lipids 模块注释）。`);
+
+// 上游二：失水 800 mL。走真实肾账扣纯水（不带盐），再跑 60 分钟；库存不随 TBW 缩放，只有浓度变。
+const labDrySnap = initialSnapshot();
+labDrySnap.fluid = renalApply(labDrySnap.fluid,
+  { id: 'lab-dehydrate-800', kind: 'sweat', water: 800, salt: 0 });
+settleTo(labDrySnap, 60);
+const labDry = labDrySnap.body.readouts;
+assert.ok(labDry.creatinineUmolPerL > restExam.creatinineUmolPerL, '失水肌酐须升');
+assert.ok(labDry.bunMmolPerL > restExam.bunMmolPerL, '失水 BUN 须升');
+console.log(`[化验-失水800mL] 可用水 ${RENAL_START.water} → ${labDrySnap.fluid.available.water.toFixed(1)} mL，`
+  + `肾灌注 ${restExam.renalPerfusion.toFixed(3)} → ${labDry.renalPerfusion.toFixed(3)}`
+  + ` ⇒ 肌酐 ${restExam.creatinineUmolPerL.toFixed(2)} → ${labDry.creatinineUmolPerL.toFixed(2)} µmol/L，`
+  + `BUN ${restExam.bunMmolPerL.toFixed(2)} → ${labDry.bunMmolPerL.toFixed(2)} mmol/L。`);
+
+// 上游三：一顿高脂餐。走真实消化账的 fatInflux（经 careWeekProbe 原样透出），不是手填速率。
+const labFatFact = F('lab-high-fat', K.MEAL, 1,
+  { hhmm: '00:01', water: 400, carb: 30, protein: 10, fat: 30, res: 12, salt: 2,
+    temp: 60, spiciness: 0, greasiness: 0.5 });
+const labFatRows = careWeekProbe([labFatFact], 300, [1, 60, 120, 240]);
+const labFatAt = (minute) => labFatRows.find((row) => row.minute === minute);
+const labFatBase = labFatAt(1), labFatPeak = labFatAt(60), labFat4h = labFatAt(240);
+assert.ok(labFatPeak.fatInflux > labFatBase.fatInflux, '高脂餐须把脂肪吸收抬起来');
+assert.ok(labFatPeak.tgMmolPerL > labFatBase.tgMmolPerL + 1, '餐后 TG 须明显升');
+assert.ok(labFat4h.tgMmolPerL < labFatPeak.tgMmolPerL, '4 小时后 TG 须回落');
+console.log(`[化验-高脂餐] 脂肪吸收 ${labFatBase.fatInflux.toFixed(4)} → ${labFatPeak.fatInflux.toFixed(4)}（2h）`
+  + ` → ${labFat4h.fatInflux.toFixed(4)} g/min（4h）⇒ TG ${labFatBase.tgMmolPerL.toFixed(2)}`
+  + ` → ${labFatPeak.tgMmolPerL.toFixed(2)} → ${labFat4h.tgMmolPerL.toFixed(2)} mmol/L。`);
+
+// 上游四：饥饿 24 小时（无进食 + 持续活动 + 断开脂肪供能这条既有开关）→ 肝能量储备下降 → ALT/AST 升。
+// 活动是必需的：纯静息饥饿在本肝模型里没有底物产糖、能量储备不花，也不会降。
+// 断开脂肪供能也是必需的：默认接通时 24h 无进食反而把储备从 200 抬到 466 kcal、ALT 不升。
+// 所以这是合成应力夹具，不能声称「单纯饥饿让 ALT/AST 升高」。
+const labFastFact = F('lab-fast-walk', K.ACT, 1, { phase: '开始', action: '走路', intensity: 1 });
+const labFastRows = careWeekProbe([labFastFact], 1440, [1, 720, 1440],
+  { connectFatEnergyToLiver: false });
+const labFastStart = labFastRows[0], labFastEnd = labFastRows.at(-1);
+assert.ok(labFastEnd.altUL > labFastStart.altUL, '饥饿 24h 后 ALT 须升');
+assert.ok(labFastEnd.astUL > labFastStart.astUL, '饥饿 24h 后 AST 须升');
+console.log(`[化验-饥饿24h] 肝能量储备 ${labFastStart.liverEnergyReserve.toFixed(2)} → ${labFastEnd.liverEnergyReserve.toFixed(2)} kcal`
+  + ` ⇒ ALT ${labFastStart.altUL.toFixed(2)} → ${labFastEnd.altUL.toFixed(2)} U/L，`
+  + `AST ${labFastStart.astUL.toFixed(2)} → ${labFastEnd.astUL.toFixed(2)} U/L`
+  + `（无进食+活动+断脂肪供能夹具；能量应激代理，不是肝细胞损伤）。`);
 
 const request = F('try-walk', K.REQUEST, 2, { action: '走路', intensity: 1, context: { canWait: false } });
 const requestComparison = [false, true].map((injured) => {
