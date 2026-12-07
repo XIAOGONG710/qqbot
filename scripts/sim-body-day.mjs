@@ -1348,6 +1348,9 @@ export function careWeekProbe(facts, until, sampleMinutes, options = {}) {
       tgMmolPerL: r.tgMmolPerL, tcMmolPerL: r.tcMmolPerL,
       ldlMmolPerL: r.ldlMmolPerL, hdlMmolPerL: r.hdlMmolPerL,
       altUL: r.altUL, astUL: r.astUL,
+      // 查体单上另外几项：血常规四项与呼吸频率，同样取 b.readouts，缺数原样 null。
+      rbcPerL: r.rbcPerL, hemoglobinGL: r.hemoglobinGL, mcvFl: r.mcvFl,
+      wbcPerL: r.wbcPerL, pltPerL: r.pltPerL, respRate: r.respRate,
     });
   } });
   return rows;

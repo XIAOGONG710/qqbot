@@ -3,6 +3,7 @@
 // 这不是她在过日子，是「这具身体能不能不出事地维持下去」的验收。
 // 跑法：node scripts/sim-body-care-week.mjs [--days 7]
 import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
 import { careWeekProbe } from './sim-body-day.mjs';
 
 const DAY1 = '2026-12-02';
@@ -36,10 +37,13 @@ const at = (day, hhmm) => {
 const FEED = { water: 400, carb: 31.25, protein: 15, fat: 35, res: 8, salt: 2, temp: 37, spiciness: 0, greasiness: 0.5 };
 const FEED_TIMES = ['07:00', '11:00', '15:00', '19:00'];
 const FLUSH_ML = 50;
-const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液，每次 350 ml
-const MAINTAIN_ML = 350;
-// 一天的水：鼻饲 4×400 + 冲管 4×50 + 维持 6×350 = 3900 ml。这个数是实测出来的——
+const MAINTAIN_TIMES = ['01:00', '05:00', '09:00', '13:00', '17:00', '21:00']; // 维持液
+const MAINTAIN_ML = 364;
+// 一天的水：鼻饲 4×400 + 冲管 4×50 + 维持 6×364 = 3984 ml。这个数是实测出来的——
 // 1800 ml 时细胞外液每天掉 1.4 升、平均压一周降 4；3200 ml 仍掉 0.67 升；4200 ml 反过来涨。
+// 后来给护理周加了每天两次外出（各半小时，冬天室外十度上下），皮肤多蒸了一层，原来的 3900
+// 就不够了：十四天实测可用水从 10.00 掉到 8.77 L（每天约 80 ml），平均压跟着从 92.9 缓降到
+// 92.3、心率从 70.0 升到 71.2——那是慢性脱水，不是去适应。把维持液从 350 提到 364 补的正是这 80 ml。
 const SLEEP_AT = '22:30';
 const WAKE_AT = '06:30';
 const PASSIVE_TIMES = ['09:00', '16:00'];
@@ -137,9 +141,9 @@ for (const row of rows) {
     f(row.creatinineUmolPerL).padStart(5), f(row.bunMmolPerL, 2).padStart(5),
   ].join('  '));
 }
-const span = (key) => {
+const span = (key, digits = 2) => {
   const values = rows.map((r) => r[key]).filter((v) => typeof v === 'number');
-  return values.length === 0 ? '—' : `${Math.min(...values).toFixed(2)}~${Math.max(...values).toFixed(2)}`;
+  return values.length === 0 ? '—' : `${Math.min(...values).toFixed(digits)}~${Math.max(...values).toFixed(digits)}`;
 };
 // 按周看趋势。一个月跑下来最怕的是「每周都在往下走」——单点都在安全带里，方向却在坏。
 const weeks = [];
@@ -162,6 +166,15 @@ if (outdoorRows.length) {
 }
 
 console.log(`全程实测：血糖 ${span('glucose')} g、肝糖原 ${span('liverGlycogen')} g、心率 ${span('hr')} bpm、平均压 ${span('map')} mmHg、核心温 ${span('coreTemp')} °C`);
+// 血常规与呼吸：查体单上另外几项，同样看这一趟的最小到最大。
+// readouts 里的血细胞是「每升个数」的原始值，打出来按临床单位换成 ×10¹²/L 与 ×10⁹/L。
+const perUnit = (key, unit, digits = 2) => {
+  const values = rows.map((r) => r[key]).filter((v) => typeof v === 'number');
+  return values.length === 0 ? '—' : `${(Math.min(...values) / unit).toFixed(digits)}~${(Math.max(...values) / unit).toFixed(digits)}`;
+};
+console.log(`血常规与呼吸实测：RBC ${perUnit('rbcPerL', 1e12)}×10¹²/L、血红蛋白 ${span('hemoglobinGL', 1)} g/L、`
+  + `MCV ${span('mcvFl', 1)} fL、白细胞 ${perUnit('wbcPerL', 1e9)}×10⁹/L、血小板 ${perUnit('pltPerL', 1e9, 0)}×10⁹/L、`
+  + `呼吸 ${span('respRate', 0)} 次/分`);
 console.log(`化验实测：肌酐 ${span('creatinineUmolPerL')} µmol/L、BUN ${span('bunMmolPerL')} mmol/L、`
   + `TG ${span('tgMmolPerL')}、TC ${span('tcMmolPerL')}、LDL ${span('ldlMmolPerL')}、HDL ${span('hdlMmolPerL')} mmol/L、`
   + `ALT ${span('altUL')}、AST ${span('astUL')} U/L`);
@@ -182,6 +195,9 @@ for (const row of rows) {
   check('血糖', row.glucose >= 3.5, `${where} ${f(row.glucose, 2)} g（按 1 g ↔ 1 mmol/L）`);
   check('肝糖原不为负', row.liverGlycogen >= 0, `${where} ${f(row.liverGlycogen)} g`);
   check('膀胱', row.bladder >= 0 && row.bladder <= 700, `${where} ${f(row.bladder, 0)} ml`);
+  // 可用水：入量与出量长期不平衡时它会慢慢漂，而血压只跟着掉一点点，单点看永远在带里——
+  // 那是慢性脱水，不是去适应。给它一条独立的长期判据，让静默流失自己冒出来。
+  check('可用水', row.availableWater >= 8000 && row.availableWater <= 12000, `${where} ${f(row.availableWater / 1000, 2)} L`);
   check('睡眠债', row.sleepDebt >= 0 && row.sleepDebt <= 5, `${where} ${f(row.sleepDebt, 2)}`);
   // 化验项：按成人参考区间给宽安全带。缺数（null）算问题——这个阶段要的就是「每一项都算得出来、都不越界」。
   check('肌酐缺失', typeof row.creatinineUmolPerL === 'number', `${where} null`);
@@ -194,6 +210,17 @@ for (const row of rows) {
   check('高密度脂蛋白', row.hdlMmolPerL >= 0.7 && row.hdlMmolPerL <= 2.5, `${where} ${f(row.hdlMmolPerL, 2)} mmol/L`);
   check('ALT', row.altUL >= 5 && row.altUL <= 50, `${where} ${f(row.altUL)} U/L`);
   check('AST', row.astUL >= 5 && row.astUL <= 50, `${where} ${f(row.astUL)} U/L`);
+  // 血常规与呼吸：查体单上另外几项，缺数同样算问题。
+  check('呼吸频率', typeof row.respRate === 'number' && row.respRate >= 10 && row.respRate <= 24, `${where} ${f(row.respRate, 0)} 次/分`);
+  check('红细胞', typeof row.rbcPerL === 'number' && row.rbcPerL >= 3.5e12 && row.rbcPerL <= 5.5e12, `${where} ${f((row.rbcPerL ?? 0) / 1e12)}×10¹²/L`);
+  check('血红蛋白', typeof row.hemoglobinGL === 'number' && row.hemoglobinGL >= 110 && row.hemoglobinGL <= 160, `${where} ${f(row.hemoglobinGL)} g/L`);
+  // 红细胞平均体积：真人 80–100 fL。这一条现在是红的——护理周里细胞持续吸水，MCV 从 90 漂到 113。
+  // 根因不在红系，在水盐：护理周每天进 3984 ml 水、8 g 盐，钠相对水一直偏少，血浆渗透压偏低，
+  // 水就往细胞里跑；模型里的细胞又没有体积调节（真细胞肿胀时会排 K⁺/Cl⁻ 与有机渗透质把水挤出去）。
+  // 判据保持真实区间，不为了让流程变绿而放宽——这一条要修的是水盐平衡，不是这条断言。
+  check('红细胞平均体积', typeof row.mcvFl === 'number' && row.mcvFl >= 80 && row.mcvFl <= 100, `${where} ${f(row.mcvFl)} fL`);
+  check('白细胞', typeof row.wbcPerL === 'number' && row.wbcPerL >= 4.0e9 && row.wbcPerL <= 10.0e9, `${where} ${f((row.wbcPerL ?? 0) / 1e9)}×10⁹/L`);
+  check('血小板', typeof row.pltPerL === 'number' && row.pltPerL >= 150e9 && row.pltPerL <= 400e9, `${where} ${f((row.pltPerL ?? 0) / 1e9, 0)}×10⁹/L`);
 }
 
 if (problems.length > 0) {
@@ -202,5 +229,35 @@ if (problems.length > 0) {
   if (problems.length > 20) console.error(`  …还有 ${problems.length - 20} 条`);
   process.exitCode = 1;
 } else {
-  console.log(`\n${days} 天没出事：核心温、心率、血压、血氧、血糖、膀胱、睡眠债、肌酐、BUN、血脂、肝酶都在安全带里。`);
+  console.log(`\n${days} 天没出事：核心温、心率、血压、血氧、血糖、膀胱、可用水、睡眠债、肌酐、BUN、血脂、肝酶都在安全带里。`);
+}
+
+// --report <路径>：把每天四个采样点、判据结论和问题清单另存一份 markdown。
+// 每周跑一次、留一份，隔几周回头看趋势，就不必靠记性。
+const reportFlag = process.argv.indexOf('--report');
+if (reportFlag > 0 && process.argv[reportFlag + 1] && !process.argv[reportFlag + 1].startsWith('--')) {
+  const target = process.argv[reportFlag + 1];
+  const pick = (row) => [
+    Math.floor(row.minute / MINUTES_PER_DAY) + 1,
+    `${String(Math.floor((row.minute % MINUTES_PER_DAY) / 60)).padStart(2, '0')}:${String(row.minute % 60).padStart(2, '0')}`,
+    row.asleep ? '睡' : '醒',
+    f(row.hr), f(row.map), f(row.spo2, 0), f(row.coreTemp, 2), f(row.skinTemp, 2),
+    f(row.glucose, 2), f(row.liverGlycogen, 1), f(row.bladder, 0), f(row.availableWater / 1000, 2),
+    f(row.sleepDebt, 2), f(row.arousal, 3), f(row.cortisol, 1), f(row.creatinineUmolPerL, 1), f(row.bunMmolPerL, 1),
+  ];
+  const header = ['天', '时刻', '睡', '心率', '平均压', '血氧', '核心温', '皮肤温', '血糖', '肝糖原', '膀胱', '可用水', '睡债', '觉醒度', '皮质醇', '肌酐', 'BUN'];
+  const lines = [
+    `# 护理查体（${days} 天）`,
+    '',
+    `起始 ${DAY1}，一天的水：鼻饲 4×400 + 冲管 4×50 + 维持 6×${MAINTAIN_ML} = ${4 * 400 + 4 * 50 + 6 * MAINTAIN_ML} ml。`,
+    '',
+    `| ${header.join(' | ')} |`,
+    `|${header.map(() => '---').join('|')}|`,
+    ...rows.filter((row) => row.minute % 360 === 40).map((row) => `| ${pick(row).join(' | ')} |`),
+    '',
+    problems.length > 0 ? `出问题 ${problems.length} 条：` : `${days} 天没出事。`,
+    ...problems.map((line) => `- ${line}`),
+  ];
+  writeFileSync(target, `${lines.join('\n')}\n`, 'utf8');
+  console.log(`报告写到 ${target}`);
 }
