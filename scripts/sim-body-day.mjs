@@ -470,12 +470,14 @@ function adaptivePltPerL(course) {
 // estimateArterialPressure({ sv, hr, tpr, map, arterialComplianceMlPerMmHg,
 //   ejectionFraction, ejectionDurationSec })，只加读数不改任何循环状态。
 // 顺应性：交感兴奋（b.neural.sym，静息基线 0.3）→血管张力升高→有效顺应性下降→脉压变宽；
-// 1.5 mL/mmHg 是 C 的常态基线，1−0.25×sym 超额、限幅 0.6–1.1。
+// 基线取 1.0 mL/mmHg：成人主动脉顺应性的文献区间是 1.0–2.0，取 1.0 是因为 1.5 时静息脉压只有
+// 30 mmHg（108/78），比临床常见的 40–50 低一截；1.0 时同一组量给出 116.5/71.4、脉压 45，
+// 落在正常区间中段。1−0.25×sym 超额、限幅 0.6–1.1。
 // 射血时长：心率越快射血期越短，按 sqrt(70/hr) 缩放（0.30 s 为 hr=70 的基线），是近似。
 function adaptivePressure(row, sym) {
   if (!row || !Number.isFinite(sym)) return null;
   const sympatheticExcess = clamp((sym - 0.3) / 0.7, 0, 1);
-  const compliance = 1.5 * clamp(1 - 0.25 * sympatheticExcess, 0.6, 1.1);
+  const compliance = 1.0 * clamp(1 - 0.25 * sympatheticExcess, 0.6, 1.1);
   const ejectionTime = 0.30 * Math.sqrt(70 / row.hr);
   return estimateArterialPressure({
     sv: row.sv, hr: row.hr, tpr: row.tpr, map: row.map,
