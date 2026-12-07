@@ -7,9 +7,9 @@ import { run as runLongitudinal, makeFacts as longitudinalFixture } from './sim-
 import { senseBody } from './sim-body-sensation.mjs';
 import { chooseAction, recordOutcome, emptyLedger as emptyChoiceLedger } from './sim-body-choice.mjs';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { run as runDigestion } from './sim-body-digestion.mjs';
 import {
@@ -71,6 +71,16 @@ const loadOutdoor = (argv) => {
 };
 // 重启子进程拿不到命令行里的 --outdoor，所以样本跟着 JSON 一起过去的，这里可改。
 let OUTDOOR_SAMPLES = loadOutdoor(process.argv);
+// 可选的落盘出口：node scripts/sim-body-day.mjs --emit-state <路径>。
+// 不传就不写文件、stdout 一字不变；传了只在模拟结束时写一份 JSON，不打印。
+const loadEmitStatePath = (argv) => {
+  const flag = argv.indexOf('--emit-state');
+  if (flag < 0) return null;
+  const path = argv[flag + 1];
+  if (!path) throw new Error('--emit-state 后面要给文件路径');
+  return path;
+};
+const EMIT_STATE_PATH = loadEmitStatePath(process.argv);
 const MORNING_CUTS = new Set([481, 485, 486, 487]);
 const MILESTONES = [600, 960, 1380]; // 安全检查点：早餐吸收尾、午后走路后、入睡时
 
@@ -297,8 +307,11 @@ function initialBody() {
     // 损伤按部位分项。早先只有一份、字段名叫 ankle，是只跑脚踝那个年代留下的名字；
     // 现在改成映射，键是部位（ankle/thigh/calf/shoulder），默认仍只有脚踝一份，
     // 没受伤时各部位 bearingCap 都是 1、合并后仍是 1，行为与改前一致。
-    injuries: { ankle: { injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
-      bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] } },
+    // 四个部位都先建好空槽位。受伤事实可以带 part 指定部位（不带就是 ankle），
+    // 槽位不存在会在 advanceInjury(undefined, …) 里炸——CodeBuddy 验收时踩到过这个。
+    injuries: Object.fromEntries(['ankle', 'thigh', 'calf', 'shoulder'].map((part) => [part, {
+      injuryId: null, pain: 0, load: 0, repairSpeed: 1, repair: 1,
+      bearingCap: 1, distance: 0, spent: 0, charged: [], log: [] }])),
     adaptation: { age: 1, adaptation: 0, fatigue: 0, reserve: 0.8, trainedToday: false, seen: [], log: [] },
     sensory: { appearance: null, local: localInitial() },
     endocrine: endocrineInitial({ pancreatic: false }),
@@ -1648,6 +1661,59 @@ assert.deepEqual(lateAnkle.public.body.injuries.ankle, injuredWalk.body.injuries
 assert.deepEqual(lateAnkle.public.energy, injuredWalk.energy);
 assert.equal(applyLate(lateAnkle, [F('ankle-confirmed', K.INJURY, 1)]).reason, 'duplicate');
 console.log(`[损伤反馈] 同一走路确认，健康 / 崴脚实际活动 ${healthyWalk.activity.minutes.toFixed(2)} / ${injuredWalk.activity.minutes.toFixed(2)}，迟到伤情重算一致。`);
+// 多部位损伤：摔一跤同时伤两处。initialBody() 默认只建 ankle，其余部位按同一份空状态补进映射
+// （现状如此；这里只在验收块里备好槽位，不改既有代码的语义）。
+const emptyPart = initialSnapshot().body.injuries.ankle;
+const blankPart = () => clone(emptyPart);
+const multiInjury = initialSnapshot();
+for (const part of ['thigh', 'calf', 'shoulder']) multiInjury.body.injuries[part] = blankPart();
+ingest(multiInjury, F('thigh-hit', K.INJURY, 1, { part: 'thigh' }));
+ingest(multiInjury, F('calf-hit', K.INJURY, 1, { part: 'calf' }));
+settleTo(multiInjury, 11);
+const multiHurt = Object.keys(multiInjury.body.injuries)
+  .filter((k) => multiInjury.body.injuries[k].injuryId);
+assert.equal(multiHurt.length, 2, '两处伤都进了状态');
+assert.ok(multiHurt.includes('thigh') && multiHurt.includes('calf'));
+// 疼痛取最大：合并跑出的疼痛读数等于两处各自单独跑出的较大者（不是平均/叠加）。
+// 读数取自 senseBody 的 pain 通道 level，与 stepBody 里那段取 max 的输入同一个来源。
+const painLevelOf = (id, part) => {
+  const one = initialSnapshot();
+  one.body.injuries[part] = blankPart();
+  ingest(one, F(id, K.INJURY, 1, { part }));
+  settleTo(one, 11);
+  return one.body.sensation.sensations.pain.level;
+};
+const maxSinglePain = Math.max(painLevelOf('thigh-hit', 'thigh'), painLevelOf('calf-hit', 'calf'));
+assert.ok(Math.abs(multiInjury.body.sensation.sensations.pain.level - maxSinglePain) < 1e-9,
+  '疼痛取各部位最大');
+// 承重取最小：合并后的最小 bearingCap 就是两处伤里更弱的那处，且受伤后小于 1。
+const caps = Object.values(multiInjury.body.injuries).map((p) => p.bearingCap);
+const minCap = Math.min(...caps);
+assert.ok(Math.abs(minCap - Math.min(multiInjury.body.injuries.thigh.bearingCap,
+  multiInjury.body.injuries.calf.bearingCap)) < 1e-9, '承重取各部位最小');
+assert.ok(minCap < 1, '受伤后承重下降');
+// 各处各修各的：两处 repair 都在 (0,1) 且已离开初始值 0。
+for (const part of multiHurt) {
+  const repaired = multiInjury.body.injuries[part].repair;
+  assert.ok(repaired > 0 && repaired < 1, `${part} repair 独立推进且未结束`);
+  assert.notEqual(repaired, 0, `${part} repair 不是初始值`);
+}
+// 没伤的部位不动。
+for (const part of ['ankle', 'shoulder']) {
+  assert.equal(multiInjury.body.injuries[part].injuryId, null);
+  assert.deepEqual(multiInjury.body.injuries[part].log, []);
+}
+// 单处对照：只伤大腿，小腿不受影响。
+const thighOnly = initialSnapshot();
+thighOnly.body.injuries.thigh = blankPart();
+thighOnly.body.injuries.calf = blankPart();
+ingest(thighOnly, F('thigh-hit', K.INJURY, 1, { part: 'thigh' }));
+settleTo(thighOnly, 11);
+assert.equal(thighOnly.body.injuries.thigh.injuryId, 'thigh-hit');
+assert.equal(thighOnly.body.injuries.calf.injuryId, null);
+assert.equal(thighOnly.body.injuries.calf.bearingCap, 1);
+console.log(`[多部位损伤] 大腿+小腿 疼痛 ${multiInjury.body.sensation.sensations.pain.level.toFixed(2)}`
+  + `、承重 ${minCap.toFixed(4)}（踝 ${multiInjury.body.injuries.ankle.bearingCap.toFixed(4)}）`);
 const request = F('try-walk', K.REQUEST, 2, { action: '走路', intensity: 1, context: { canWait: false } });
 const requestComparison = [false, true].map((injured) => {
   const snap = initialSnapshot();
@@ -2306,4 +2372,24 @@ console.log(`[睡醒切段] 改动前相对误差：睡眠债 ${relative(...spli
   + `，神经张力 ${relative(...splitTables.tension).toExponential(2)}`
   + `，皮质醇 ${relative(...splitTables.cortisol).toExponential(2)}`
   + `，褪黑素 ${relative(...splitTables.melatonin).toExponential(2)}（此项按设计改口径）。`);
+
+// 模拟结束那一刻的读数落盘。只写文件，不打印、不接任何提示词或行为判断。
+// T0 是 +08:00 的午夜，END 是结束分钟序数；加 8 小时再去掉 Z，得到本地带时区的时间串。
+function emitBodyState(snap, path) {
+  const r = snap.body.readouts ?? {};
+  const readouts = {};
+  const pick = (key, value) => { if (Number.isFinite(value)) readouts[key] = value; };
+  pick('coreTemp', r.coreTemp);
+  pick('skinTemp', r.skinTemp);
+  pick('hr', r.hr);
+  pick('map', r.map);
+  pick('spo2', r.spo2);
+  pick('glucose', snap.energy?.circulation?.glucosePool);
+  const atISO = new Date(T0 + END * 60000 + 8 * 3600000).toISOString().replace(/\.\d{3}Z$/, '+08:00');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    at: atISO, minute: END, source: 'sim-body-day', readouts,
+  }), 'utf8');
+}
+if (EMIT_STATE_PATH) emitBodyState(baseSnap, EMIT_STATE_PATH);
 }
