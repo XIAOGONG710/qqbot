@@ -339,7 +339,7 @@ export function applyEvent(state, event) {
 
   validate(next); // 全过才提交
   next.seen = seenAdd(state.seen, event.id, canon);
-  next.applied = [...state.applied, event.id];
+  next.applied = [event.id]; // 只留最后一笔：读数端只用 .at(-1)，全量复制随事件数线性变慢
   return next;
 }
 
