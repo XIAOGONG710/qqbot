@@ -89,6 +89,53 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const clamp01 = (v) => clamp(v, 0, 1);
 const near = (a, b, msg, tol = 1e-6) => assert.ok(Math.abs(a - b) < tol, `${msg}: ${a} vs ${b}`);
 
+// ===========================================================================
+// 收缩/舒张压纯读数：两元 Windkessel（Chirinos & Segers 2010,
+// doi:10.1161/HYPERTENSIONAHA.110.157339），矩形射血为显式合成假设。
+// 只对每一时点求「周期稳态」，不宣称复现起身头几拍的压力瞬态，也不反推活动/血压控制/肾。
+// 只有显式给全合成总动脉顺应性与射血占比（或时长）时才给估计；缺任一项或越界一律 null（未知），
+// 不填默认常数、不拟合个体、不冒充袖带压。默认路径不调用本函数，对外读数逐位不变。
+//   R = tpr·60/1000 mmHg·s/mL, T = 60/hr s, Te = T·占比, tau = R·C, Q = sv/Te mL/s
+//   SBP = R·Q·(1−e^{−Te/tau})/(1−e^{−T/tau}), DBP = SBP·e^{−(T−Te)/tau}
+//   均压由周期流量守恒 R·sv/T = tpr·co = map 保持原值。
+// ===========================================================================
+export function estimateArterialPressure({
+  sv, hr, tpr, map,
+  arterialComplianceMlPerMmHg, ejectionFraction, ejectionDurationSec,
+} = {}) {
+  const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+  if (![sv, hr, tpr, map].every(finite)) return null;
+  if (!(sv > 0) || !(hr > 0) || !(tpr > 0) || !(map > 0)) return null;
+  if (!finite(arterialComplianceMlPerMmHg) || !(arterialComplianceMlPerMmHg > 0)) return null;
+  const T = 60 / hr; // s
+  let te;
+  if (ejectionFraction != null) {
+    if (!finite(ejectionFraction) || !(ejectionFraction > 0) || !(ejectionFraction < 1)) return null;
+    te = T * ejectionFraction;
+  } else if (ejectionDurationSec != null) {
+    if (!finite(ejectionDurationSec) || !(ejectionDurationSec > 0) || !(ejectionDurationSec < T)) return null;
+    te = ejectionDurationSec;
+  } else {
+    return null;
+  }
+  const R = tpr * 60 / 1000; // mmHg·s/mL
+  const C = arterialComplianceMlPerMmHg; // mL/mmHg
+  const tau = R * C; // s
+  const Q = sv / te; // mL/s（矩形射血）
+  const eS = -Math.expm1(-te / tau); // 1−e^{−Te/tau}
+  const eT = -Math.expm1(-T / tau); // 1−e^{−T/tau}
+  if (!(eS > 0) || !(eT > 0)) return null; // 数值越界→明确未知
+  const sbp = R * Q * eS / eT;
+  const dbp = sbp * Math.exp(-(T - te) / tau);
+  const meanFromFlow = R * sv / T; // = tpr·co = map（周期守恒，读数用）
+  if (Math.abs(meanFromFlow - map) > 1e-9 * map || !(dbp < map && map < sbp)) return null;
+  const result = {
+    sbp, dbp, map, pulsePressure: sbp - dbp,
+    te, tau, cardiacPeriodSec: T, ejectionFlow: Q, meanFromFlow,
+  };
+  return Object.values(result).every(finite) ? result : null;
+}
+
 function activityAt(t) {
   if (t >= 41 && t <= 44) return (t - 40) / 4;   // 渐入 0.25/0.5/0.75/1
   if (t >= 45 && t <= 68) return 1;
@@ -121,7 +168,13 @@ export function simulate({
   immuneOf = null,
   // N5 注入：消化活跃度(0–1)，(sec) => number|null；缺省时内脏血流与改动前逐位相同。
   digestiveOf = null,
+  // 可选合成压力夹具：对象(全时段同一组)或 (row) => 配置。缺省时不读、不新增字段。
+  // 配置为 { arterialComplianceMlPerMmHg, ejectionFraction | ejectionDurationSec }；
+  // 缺项/越界时该行 pressure = null（未知），不填常数。纯读数，不改任何循环状态。
+  pulseOf = null,
 } = {}) {
+  assert.ok(pulseOf == null || typeof pulseOf === 'function' || typeof pulseOf === 'object',
+    'pulseOf 须是配置对象、(row) => 配置的函数或 null');
   assert.ok(coreTempOf == null || typeof coreTempOf === 'function', 'coreTempOf 须是 (sec) => number|null');
   assert.ok(sympatheticOf == null || typeof sympatheticOf === 'function', 'sympatheticOf 须是 (sec) => number|null');
   assert.ok(immuneOf == null || typeof immuneOf === 'function', 'immuneOf 须是 (sec) => number|null');
@@ -308,6 +361,17 @@ export function simulate({
       skinFlow, visceraFlow,
       spo2: P.SPO2, low, dizzy,
     });
+    if (pulseOf != null) {
+      const cfg = typeof pulseOf === 'function' ? pulseOf(rows[rows.length - 1]) : pulseOf;
+      rows[rows.length - 1].pressure = estimateArterialPressure({
+        sv: rows[rows.length - 1].sv, hr: rows[rows.length - 1].hr,
+        tpr: rows[rows.length - 1].tpr,
+        map: rows[rows.length - 1].map,
+        arterialComplianceMlPerMmHg: cfg?.arterialComplianceMlPerMmHg,
+        ejectionFraction: cfg?.ejectionFraction,
+        ejectionDurationSec: cfg?.ejectionDurationSec,
+      });
+    }
   }
   return { rows, state: {
     t: until, central, drive, lowSec, goodSec, dizzy, volumeScale: vs, exerciseHr, lastActivity, exerciseResponse,
@@ -641,6 +705,27 @@ console.log(`\n分区合计最大残差 ${maxResidual.toExponential(2)}；血量
   console.log(`[测试25] 消化活跃度抬内脏血流：缺省逐位不变 + 餐后充血 + 总量守恒：通过`);
   console.log(`  内脏血流 缺省 ${plain.visceraFlow.toFixed(1)} → 半强度 ${half.visceraFlow.toFixed(1)} → 满强度 ${fed.visceraFlow.toFixed(1)} mL/min（皮肤 ${plain.skinFlow.toFixed(1)} → ${fed.skinFlow.toFixed(1)}）`);
 }
+
+// ===========================================================================
+// 收缩/舒张压【合成】三段对照：静坐 20s / 起身 21s / 走动 55s。
+// 两元 Windkessel 纯读数，C=1.5 mL/mmHg、射血占周期 0.35（均为显式合成假设，非个体/非袖带）。
+// 逐时点周期稳态，不宣称复现起身头几拍瞬态；不反推活动/血压控制/肾。全天不接真实输入仍未知。
+// ===========================================================================
+const SYNTHETIC_PULSE = Object.freeze({ arterialComplianceMlPerMmHg: 1.5, ejectionFraction: 0.35 });
+const pulsed = simulate({ until: 60, pulseOf: SYNTHETIC_PULSE });
+console.log('\n--- 收缩/舒张压【合成对照】（两元 Windkessel，C=1.5 mL/mmHg，射血占比 0.35）---');
+console.log('  只加读数：开/未开估计时 MAP/HR/SV/CO/TPR 与分区流量逐位相同；缺输入则为 null（未知）');
+console.log('    t  阶段    SBP     MAP     DBP   脉压   tau(s)');
+for (const t of [20, 21, 55]) {
+  const r = pulsed.rows[t - 1];
+  const p = r.pressure;
+  assert.ok(p && p.dbp < p.map && p.map < p.sbp, `t=${t} 合成估计须 DBP<MAP<SBP`);
+  console.log(`  ${String(t).padStart(3)} ${r.posture}  ${p.sbp.toFixed(1).padStart(6)} ${p.map.toFixed(1).padStart(7)}`
+    + ` ${p.dbp.toFixed(1).padStart(7)} ${p.pulsePressure.toFixed(1).padStart(6)} ${p.tau.toFixed(3).padStart(7)}`);
+}
+const unknownPulse = simulate({ until: 1, pulseOf: { arterialComplianceMlPerMmHg: 1.5 } }).rows[0].pressure;
+assert.equal(unknownPulse, null, '缺射血占比时须留未知');
+console.log('  缺射血占比：pressure=null（未知，不填默认常数）；低顺应性同输入脉压更宽（见 .test.mjs）');
 
 console.log('说明：以上全是【设计】低阶取值（见规格第九节），非生理拟合、非临床，不接线上/生产数据。');
 }

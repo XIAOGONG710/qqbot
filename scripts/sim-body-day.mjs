@@ -582,10 +582,13 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     cytokineAppetiteSuppress: +(b.immune.course * 50).toFixed(2), // 91：免疫→消化，pg/mL 量级
     hr: lastCirc.hr,
     map: lastCirc.map,
+    hematocritFraction: lastCirc.hct,
     renalPerfusion: lastCirc.renalPerfusion, renin: b.renin, aldosterone: er.aldosterone,
     brainFlow: lastCirc.brainFlow,
     spo2: lastResp.spo2,
     paCO2: lastResp.paco2,
+    // 呼吸频率直接复用当刻呼吸流水的 freq（次/分），不在这里另算一条口径。
+    respRate: lastResp.freq,
     tidal: resp.state.tidal,
     coreTemp: b.thermal.core / THERM.C_CORE,
     skinTemp: b.thermal.skin / THERM.C_SKIN,
@@ -599,12 +602,23 @@ function stepBody(snap, t, movement, poseFlow, openingWater, immune, cycle, conn
     ...localRead(b.sensory.local, t, { phase: rp.phase }),
     pallor: b.sensory.appearance ? b.sensory.appearance.pallor : null,
     bloodPh: snap.fluid.compensationPh,
+    // 已确认排尿量直接读肾账外排累计（既有 mL）。不含溢漏、产尿与膀胱库存，也不在这里扣账。
+    voidedMl: snap.fluid.external.void.water,
+    // 肾性葡萄糖累计丢失只从唯一已结算的葡萄糖账取（totals.excretion，g）。
+    // 这是账本累计质量，不是与某次排尿关联的样本读数：不折算浓度、不按膀胱量估、不再次扣糖。
+    // 旧快照缺这笔时留 null（明确未知），不伪造 0。
+    renalGlucoseLossG: Number.isFinite(snap.energy.totals.excretion) ? snap.energy.totals.excretion : null,
     glucose,
     venousPo2: lastResp.venousPo2,
     venousSo2: lastResp.venousSo2,
     insulin: snap.energy.endocrine.insulin,
     glucagon: snap.energy.endocrine.glucagon,
     cortisol: er.cortisol,
+    // 甲功三项直读同一刻内分泌状态：保留 HPT 轴的合成刻度，不假定临床标定。
+    // tsh 不在 endocrineReadouts 的对外字段里，必须从 b.endocrine 取。
+    tsh: b.endocrine.tsh,
+    t3: b.endocrine.t3,
+    t4: b.endocrine.t4,
     arousal: nr.arousal,
     sleepDebtNeural: nr.sleepDebt,
     perceivedThirst: b.neural.interoception?.thirst ?? null,
@@ -1333,6 +1347,9 @@ assert.ok(Math.abs(endBlood + GLU.PROTEIN0
   - (baseSnap.energy.circulation.glucosePool + baseSnap.energy.reserve.proteinStore)) < 1e-7,
   '血糖累计来源和去向闭合');
 assert.ok(Math.abs(endGlycogen - baseSnap.energy.reserve.liverGlycogen) < 1e-7, '肝糖原累计进出闭合');
+// 新增的肾性失糖读数只取上面守恒式里那同一笔累计，不新立第二本账。
+assert.equal(baseSnap.body.readouts.renalGlucoseLossG, glucoseTotals.excretion,
+  '肾性失糖读数须等于糖碳守恒用的同一笔累计');
 // 独立满仓对照隔离储存份额：无餐糖、无糖原释放，溢出进入血中一次。
 const fullReserve = glucoseNewState();
 fullReserve.reserve.liverGlycogen = GLU.G_MAX;
@@ -2013,6 +2030,111 @@ for (const [system, values] of Object.entries(nineSystemReadouts)) {
 assert.equal(baseSnap.body.readouts.exertionFeedback, baseSnap.fatigue);
 assert.ok(oxygenComparison[1].body.readouts.exertionFeedback < oxygenComparison[0].body.readouts.exertionFeedback);
 
+// ---- 新增验收 A：呼吸频率直接复用当刻 lastResp.freq（次/分），不另造口径 ----
+assert.equal(baseSnap.body.readouts.respRate, baseSnap.body.lastResp.freq,
+  '全天末呼吸频率读数须逐字等于当刻 lastResp.freq');
+assert.equal(acidLinked.body.readouts.respRate, acidLinked.body.lastResp.freq,
+  '酸碱闭环的呼吸频率读数仍等于当刻来源');
+assert.ok(acidLinked.body.readouts.respRate < acidOpen.body.readouts.respRate,
+  '呼吸频率读数跟随同一份来源变化，不另起一条口径');
+console.log(`[查体读数-呼吸] 全天末 ${baseSnap.body.readouts.respRate} 次/分，直接取当刻 lastResp.freq。`);
+
+// ---- 新增验收 B：甲状腺三项从同一刻 b.endocrine 直读，保留合成尺度 ----
+for (const [label, snap] of [['全天末', baseSnap], ['酸碱分钟', acidLinked]]) {
+  const e = snap.body.endocrine;
+  const r = snap.body.readouts;
+  for (const key of ['tsh', 't3', 't4']) {
+    assert.equal(r[key], e[key], `${label} 甲状腺 ${key} 读数须逐字等于同一刻 b.endocrine，不换算临床单位`);
+  }
+}
+assert.ok(['tsh', 't3', 't4'].every((key) => Number.isFinite(baseSnap.body.readouts[key])),
+  '甲状腺三项读数须是有限数');
+console.log(`[查体读数-甲功] TSH ${baseSnap.body.readouts.tsh}、T3 ${baseSnap.body.readouts.t3}、T4 ${baseSnap.body.readouts.t4}`
+  + '（直接取同一刻 b.endocrine 的合成刻度）。');
+
+// ---- 新增验收 C：实际确认累计排尿量 = 账本 external.void.water（既有 mL），不新扣账 ----
+assert.equal(baseSnap.body.readouts.voidedMl, baseSnap.fluid.external.void.water,
+  '全天末排尿读数须逐字等于肾账已确认外排');
+const voidDrink = [F('void-drink', K.DRINK, 1, { hhmm: '00:01', water: 500 })];
+const noVoidSnap = localDay(voidDrink, 600);
+const fullVoidSnap = localDay([...voidDrink, F('void-full', K.VOID, 500, { fraction: 1 })], 600);
+const partialVoidSnap = localDay([...voidDrink, F('void-half', K.VOID, 500, { fraction: 0.5 })], 600);
+assert.equal(noVoidSnap.body.readouts.voidedMl, 0, '无确认排尿时排尿读数为 0');
+assert.equal(noVoidSnap.fluid.external.void.water, 0, '无确认排尿时账本也为 0');
+assert.ok(partialVoidSnap.body.readouts.voidedMl > 0, '部分排尿须有已确认外排');
+assert.equal(partialVoidSnap.body.readouts.voidedMl, partialVoidSnap.fluid.external.void.water,
+  '部分排尿读数只等于账本已确认外排，不混入溢漏/产尿/膀胱库存');
+assert.ok(partialVoidSnap.body.readouts.voidedMl < fullVoidSnap.body.readouts.voidedMl,
+  '部分排尿小于全量排尿');
+assert.equal(lateState.public.body.readouts.voidedMl, lateState.public.fluid.external.void.water,
+  '迟到回放后读数仍等于已确认排尿账本');
+assert.equal(restarted.body.readouts.voidedMl, restarted.fluid.external.void.water,
+  'JSON 重启后读数仍等于已确认排尿账本');
+console.log(`[查体读数-泌尿] 全天末已确认排尿 ${baseSnap.body.readouts.voidedMl} mL，`
+  + `部分 ${partialVoidSnap.body.readouts.voidedMl} < 全量 ${fullVoidSnap.body.readouts.voidedMl} mL，无确认 0 mL。`);
+
+// ---- 新增验收 D：三组读数接进全天导出文件的现有入口 --emit-state ----
+const emitDir = mkdtempSync(join(tmpdir(), 'day-exam-'));
+const emitPath = join(emitDir, 'state.json');
+try {
+  emitBodyState(baseSnap, emitPath);
+  const emitted = JSON.parse(readFileSync(emitPath, 'utf8'));
+  assert.equal(emitted.readouts.respRate, baseSnap.body.readouts.respRate, '导出呼吸频率须等于内部读数');
+  assert.ok(emitted.readouts.hematocritFraction > 0 && emitted.readouts.hematocritFraction < 1,
+    '红细胞压积导出为血容量的比例');
+  assert.equal(emitted.readouts.hematocritFraction, baseSnap.body.readouts.hematocritFraction);
+  for (const key of ['tsh', 't3', 't4']) {
+    assert.equal(emitted.readouts[key], baseSnap.body.readouts[key], `导出甲状腺 ${key} 须等于内部读数`);
+  }
+  assert.equal(emitted.readouts.voidedMl, baseSnap.fluid.external.void.water,
+    '导出排尿量须等于肾账已确认外排');
+  assert.equal(emitted.readouts.renalGlucoseLossG, baseSnap.energy.totals.excretion,
+    '导出肾性失糖须等于唯一葡萄糖账的累计');
+  // 旧快照没有这笔时读数留 null，导出也不写伪造的 0。
+  const oldSnapshot = clone(baseSnap);
+  oldSnapshot.body.readouts.renalGlucoseLossG = null;
+  emitBodyState(oldSnapshot, emitPath);
+  assert.equal('renalGlucoseLossG' in JSON.parse(readFileSync(emitPath, 'utf8')).readouts, false,
+    '旧数据未知时导出留空，不伪造 0');
+  console.log(`[查体读数-导出] --emit-state 导出 ${Object.keys(emitted.readouts).length} 项：`
+    + `呼吸、甲功、排尿量、红细胞压积和肾性累计失糖。`);
+} finally {
+  rmSync(emitPath, { force: true });
+  rmdirSync(emitDir);
+}
+
+// ---- 新增验收 E：肾性累计失糖只从唯一葡萄糖账读出，不重扣、不从膀胱量算浓度 ----
+const lossOf = (snap) => snap.body.readouts.renalGlucoseLossG;
+assert.equal(lossOf(lateState.public), lateState.public.energy.totals.excretion,
+  '迟到回放后读数仍等于同一份已结算糖账');
+assert.equal(lossOf(restarted), restarted.energy.totals.excretion,
+  'JSON 重启后读数仍等于同一份已结算糖账');
+const renalLoadMeal = F('renal-load-meal', K.MEAL, 1, {
+  hhmm: '00:01', water: 300, carb: 800, protein: 0, fat: 0, res: 0,
+  salt: 0, temp: 37, spiciness: 0, greasiness: 0,
+});
+const noLoadSnap = localDay([], 600);
+const highLoadSnap = localDay([renalLoadMeal], 600);
+assert.equal(noLoadSnap.energy.totals.excretion, 0, '无餐糖、血糖不过肾糖阈 → 账上无肾性失糖');
+assert.equal(lossOf(noLoadSnap), 0, '低/无场景读数为账上已有的 0，不伪造');
+assert.ok(highLoadSnap.energy.totals.excretion > 0, '超肾糖阈须在唯一账上留下失糖质量');
+assert.ok(lossOf(highLoadSnap) > 0 && lossOf(highLoadSnap) === highLoadSnap.energy.totals.excretion,
+  '超阈值读数须逐字等于已有账本，不另算');
+// 重复读出不重扣：读数前后血池、糖账与已确认排尿逐字不变。
+const glucosePoolBefore = highLoadSnap.energy.circulation.glucosePool;
+const totalsBefore = clone(highLoadSnap.energy.totals);
+const voidBefore = highLoadSnap.fluid.external.void.water;
+assert.equal(lossOf(highLoadSnap), lossOf(highLoadSnap), '重复读出结果一致');
+assert.equal(highLoadSnap.energy.circulation.glucosePool, glucosePoolBefore, '读出不二次扣血糖');
+assert.deepEqual(highLoadSnap.energy.totals, totalsBefore, '读出不二次改糖账');
+assert.equal(highLoadSnap.fluid.external.void.water, voidBefore, '读出不改确认排尿账');
+// 同一场景多一次排尿也不改这个累计读数：它不是「某次尿样的尿糖浓度」。
+const withVoidSnap = localDay([renalLoadMeal, F('renal-load-void', K.VOID, 500, { fraction: 1 })], 600);
+assert.equal(withVoidSnap.body.readouts.renalGlucoseLossG, highLoadSnap.body.readouts.renalGlucoseLossG,
+  '读数不随排尿量变化，不从膀胱量算浓度');
+console.log(`[查体读数-尿糖账] 无餐糖 ${lossOf(noLoadSnap)} g，超阈场景 ${lossOf(highLoadSnap)} g，`
+  + '逐字取同一份已结算糖账；重复读出与排尿均不改账。');
+
 function localDay(facts, target, opts) {
   const s = initialSnapshot();
   for (const f of facts) ingest(s, f);
@@ -2383,7 +2505,16 @@ function emitBodyState(snap, path) {
   pick('skinTemp', r.skinTemp);
   pick('hr', r.hr);
   pick('map', r.map);
+  pick('hematocritFraction', r.hematocritFraction);
   pick('spo2', r.spo2);
+  // 第一批查体读数：呼吸频率、甲功三项、已确认排尿量，与 b.readouts 同一来源。
+  pick('respRate', r.respRate);
+  pick('tsh', r.tsh);
+  pick('t3', r.t3);
+  pick('t4', r.t4);
+  pick('voidedMl', r.voidedMl);
+  // 肾性累计失糖与 b.readouts 同一来源：缺项时 pick 自动留空，不写 0。
+  pick('renalGlucoseLossG', r.renalGlucoseLossG);
   pick('glucose', snap.energy?.circulation?.glucosePool);
   const atISO = new Date(T0 + END * 60000 + 8 * 3600000).toISOString().replace(/\.\d{3}Z$/, '+08:00');
   mkdirSync(dirname(path), { recursive: true });
