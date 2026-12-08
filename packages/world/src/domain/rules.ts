@@ -31,6 +31,10 @@ export interface EventDraft {
   place?: string;
   people?: string[];
   probability?: number;
+  /** 有头有尾的事：什么时候结束；不知道就不写 */
+  until?: Ms;
+  /** 有头有尾的事：什么时候开始（关门那条用） */
+  start?: Ms;
   /** 不写就取规则的 novelty */
   novelty?: number;
 }
@@ -203,6 +207,8 @@ const mealRule: Rule = {
   produce(ctx) {
     return ctx.config.meals.map((meal) => ({
       at: localTimeOn(ctx.dateKey, meal.start, ctx.config.zone),
+      // 开饭这一段有头有尾，答「还开着吗」要用它，不是靠猜
+      until: localTimeOn(ctx.dateKey, meal.end, ctx.config.zone),
       text: `开饭：${meal.name}`,
       ...(meal.place ? { place: meal.place } : {}),
     }));
@@ -219,13 +225,28 @@ const venueRule: Rule = {
     for (const venue of ctx.config.venues) {
       if (venue.weekday !== undefined && venue.weekday !== ctx.weekday) continue;
       const place = venue.place ?? venue.name;
+      // 开着的这一段是个区间：开门那条带上「到几点关」，关门那条带上「从几点开」。
+      // 跨零点（关门钟点早于开门）只在今天报开门，关门落在明天凌晨，今天不管。
+      const crossMidnight = venue.open !== undefined && venue.close !== undefined && venue.close <= venue.open;
       if (venue.open) {
-        out.push({ at: localTimeOn(ctx.dateKey, venue.open, ctx.config.zone), text: `${venue.name}开门了`, place });
+        const opens = localTimeOn(ctx.dateKey, venue.open, ctx.config.zone);
+        out.push({
+          at: opens,
+          ...(venue.close && !crossMidnight
+            ? { until: localTimeOn(ctx.dateKey, venue.close, ctx.config.zone) }
+            : {}),
+          text: `${venue.name}开门了`,
+          place,
+        });
       }
-      // 关门钟点早于开门（比如二十一点开、零点十一分关）：那一段关在明天凌晨，
-      // 今天只报开门。硬把它塞进今天，会让「关门」排在「开门」前面。
-      if (venue.close && (!venue.open || venue.close > venue.open)) {
-        out.push({ at: localTimeOn(ctx.dateKey, venue.close, ctx.config.zone), text: `${venue.name}关门了`, place });
+      if (venue.close && !crossMidnight) {
+        const closes = localTimeOn(ctx.dateKey, venue.close, ctx.config.zone);
+        out.push({
+          at: closes,
+          ...(venue.open ? { start: localTimeOn(ctx.dateKey, venue.open, ctx.config.zone) } : {}),
+          text: `${venue.name}关门了`,
+          place,
+        });
       }
     }
     return out;
@@ -427,6 +448,8 @@ export function buildDayEvents(config: WorldConfig, ctx: RuleContext): BuiltEven
         ...(draft.place ? { place: draft.place } : {}),
         ...(draft.people ? { people: draft.people } : {}),
         ...(draft.probability !== undefined ? { probability: draft.probability } : {}),
+        ...(draft.start !== undefined ? { start: draft.start } : {}),
+        ...(draft.until !== undefined ? { until: draft.until } : {}),
         seed: `${config.seedSalt}|${ctx.dateKey}|${rule.id}`,
         novelty: draft.novelty ?? rule.novelty,
       });

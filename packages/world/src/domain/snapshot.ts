@@ -47,8 +47,35 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
     place: config.place.name,
     atSchool: receipt?.place ? receipt.place === 'school' : null,
     eventsToday: input.eventsToday,
+    openVenues: openVenuesAt(config, parts),
     nextTurn: nextTurn(config, dateKey, at),
   };
+}
+
+/** 本地时刻 HH:MM → 当天第几分钟 */
+function minuteOfDay(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+}
+
+/**
+ * 此刻开着门的设施。跨零点（关门钟点早于开门）的算「从开门那一刻起到今天结束都开着」，
+ * 不替明天凌晨背书——只确定当天。
+ */
+function openVenuesAt(config: WorldConfig, parts: { hour: number; minute: number; weekday: number }): string[] {
+  const now = parts.hour * 60 + parts.minute;
+  const open: string[] = [];
+  for (const venue of config.venues) {
+    if (venue.weekday !== undefined && venue.weekday !== parts.weekday) continue;
+    if (!venue.open) continue;
+    const from = minuteOfDay(venue.open);
+    if (venue.close && venue.close > venue.open) {
+      if (now >= from && now < minuteOfDay(venue.close)) open.push(venue.name);
+    } else if (now >= from) {
+      open.push(venue.name);
+    }
+  }
+  return open;
 }
 
 /** 下一个转折点：下一节上课、下一顿饭、设施关门、熄灯，挑最近的 */

@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     return;
   }
   if (wantsAnswers) {
-    const asks: AskWhat[] = ['clock', 'weather', 'calendar', 'sun', 'turn', 'rain'];
+    const asks: AskWhat[] = ['clock', 'weather', 'calendar', 'sun', 'turn', 'rain', 'open'];
     for (const what of asks) {
       const a = ask(what, snap, config);
       console.log(`  ${what}: ${a.ok ? a.text : `不知道（${a.reason}）`}${a.stale ? '（旧了）' : ''}`);

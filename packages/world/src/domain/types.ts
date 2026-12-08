@@ -122,6 +122,13 @@ export interface WorldEvent {
   place?: string;
   people?: string[];
   probability?: number;
+  /**
+   * 这件事「开始了」的时刻。和 at 相同的是瞬时事件；
+   * 设施开门、开饭这种有头有尾的，at 是开头，until 是结尾。
+   */
+  start?: Ms;
+  /** 这件事结束的时刻。没有就是瞬时，或者不知道什么时候结束——不知道就不写，不许编 */
+  until?: Ms;
   status: EventStatus;
   seed: string;
   /**
@@ -150,6 +157,8 @@ export interface Snapshot {
   place: string;
   atSchool: boolean | null;
   eventsToday: number;
+  /** 此刻开着的设施名。空数组就是都关着，不是不知道 */
+  openVenues: string[];
   nextTurn: { at: Ms; label: string } | null;
 }
 

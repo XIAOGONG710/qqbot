@@ -40,7 +40,7 @@ export interface Answer {
   hint?: string;
 }
 
-export type AskWhat = 'clock' | 'weather' | 'calendar' | 'sun' | 'turn' | 'rain';
+export type AskWhat = 'clock' | 'weather' | 'calendar' | 'sun' | 'turn' | 'rain' | 'open';
 
 export interface AskOptions {
   /** 往后看多少小时，只对 rain 有用 */
@@ -62,6 +62,8 @@ export function ask(what: AskWhat, snap: Snapshot, config: WorldConfig, opts: As
       return answerTurn(snap);
     case 'rain':
       return answerRain(snap, opts.hoursAhead ?? 6);
+    case 'open':
+      return answerOpen(snap);
     default:
       return unknown('not-in-world', '这件事世界不记');
   }
@@ -149,6 +151,19 @@ export function answerSun(snap: Snapshot): Answer {
     text: `${head}，日出 ${rise}，日落 ${set}，白天 ${day}`,
     at: snap.at,
     asOf: snap.at,
+  };
+}
+
+/** 现在哪些设施开着。都关着也要明说「关着」，不许沉默 */
+export function answerOpen(snap: Snapshot): Answer {
+  if (snap.openVenues.length === 0) {
+    return { ok: true, kind: 'state', text: '这会儿没有开着的（世界记着的那些）', at: snap.at };
+  }
+  return {
+    ok: true,
+    kind: 'state',
+    text: `开着：${snap.openVenues.join('、')}`,
+    at: snap.at,
   };
 }
 
