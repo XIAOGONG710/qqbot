@@ -9,6 +9,7 @@ import { memoryJournal } from './store/journal.ts';
 import { conditionOf } from './intake/weather.ts';
 import { localParts, localTimeOn, startOfLocalKey } from './domain/time.ts';
 import type { Ms, WeatherObs, WorldConfig } from './domain/types.ts';
+import { summarizeDay } from './intake/weather.ts';
 import type { WeatherSource } from './intake/types.ts';
 import { EXAMPLE_CONFIG } from './cli.ts';
 
@@ -50,6 +51,8 @@ async function hourlySource(config: WorldConfig, dateKey: string): Promise<Weath
   const h = payload.hourly;
   const byHour = new Map<number, WeatherObs>();
   const times = h?.time ?? [];
+  // 演练也要带上「一整天」的折子，否则 stand 那种持续状态在演练里永远不会出现
+  const day = summarizeDay(h);
   for (let i = 0; i < times.length; i += 1) {
     const hour = Number((times[i] ?? '').slice(11, 13));
     const temp = h?.temperature_2m?.[i];
@@ -67,6 +70,7 @@ async function hourlySource(config: WorldConfig, dateKey: string): Promise<Weath
       windKph: h?.wind_speed_10m?.[i] ?? null,
       humidity: h?.relative_humidity_2m?.[i] ?? 0,
       aqi: null,
+      ...(day ? { day } : {}),
     });
   }
   return {
