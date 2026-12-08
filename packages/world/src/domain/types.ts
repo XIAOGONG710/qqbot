@@ -32,6 +32,12 @@ export type Certainty = 'certain' | 'probable' | 'random';
 
 export type EventStatus = 'predicted' | 'fired' | 'seen' | 'vetoed' | 'unobserved';
 
+/**
+ * 投递的两级：offered 只挡「同一段上下文里别再说一遍」，四小时后失效；
+ * told 是确实说出口了，永久不再说。旧账本里没有 kind 的一律按 told 读。
+ */
+export type SeenKind = 'offered' | 'told';
+
 export interface SunTimes {
   sunrise: Ms;
   sunset: Ms;
@@ -111,6 +117,12 @@ export interface WorldEvent {
   probability?: number;
   status: EventStatus;
   seed: string;
+  /**
+   * 这条事跟「常规」比有多少新意，0–1，由规则自己声明。
+   * 0 是课表开饭这类每天都在的事（不是没有价值，是不该当消息说），
+   * 值越高越值得主动提。它是世界对自己知识的判断，不是对听者的判断。
+   */
+  novelty: number;
 }
 
 export interface Snapshot {
@@ -157,4 +169,4 @@ export type JournalRecord =
   | { type: 'tick'; at: Ms }
   | { type: 'observation'; at: Ms; source: string; weather: WeatherObs | null }
   | { type: 'receipt'; at: Ms; receipt: Receipt }
-  | { type: 'seen'; at: Ms; ids: string[] };
+  | { type: 'seen'; at: Ms; ids: string[]; kind?: SeenKind };

@@ -4,6 +4,16 @@
  */
 export { World, HORIZON_MS } from './api/world.ts';
 export type { AdvanceResult, LogOptions, PastRecap, WorldOptions } from './api/world.ts';
+export {
+  DELIVERY_WINDOW_MS,
+  OFFERED_TTL_MS,
+  RECEIPT_TTL_MS,
+  isKnowable,
+  salienceOf,
+  selectCandidates,
+  weatherIsStale,
+} from './api/deliver.ts';
+export type { Candidate, CandidateList, SelectInput } from './api/deliver.ts';
 export { buildSnapshot, WEATHER_STALE_MS } from './domain/snapshot.ts';
 export {
   ask,

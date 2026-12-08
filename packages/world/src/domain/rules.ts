@@ -31,12 +31,20 @@ export interface EventDraft {
   place?: string;
   people?: string[];
   probability?: number;
+  /** 不写就取规则的 novelty */
+  novelty?: number;
 }
 
 export interface Rule {
   id: string;
   kind: EventKind;
   certainty: Certainty;
+  /**
+   * 这条规则的产出跟「平常」比有多少新意，0–1。
+   * 它不是在判断听的人想不想听，是在描述这件事本身离常规有多远：
+   * 课表、开饭、熄灯每天都在，0；骤冷骤热、临放假是少数几天才有，0.6。
+   */
+  novelty: number;
   produce(ctx: RuleContext): EventDraft[];
 }
 
@@ -174,6 +182,7 @@ const timetableRule: Rule = {
   id: 'timetable',
   kind: 'school',
   certainty: 'certain',
+  novelty: 0,
   produce(ctx) {
     if (ctx.term.phase === 'vacation') return [];
     return ctx.config.timetable
@@ -190,6 +199,7 @@ const mealRule: Rule = {
   id: 'meal',
   kind: 'meal',
   certainty: 'certain',
+  novelty: 0,
   produce(ctx) {
     return ctx.config.meals.map((meal) => ({
       at: localTimeOn(ctx.dateKey, meal.start, ctx.config.zone),
@@ -203,6 +213,7 @@ const routineRule: Rule = {
   id: 'routine',
   kind: 'routine',
   certainty: 'certain',
+  novelty: 0,
   produce(ctx) {
     return ctx.config.routines
       .filter((r) => r.weekday === undefined || r.weekday === ctx.weekday)
@@ -218,6 +229,7 @@ const holidayRule: Rule = {
   id: 'holiday',
   kind: 'external',
   certainty: 'certain',
+  novelty: 0.6,
   produce(ctx) {
     if (!ctx.holiday) return [];
     return [{ at: localTimeOn(ctx.dateKey, '08:00', ctx.config.zone), text: `今天是${ctx.holiday}` }];
@@ -228,6 +240,7 @@ const rainRule: Rule = {
   id: 'rain',
   kind: 'external',
   certainty: 'probable',
+  novelty: 0.5,
   produce(ctx) {
     if (!ctx.weather || ctx.weather.precipProb < 60) return [];
     const amount = precipWord(ctx.weather.precipMm);
@@ -245,6 +258,7 @@ const snowRule: Rule = {
   id: 'snow',
   kind: 'external',
   certainty: 'probable',
+  novelty: 0.5,
   produce(ctx) {
     const code = ctx.weather?.code;
     if (!ctx.weather || code === undefined || ![71, 73, 75, 77, 85, 86].includes(code)) return [];
@@ -263,6 +277,7 @@ const swingRule: Rule = {
   id: 'swing',
   kind: 'external',
   certainty: 'certain',
+  novelty: 0.6,
   produce(ctx) {
     const now = ctx.weather;
     const prev = ctx.prevWeather;
@@ -278,6 +293,7 @@ const airRule: Rule = {
   id: 'air',
   kind: 'external',
   certainty: 'probable',
+  novelty: 0.4,
   produce(ctx) {
     const aqi = ctx.weather?.aqi ?? null;
     if (aqi === null || aqi < 150) return [];
@@ -296,6 +312,7 @@ const termEndRule: Rule = {
   id: 'termEnd',
   kind: 'school',
   certainty: 'certain',
+  novelty: 0.6,
   produce(ctx) {
     if (ctx.term.phase === 'vacation') return [];
     const end = ctx.config.term.end;
@@ -333,6 +350,7 @@ const randomRule: Rule = {
   id: 'random',
   kind: 'external',
   certainty: 'random',
+  novelty: 0.3,
   produce(ctx) {
     if (!ctx.config.random.enabled) return [];
     // 昨天真出现过的不连着来：连着两天都是「快递到了」是最假的那种世界
@@ -344,6 +362,8 @@ const randomRule: Rule = {
       ...(item.place ? { place: item.place } : {}),
       ...(item.people ? { people: item.people } : {}),
       probability: item.p,
+      // 越少见的事越值得一提
+      novelty: Math.round((0.2 + item.p * 0.5) * 100) / 100,
     }));
   },
 };
@@ -372,6 +392,7 @@ export interface BuiltEvent {
   people?: string[];
   probability?: number;
   seed: string;
+  novelty: number;
 }
 
 /** 一天的密度上限：防爆，不是目标值 */
@@ -397,6 +418,7 @@ export function buildDayEvents(config: WorldConfig, ctx: RuleContext): BuiltEven
         ...(draft.people ? { people: draft.people } : {}),
         ...(draft.probability !== undefined ? { probability: draft.probability } : {}),
         seed: `${config.seedSalt}|${ctx.dateKey}|${rule.id}`,
+        novelty: draft.novelty ?? rule.novelty,
       });
     }
   }

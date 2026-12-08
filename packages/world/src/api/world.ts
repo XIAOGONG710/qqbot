@@ -9,6 +9,7 @@ import type {
   JournalRecord,
   Ms,
   Receipt,
+  SeenKind,
   Snapshot,
   WeatherObs,
   WorldConfig,
@@ -22,6 +23,8 @@ import type { BuiltEvent, RuleContext } from '../domain/rules.ts';
 import { buildSnapshot, WEATHER_STALE_MS } from '../domain/snapshot.ts';
 import type { Journal } from '../store/journal.ts';
 import type { WeatherSource } from '../intake/types.ts';
+import { DELIVERY_WINDOW_MS, selectCandidates } from './deliver.ts';
+import type { CandidateList } from './deliver.ts';
 
 /** 一次最多算几天，防止有人传个十年进来 */
 const MAX_DAYS = 14;
@@ -182,10 +185,27 @@ export class World {
   }
 
   /** 标已投递：重复标同一个 id 不会多长出一行 */
-  async markSeen(ids: string[], at?: Ms): Promise<void> {
+  async markSeen(ids: string[], atOrOpts?: Ms | { kind?: SeenKind; at?: Ms }): Promise<void> {
     if (ids.length === 0) return;
-    const t = at ?? lastTickOf(await this.journal.readAll()) ?? this.clock();
-    await this.journal.append({ type: 'seen', at: t, ids: [...new Set(ids)] });
+    const opts = typeof atOrOpts === 'number' ? { at: atOrOpts } : (atOrOpts ?? {});
+    const t = opts.at ?? lastTickOf(await this.journal.readAll()) ?? this.clock();
+    const record = { type: 'seen' as const, at: t, ids: [...new Set(ids)], kind: opts.kind ?? 'told' };
+    await this.journal.append(record);
+  }
+
+  /**
+   * 候选：时间窗里发生过、她此刻可能知道、还没说过的事，按值得说的程度排好。
+   * 只给候选，不替宿主决定说几条——今天说过几条也会一并报回去。
+   * 同一个账本、同一个 at，两次调用必须逐字节一致：这里不读墙钟。
+   */
+  async candidates(at?: Ms, opts: { windowMs?: number } = {}): Promise<CandidateList> {
+    const windowMs = opts.windowMs ?? DELIVERY_WINDOW_MS;
+    // 回执、观测、tick 都要覆盖到窗口之前，多读一天是为了 prevWeather
+    const probe = at ?? this.clock();
+    const records = await this.journal.readRange(probe - windowMs - 26 * 3600000);
+    const t = at ?? lastTickOf(records) ?? probe;
+    const events = this.compute(records, t - windowMs, t, t);
+    return selectCandidates({ events, records, at: t, config: this.config, windowMs });
   }
 
   /** 收回执：她说自己在哪、在做什么、睡没睡 */

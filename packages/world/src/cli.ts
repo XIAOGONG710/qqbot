@@ -1,6 +1,6 @@
 /**
  * 手动跑一遍世界：给个配置，打印此刻断面和今天已排好的事。
- * 用法：node src/cli.ts [--config 路径] [--json]
+ * 用法：node src/cli.ts [--config 路径] [--json] [--ask] [--digest] [--past N]
  */
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -75,6 +75,17 @@ async function main(): Promise<void> {
     return;
   }
   const pastDays = args.includes('--past') ? Number(args[args.indexOf('--past') + 1] ?? 1) : 0;
+  if (args.includes('--digest')) {
+    const list = await world.candidates();
+    console.log(
+      `候选（${list.items.length} 条；今天已说 ${list.toldToday} 条，压掉 ${list.suppressed} 条）`,
+    );
+    for (const c of list.items) {
+      console.log(`  ${c.salience.toFixed(2)}  ${hhmm(c.event.at, config.zone)}  ${c.event.text}`);
+    }
+    if (list.items.length === 0) console.log('  没有值得主动说的');
+    return;
+  }
   if (pastDays > 0) {
     const todayKey = localDateKey(Date.now(), config.zone);
     const from = startOfLocalKey(addDaysToKey(todayKey, -pastDays), config.zone);
