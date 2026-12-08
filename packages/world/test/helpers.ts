@@ -30,6 +30,8 @@ export function testWeather(overrides: Partial<WeatherObs> = {}): WeatherObs {
     code: 3,
     condition: '阴',
     precipProb: 20,
+    precipMm: 0,
+    windKph: 8,
     humidity: 62,
     aqi: 78,
     ...overrides,

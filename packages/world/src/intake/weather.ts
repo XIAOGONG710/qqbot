@@ -46,8 +46,10 @@ interface ForecastResponse {
     temperature_2m?: number;
     apparent_temperature?: number;
     relative_humidity_2m?: number;
+    precipitation?: number;
     precipitation_probability?: number;
     weather_code?: number;
+    wind_speed_10m?: number;
   };
 }
 
@@ -83,7 +85,7 @@ export function openMeteoSource(opts: OpenMeteoOptions): WeatherSource {
       const lat = String(opts.lat);
       const lon = String(opts.lon);
       const weather = await getJson<ForecastResponse>(
-        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation_probability,weather_code&timezone=UTC`,
+        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m&timezone=UTC`,
         timeoutMs,
       );
       const cur = weather?.current;
@@ -99,6 +101,8 @@ export function openMeteoSource(opts: OpenMeteoOptions): WeatherSource {
         code: typeof cur.weather_code === 'number' ? cur.weather_code : -1,
         condition: conditionOf(typeof cur.weather_code === 'number' ? cur.weather_code : -1),
         precipProb: typeof cur.precipitation_probability === 'number' ? cur.precipitation_probability : 0,
+        precipMm: typeof cur.precipitation === 'number' ? cur.precipitation : null,
+        windKph: typeof cur.wind_speed_10m === 'number' ? cur.wind_speed_10m : null,
         humidity: typeof cur.relative_humidity_2m === 'number' ? cur.relative_humidity_2m : 0,
         aqi: typeof air?.current?.european_aqi === 'number' ? air.current.european_aqi : null,
       };

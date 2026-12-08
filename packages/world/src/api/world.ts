@@ -192,12 +192,14 @@ export class World {
     for (let i = 0; i < days; i += 1) {
       const dateKey = addDaysToKey(startKey, i);
       const dayEnd = localTimeOn(dateKey, '23:59', zone);
+      const dayStart = startOfLocalKey(dateKey, zone);
       const ctx: RuleContext = {
         config: this.config,
         dateKey,
         weekday: weekdayOf(dateKey),
         sun: sunTimes(this.config.place.lat, this.config.place.lon, dateKey),
         weather: latestObservation(records, Math.min(at, dayEnd)),
+        prevWeather: latestObservation(records, dayStart - 1),
         term: termInfo(this.config, dateKey),
         holiday: holidayOn(this.config, dateKey),
       };

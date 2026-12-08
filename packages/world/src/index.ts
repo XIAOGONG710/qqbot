@@ -5,8 +5,11 @@
 export { World, HORIZON_MS } from './api/world.ts';
 export type { AdvanceResult, LogOptions, WorldOptions } from './api/world.ts';
 export { buildSnapshot, WEATHER_STALE_MS } from './domain/snapshot.ts';
-export { buildDayEvents, RULES } from './domain/rules.ts';
-export type { BuiltEvent, EventDraft, Rule, RuleContext } from './domain/rules.ts';
+export { ask, unknown, answerClock, answerWeather, answerCalendar, answerSun, answerTurn, answerRain } from './api/answers.ts';
+export type { Answer, AnswerKind, AnswerReason, AskWhat, AskOptions } from './api/answers.ts';
+export * from './domain/words.ts';
+export { buildDayEvents, RULES, flavorOf } from './domain/rules.ts';
+export type { BuiltEvent, EventDraft, Flavor, Rule, RuleContext } from './domain/rules.ts';
 export { sunTimes } from './domain/solar.ts';
 export { termInfo, holidayOn } from './domain/calendar.ts';
 export { dayPhaseOf } from './domain/dayphase.ts';

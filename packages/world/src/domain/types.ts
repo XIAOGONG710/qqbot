@@ -45,6 +45,10 @@ export interface WeatherObs {
   code: number;
   condition: string;
   precipProb: number;
+  /** 降水强度，毫米/小时；取不到就是 null，渲染器要能跳过 */
+  precipMm: number | null;
+  /** 风速，公里/小时；取不到就是 null */
+  windKph: number | null;
   humidity: number;
   aqi: number | null;
 }

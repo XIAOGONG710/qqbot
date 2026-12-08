@@ -5,6 +5,8 @@
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { World } from './api/world.ts';
+import { ask } from './api/answers.ts';
+import type { AskWhat } from './api/answers.ts';
 import { fileJournal } from './store/journal.ts';
 import { openMeteoSource } from './intake/weather.ts';
 import { localParts } from './domain/time.ts';
@@ -25,7 +27,10 @@ export const EXAMPLE_CONFIG: WorldConfig = {
     { name: '午饭', start: '12:00', end: '12:40', place: '食堂' },
     { name: '晚饭', start: '17:50', end: '18:30', place: '食堂' },
   ],
-  routines: [{ id: 'checkup', name: '每周查体', weekday: 3, at: '10:00', place: '校医院' }],
+  routines: [
+    { id: 'checkup', name: '每周查体', weekday: 3, at: '10:00', place: '校医院' },
+    { id: 'library', name: '图书馆闭馆', weekday: 6, at: '21:00', place: '图书馆' },
+  ],
   holidays: [],
   lightsOut: '23:00',
   random: { maxDrawsPerDay: 2, enabled: true },
@@ -40,6 +45,7 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const configAt = args.indexOf('--config');
   const json = args.includes('--json');
+  const wantsAnswers = args.includes('--ask');
   let config = EXAMPLE_CONFIG;
   if (configAt >= 0) {
     const path = args[configAt + 1];
@@ -58,6 +64,14 @@ async function main(): Promise<void> {
 
   if (json) {
     console.log(JSON.stringify({ snapshot: snap, events, advanced: advanced.advanced }, null, 2));
+    return;
+  }
+  if (wantsAnswers) {
+    const asks: AskWhat[] = ['clock', 'weather', 'calendar', 'sun', 'turn', 'rain'];
+    for (const what of asks) {
+      const a = ask(what, snap, config);
+      console.log(`  ${what}: ${a.ok ? a.text : `不知道（${a.reason}）`}${a.stale ? '（旧了）' : ''}`);
+    }
     return;
   }
   const sun = snap.sun

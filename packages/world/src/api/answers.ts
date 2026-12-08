@@ -1,0 +1,191 @@
+/**
+ * 答案的口径：世界被问到一件事时，返回什么形状、用什么词、带不带「截至什么时候」。
+ *
+ * 三条底线：一律带截至时间；取不到就说不知道；超过四十八小时的预测不猜。
+ * 这里不解析中文问句——把话翻成 ask('weather') 是宿主的事，世界只负责答得一致。
+ */
+import type { Ms, Snapshot, WorldConfig } from '../domain/types.ts';
+import { daysBetweenKeys } from '../domain/time.ts';
+import {
+  aqiWord,
+  chanceWord,
+  clockWord,
+  daylightWord,
+  durationWord,
+  humidityWord,
+  precipWord,
+  tempWord,
+  windWord,
+} from '../domain/words.ts';
+
+export type AnswerKind = 'fact' | 'state' | 'forecast' | 'unknown';
+
+/** 答不出来的三种原因：没数据 / 超出能答的范围 / 这件事世界本来就不记 */
+export type AnswerReason = 'unknown' | 'out-of-range' | 'not-in-world';
+
+export interface Answer {
+  ok: boolean;
+  kind: AnswerKind;
+  text: string;
+  /** 这一问对应的时刻 */
+  at: Ms;
+  /** 依据的观测时刻，没有就不给 */
+  asOf?: Ms;
+  /** 观测旧了 */
+  stale?: boolean;
+  /** 预测类的把握，0–1 */
+  confidence?: number;
+  reason?: AnswerReason;
+  hint?: string;
+}
+
+export type AskWhat = 'clock' | 'weather' | 'calendar' | 'sun' | 'turn' | 'rain';
+
+export interface AskOptions {
+  /** 往后看多少小时，只对 rain 有用 */
+  hoursAhead?: number;
+}
+
+/** 世界能答什么就这一张表；问别的直接说不在范围里 */
+export function ask(what: AskWhat, snap: Snapshot, config: WorldConfig, opts: AskOptions = {}): Answer {
+  switch (what) {
+    case 'clock':
+      return answerClock(snap);
+    case 'weather':
+      return answerWeather(snap);
+    case 'calendar':
+      return answerCalendar(snap, config);
+    case 'sun':
+      return answerSun(snap);
+    case 'turn':
+      return answerTurn(snap);
+    case 'rain':
+      return answerRain(snap, opts.hoursAhead ?? 6);
+    default:
+      return unknown('not-in-world', '这件事世界不记');
+  }
+}
+
+export function unknown(reason: AnswerReason, hint?: string): Answer {
+  return {
+    ok: false,
+    kind: 'unknown',
+    text: '不知道',
+    at: Date.now(),
+    reason,
+    ...(hint ? { hint } : {}),
+  };
+}
+
+export function answerClock(snap: Snapshot): Answer {
+  return {
+    ok: true,
+    kind: 'fact',
+    text: `${clockWord(snap.at, snap.zone)}，${snap.dayPhaseName}`,
+    at: snap.at,
+  };
+}
+
+export function answerWeather(snap: Snapshot): Answer {
+  const w = snap.weather;
+  if (!w) {
+    return { ...unknown('unknown', '天气还没取到'), at: snap.at };
+  }
+  const feels = w.feelsC ?? w.tempC;
+  let text = `外面 ${Math.round(w.tempC)} 度`;
+  if (w.feelsC !== null && Math.abs(w.feelsC - w.tempC) >= 2) {
+    text += `，体感 ${Math.round(w.feelsC)} 度`;
+  }
+  text += `，${tempWord(feels)}`;
+  if (!w.condition.includes('雨') && !w.condition.includes('雪')) text += `，${w.condition}`;
+
+  const amount = precipWord(w.precipMm);
+  if (amount) {
+    text += `，下着${amount}`;
+  } else if (w.precipProb >= 40) {
+    text += `，${chanceWord(w.precipProb / 100)}会下雨`;
+  }
+  const wind = windWord(w.windKph);
+  if (wind) text += `，${wind}`;
+  const air = aqiWord(w.aqi);
+  if (air) text += `，${air}`;
+  const humid = humidityWord(w.humidity);
+  if (humid) text += `，${humid}`;
+
+  const asOf = w.observedAt;
+  text += `（${clockWord(asOf, snap.zone)} 的数据${w.stale ? '，已经旧了' : ''}）`;
+  return { ok: true, kind: 'state', text, at: snap.at, asOf, stale: w.stale };
+}
+
+export function answerCalendar(snap: Snapshot, config: WorldConfig): Answer {
+  let text = `${snap.localDate} ${snap.weekdayName}`;
+  if (snap.holiday) text += `，${snap.holiday}`;
+  text += `，${snap.termPhaseName}`;
+  if (snap.weekOfTerm !== null) text += `第 ${snap.weekOfTerm} 周`;
+
+  if (snap.termPhase === 'vacation') {
+    const days = daysBetweenKeys(snap.localDate, config.term.start);
+    if (days > 0) text += `，离开学还有 ${days} 天`;
+  } else {
+    const days = daysBetweenKeys(snap.localDate, config.term.end);
+    if (days > 0) text += `，离放假还有 ${days} 天`;
+  }
+  return { ok: true, kind: 'fact', text, at: snap.at };
+}
+
+export function answerSun(snap: Snapshot): Answer {
+  const sun = snap.sun;
+  if (!sun) {
+    return { ...unknown('unknown', '这个纬度这个季节算不出日照'), at: snap.at };
+  }
+  const rise = clockWord(sun.sunrise, snap.zone);
+  const set = clockWord(sun.sunset, snap.zone);
+  const day = daylightWord(sun.daylightMinutes);
+  const head = sun.isDay ? '天还亮着' : '天黑了';
+  return {
+    ok: true,
+    kind: 'fact',
+    text: `${head}，日出 ${rise}，日落 ${set}，白天 ${day}`,
+    at: snap.at,
+    asOf: snap.at,
+  };
+}
+
+export function answerTurn(snap: Snapshot): Answer {
+  const next = snap.nextTurn;
+  if (!next) {
+    return { ok: true, kind: 'fact', text: '今天没有下一件定死的事了', at: snap.at };
+  }
+  return {
+    ok: true,
+    kind: 'fact',
+    text: `接下来是${next.label}，${clockWord(next.at, snap.zone)}，还有 ${durationWord(next.at - snap.at)}`,
+    at: snap.at,
+  };
+}
+
+export function answerRain(snap: Snapshot, hoursAhead: number): Answer {
+  if (hoursAhead > 48) {
+    return { ...unknown('out-of-range', '超过两天的事世界不猜'), at: snap.at };
+  }
+  const w = snap.weather;
+  if (!w) {
+    return { ...unknown('unknown', '现在取不到天气'), at: snap.at };
+  }
+  const p = w.precipProb / 100;
+  const when = hoursAhead <= 1 ? '这一小时' : hoursAhead <= 6 ? '接下来半天' : '后面两天';
+  const tone = p >= 0.6 ? '很可能下雨' : p >= 0.3 ? '有可能下雨' : '基本不下雨';
+  const amount = precipWord(w.precipMm);
+  let text = `${when}${tone}，${chanceWord(p)}`;
+  if (amount) text += `，${amount}`;
+  text += `（${clockWord(w.observedAt, snap.zone)} 的数据${w.stale ? '，已经旧了' : ''}）`;
+  return {
+    ok: true,
+    kind: 'forecast',
+    text,
+    at: snap.at,
+    asOf: w.observedAt,
+    stale: w.stale,
+    confidence: p,
+  };
+}
