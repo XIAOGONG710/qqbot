@@ -5,7 +5,8 @@
  * 这里不解析中文问句——把话翻成 ask('weather') 是宿主的事，世界只负责答得一致。
  */
 import type { Ms, Snapshot, WorldConfig } from '../domain/types.ts';
-import { daysBetweenKeys } from '../domain/time.ts';
+import type { PastRecap } from './world.ts';
+import { daysBetweenKeys, localDateKey } from '../domain/time.ts';
 import {
   aqiWord,
   chanceWord,
@@ -187,5 +188,47 @@ export function answerRain(snap: Snapshot, hoursAhead: number): Answer {
     asOf: w.observedAt,
     stale: w.stale,
     confidence: p,
+  };
+}
+
+/** 过去一段时间发生的事：她问「昨天几点下的雨」「昨天都发生了什么」，答的就是这个 */
+export function answerPast(recap: PastRecap, config: WorldConfig): Answer {
+  const zone = config.zone;
+  const fromKey = localDateKey(recap.from, zone);
+  const toKey = localDateKey(recap.to, zone);
+  const label = recap.days === 1 ? `这天（${fromKey}）` : `这两天（${fromKey} 到 ${toKey}）`;
+  const happened = recap.events.filter(
+    (e) => e.status === 'fired' || e.status === 'seen' || e.status === 'unobserved',
+  );
+  const pieces: string[] = [];
+  if (happened.length === 0) {
+    pieces.push(`${label}没排过事`);
+  } else {
+    const showed = happened.slice(0, 8).map((e) => {
+    const when = `${clockWord(e.at, zone)} ${e.text}`;
+    return recap.days > 1 ? `${localDateKey(e.at, zone).slice(5)} ${when}` : when;
+  });
+    pieces.push(`${label}一共 ${happened.length} 件事：${showed.join('；')}`);
+    if (happened.length > showed.length) pieces.push(`还有 ${happened.length - showed.length} 件`);
+  }
+
+  const weather: string[] = [];
+  if (recap.tempMinC !== null && recap.tempMaxC !== null) {
+    const lo = Math.round(recap.tempMinC);
+    const hi = Math.round(recap.tempMaxC);
+    weather.push(lo === hi ? `${hi} 度` : `${lo} 到 ${hi} 度`);
+  }
+  if (recap.precipSumMm === null) {
+    weather.push(weather.length === 0 ? '没记到' : '降水没记到');
+  } else if (recap.precipSumMm > 0) weather.push(`下过 ${recap.precipSumMm} 毫米雨`);
+  else weather.push('没下雨');
+  pieces.push(`天气${weather.join('，')}`);
+
+  return {
+    ok: true,
+    kind: 'fact',
+    text: pieces.join('；'),
+    at: recap.to,
+    asOf: recap.to,
   };
 }

@@ -5,11 +5,11 @@
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { World } from './api/world.ts';
-import { ask } from './api/answers.ts';
+import { ask, answerPast } from './api/answers.ts';
 import type { AskWhat } from './api/answers.ts';
 import { fileJournal } from './store/journal.ts';
 import { openMeteoSource } from './intake/weather.ts';
-import { localParts } from './domain/time.ts';
+import { addDaysToKey, localDateKey, localParts, startOfLocalKey } from './domain/time.ts';
 import type { WorldConfig } from './domain/types.ts';
 import { WEEKDAY_NAMES } from './domain/types.ts';
 
@@ -72,6 +72,15 @@ async function main(): Promise<void> {
       const a = ask(what, snap, config);
       console.log(`  ${what}: ${a.ok ? a.text : `不知道（${a.reason}）`}${a.stale ? '（旧了）' : ''}`);
     }
+    return;
+  }
+  const pastDays = args.includes('--past') ? Number(args[args.indexOf('--past') + 1] ?? 1) : 0;
+  if (pastDays > 0) {
+    const todayKey = localDateKey(Date.now(), config.zone);
+    const from = startOfLocalKey(addDaysToKey(todayKey, -pastDays), config.zone);
+    const to = startOfLocalKey(todayKey, config.zone) - 1;
+    const recap = await world.past(from, to);
+    console.log(answerPast(recap, config).text);
     return;
   }
   const sun = snap.sun

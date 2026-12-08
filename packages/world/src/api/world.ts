@@ -59,6 +59,20 @@ export interface LogOptions {
   status?: EventStatus[];
 }
 
+/** 过去一段时间的账：发生过什么、天气什么样 */
+export interface PastRecap {
+  from: Ms;
+  to: Ms;
+  /** 跨了几天（含头含尾） */
+  days: number;
+  events: WorldEvent[];
+  tempMinC: number | null;
+  tempMaxC: number | null;
+  /** 这段时间里观测到的降水合计（毫米）；一次都没观测到降水就是 null */
+  precipSumMm: number | null;
+  observedCount: number;
+}
+
 export class World {
   readonly config: WorldConfig;
   private readonly journal: Journal;
@@ -127,8 +141,36 @@ export class World {
     return this.compute(records, from, to, t);
   }
 
-  /** 按条件翻账，默认看今天到现在 */
-  async log(opts: LogOptions = {}): Promise<WorldEvent[]> {
+  /**
+   * 过去一段时间的账：发生过什么、天气什么样。
+   * 跟 window 的区别是它按「已经过去了」来算状态，拿来回答「昨天几点下的雨」。
+   */
+  async past(from: Ms, to: Ms): Promise<PastRecap> {
+    const records = await this.journal.readAll();
+    const zone = this.config.zone;
+    const events = this.compute(records, from, to, to);
+    const obs: WeatherObs[] = [];
+    for (const r of records) {
+      if (r.type !== 'observation' || !r.weather) continue;
+      if (r.at < from || r.at > to) continue;
+      obs.push(r.weather);
+    }
+    const temps = obs.map((o) => o.tempC);
+    const precip = obs.map((o) => o.precipMm).filter((v): v is number => typeof v === 'number');
+    return {
+      from,
+      to,
+      days: daysBetweenKeys(localDateKey(from, zone), localDateKey(to, zone)) + 1,
+      events,
+      tempMinC: temps.length > 0 ? Math.min(...temps) : null,
+      tempMaxC: temps.length > 0 ? Math.max(...temps) : null,
+      precipSumMm:
+        precip.length > 0 ? Math.round(precip.reduce((a, b) => a + b, 0) * 10) / 10 : null,
+      observedCount: obs.length,
+    };
+  }
+
+  /** 按条件翻账，默认看今天到现在 */  async log(opts: LogOptions = {}): Promise<WorldEvent[]> {
     const records = await this.journal.readAll();
     const t = lastTickOf(records) ?? this.clock();
     const from = opts.from ?? startOfLocalKey(localDateKey(t, this.config.zone), this.config.zone);
