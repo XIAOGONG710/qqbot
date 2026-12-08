@@ -57,6 +57,23 @@ export interface WeatherObs {
   windKph: number | null;
   humidity: number;
   aqi: number | null;
+  /**
+   * 这一天的大致走势，由取数时的逐小时预报折成几个数（不是原始二十四条，
+   * 原始数据太胖，写进账本会把账本撑爆）。取不到就是 undefined，渲染器要说不知道。
+   */
+  day?: DayWeather;
+}
+
+/** 今天这二十四小时的折子：不写「每小时的细节」，只写能说出人话的那几个数 */
+export interface DayWeather {
+  tempMinC: number | null;
+  tempMaxC: number | null;
+  feelsMinC: number | null;
+  feelsMaxC: number | null;
+  /** 今天下了多少毫米 */
+  precipMm: number | null;
+  /** 有降水的小时数 */
+  precipHours: number | null;
 }
 
 export interface TimetableEntry {

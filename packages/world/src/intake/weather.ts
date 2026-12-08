@@ -2,7 +2,7 @@
  * Open-Meteo 取数：一次拿天气实况，一次拿空气指数，任一失败就那一项 null。
  * 不设 API key，不重试，网络问题在下一次 advance 自然补上。
  */
-import type { Ms, WeatherObs } from '../domain/types.ts';
+import type { DayWeather, Ms, WeatherObs } from '../domain/types.ts';
 import type { WeatherSource } from './types.ts';
 
 const CONDITION_BY_CODE: Record<number, string> = {
@@ -51,6 +51,30 @@ interface ForecastResponse {
     weather_code?: number;
     wind_speed_10m?: number;
   };
+  /** 逐小时预报，只用来折出「今天大概什么样」，不原样存 */
+  hourly?: {
+    temperature_2m?: Array<number | null>;
+    apparent_temperature?: Array<number | null>;
+    precipitation?: Array<number | null>;
+  };
+}
+
+/** 把逐小时预报折成几个数：最高最低、体感最高最低、下了多少雨、下几个小时 */
+export function summarizeDay(hourly: ForecastResponse['hourly']): DayWeather | undefined {
+  if (!hourly?.temperature_2m?.length) return undefined;
+  const nums = (xs: Array<number | null> | undefined) => (xs ?? []).filter((x): x is number => typeof x === 'number');
+  const temps = nums(hourly.temperature_2m);
+  if (temps.length === 0) return undefined;
+  const feels = nums(hourly.apparent_temperature);
+  const rain = nums(hourly.precipitation);
+  return {
+    tempMinC: Math.min(...temps),
+    tempMaxC: Math.max(...temps),
+    feelsMinC: feels.length ? Math.min(...feels) : null,
+    feelsMaxC: feels.length ? Math.max(...feels) : null,
+    precipMm: rain.length ? Math.round(rain.reduce((a, b) => a + b, 0) * 10) / 10 : null,
+    precipHours: rain.length ? rain.filter((x) => x > 0.1).length : null,
+  };
 }
 
 interface AirResponse {
@@ -60,6 +84,8 @@ interface AirResponse {
 export interface OpenMeteoOptions {
   lat: number;
   lon: number;
+  /** 逐小时预报按哪个时区折算「今天」，默认济南 */
+  zone?: string;
   timeoutMs?: number;
 }
 
@@ -79,13 +105,16 @@ async function getJson<T>(url: string, timeoutMs: number): Promise<T | null> {
 
 export function openMeteoSource(opts: OpenMeteoOptions): WeatherSource {
   const timeoutMs = opts.timeoutMs ?? 5000;
+  const zone = opts.zone ?? 'Asia/Shanghai';
   return {
     name: 'open-meteo',
     async fetch(at: Ms): Promise<WeatherObs | null> {
       const lat = String(opts.lat);
       const lon = String(opts.lon);
       const weather = await getJson<ForecastResponse>(
-        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m&timezone=UTC`,
+        `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+          `&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m` +
+          `&hourly=temperature_2m,apparent_temperature,precipitation&forecast_days=1&timezone=${encodeURIComponent(zone)}`,
         timeoutMs,
       );
       const cur = weather?.current;
@@ -94,6 +123,7 @@ export function openMeteoSource(opts: OpenMeteoOptions): WeatherSource {
         `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}&current=european_aqi&timezone=UTC`,
         timeoutMs,
       );
+      const day = summarizeDay(weather?.hourly);
       return {
         observedAt: at,
         tempC: cur.temperature_2m,
@@ -105,6 +135,7 @@ export function openMeteoSource(opts: OpenMeteoOptions): WeatherSource {
         windKph: typeof cur.wind_speed_10m === 'number' ? cur.wind_speed_10m : null,
         humidity: typeof cur.relative_humidity_2m === 'number' ? cur.relative_humidity_2m : 0,
         aqi: typeof air?.current?.european_aqi === 'number' ? air.current.european_aqi : null,
+        ...(day ? { day } : {}),
       };
     },
   };

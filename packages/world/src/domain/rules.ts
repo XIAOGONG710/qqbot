@@ -301,6 +301,34 @@ const snowRule: Rule = {
   },
 };
 
+const standRule: Rule = {
+  id: 'stand',
+  kind: 'external',
+  certainty: 'certain',
+  novelty: 0.6,
+  produce(ctx) {
+    const day = ctx.weather?.day;
+    if (!day) return [];
+    const out: EventDraft[] = [];
+    const endsAt = localTimeOn(ctx.dateKey, '23:59', ctx.config.zone);
+    // 「一整天没上过零度」这种持续状态，原来根本不算事件——它没有「发生」的那一刻，
+    // 却正是她一天里最实在的感受。放在晚上八点说，用它自己的结尾收口。
+    if (day.feelsMaxC !== null && day.feelsMaxC <= 0) {
+      out.push({ at: localTimeOn(ctx.dateKey, '20:00', ctx.config.zone), until: endsAt, text: '今天一整天都没上过零度' });
+    } else if (day.feelsMinC !== null && day.feelsMinC >= 29) {
+      out.push({ at: localTimeOn(ctx.dateKey, '20:00', ctx.config.zone), until: endsAt, text: '今天一整天都没凉下来过' });
+    }
+    if (day.precipHours !== null && day.precipHours >= 6) {
+      out.push({
+        at: localTimeOn(ctx.dateKey, '21:00', ctx.config.zone),
+        until: endsAt,
+        text: `断断续续下了 ${day.precipHours} 个小时`,
+      });
+    }
+    return out;
+  },
+};
+
 const swingRule: Rule = {
   id: 'swing',
   kind: 'external',
@@ -407,6 +435,7 @@ export const RULES: Rule[] = [
   rainRule,
   snowRule,
   swingRule,
+  standRule,
   airRule,
   termEndRule,
   randomRule,
@@ -422,6 +451,10 @@ export interface BuiltEvent {
   place?: string;
   people?: string[];
   probability?: number;
+  /** 只对状态类事件有意义：这件事从哪一刻开始（比如「图书馆开着」从开门起） */
+  start?: Ms;
+  /** 状态类事件的收口：到这一刻就结束了（比如开门到关门、持续到当天结束） */
+  until?: Ms;
   seed: string;
   novelty: number;
 }

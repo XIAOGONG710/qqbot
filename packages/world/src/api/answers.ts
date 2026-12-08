@@ -40,7 +40,7 @@ export interface Answer {
   hint?: string;
 }
 
-export type AskWhat = 'clock' | 'weather' | 'calendar' | 'sun' | 'turn' | 'rain' | 'open';
+export type AskWhat = 'clock' | 'weather' | 'calendar' | 'sun' | 'turn' | 'rain' | 'open' | 'day';
 
 export interface AskOptions {
   /** 往后看多少小时，只对 rain 有用 */
@@ -64,6 +64,8 @@ export function ask(what: AskWhat, snap: Snapshot, config: WorldConfig, opts: As
       return answerRain(snap, opts.hoursAhead ?? 6);
     case 'open':
       return answerOpen(snap);
+    case 'day':
+      return answerDay(snap);
     default:
       return unknown('not-in-world', '这件事世界不记');
   }
@@ -165,6 +167,29 @@ export function answerOpen(snap: Snapshot): Answer {
     text: `开着：${snap.openVenues.join('、')}`,
     at: snap.at,
   };
+}
+
+/** 今天一整天大概什么样。没有逐小时折子就照实说不知道，不拿当前那一刻冒充一整天 */
+export function answerDay(snap: Snapshot): Answer {
+  const day = snap.weather?.day;
+  if (!day) {
+    return { ...unknown('unknown', '今天一整天的走势世界还没拿到'), at: snap.at };
+  }
+  const bits: string[] = [];
+  if (day.tempMinC !== null && day.tempMaxC !== null && day.tempMinC === day.tempMaxC) {
+    bits.push(`${Math.round(day.tempMinC)} 度上下没怎么动`);
+  } else if (day.tempMinC !== null && day.tempMaxC !== null) {
+    bits.push(`${Math.round(day.tempMinC)} 到 ${Math.round(day.tempMaxC)} 度`);
+  }
+  if (day.feelsMaxC !== null && day.feelsMaxC <= 0) bits.push('体感一整天都在零度以下');
+  else if (day.feelsMinC !== null && day.feelsMinC >= 29) bits.push('体感一整天都没凉下来');
+  if (day.precipHours !== null && day.precipHours > 0) {
+    bits.push(`断断续续下了 ${day.precipHours} 个小时`);
+  }
+  if (bits.length === 0) {
+    return { ok: true, kind: 'state', text: '今天没什么特别的', at: snap.at };
+  }
+  return { ok: true, kind: 'state', text: `今天${bits.join('，')}`, at: snap.at };
 }
 
 export function answerTurn(snap: Snapshot): Answer {
