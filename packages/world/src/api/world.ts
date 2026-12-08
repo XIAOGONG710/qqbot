@@ -1,0 +1,275 @@
+/**
+ * 世界模块的对外入口。只做两件事：推进（记观测）和查询（给断面与事件）。
+ * 它不主动说话，也不认识别人；谁要用谁拉。
+ */
+import type {
+  EventKind,
+  EventStatus,
+  Health,
+  JournalRecord,
+  Ms,
+  Receipt,
+  Snapshot,
+  WeatherObs,
+  WorldConfig,
+  WorldEvent,
+} from '../domain/types.ts';
+import { addDaysToKey, daysBetweenKeys, localDateKey, localTimeOn, startOfLocalKey } from '../domain/time.ts';
+import { termInfo, holidayOn } from '../domain/calendar.ts';
+import { sunTimes } from '../domain/solar.ts';
+import { buildDayEvents } from '../domain/rules.ts';
+import type { BuiltEvent, RuleContext } from '../domain/rules.ts';
+import { buildSnapshot, WEATHER_STALE_MS } from '../domain/snapshot.ts';
+import type { Journal } from '../store/journal.ts';
+import type { WeatherSource } from '../intake/types.ts';
+
+/** 一次最多算几天，防止有人传个十年进来 */
+const MAX_DAYS = 14;
+/** 预测窗口：默认往后看六小时 */
+export const HORIZON_MS = 6 * 3600000;
+/** 回执和事件差这么多时间以内，才认为是在说同一件事 */
+const VETO_WINDOW_MS = 20 * 60000;
+/** 身体类事件不受地点回执校正（胳膊酸在哪都会酸） */
+const PLACE_FREE_KINDS: EventKind[] = ['body'];
+/** 睡了也就不可能在做这些事 */
+const ASLEEP_KEEPS_PLACES = ['宿舍', '家'];
+
+export interface WorldOptions {
+  config: WorldConfig;
+  journal: Journal;
+  /** 取不到数就给 null，世界会照实说不知道 */
+  weather?: WeatherSource | null;
+  /** 时钟，测试里换成固定的 */
+  clock?: () => Ms;
+}
+
+export interface AdvanceResult {
+  at: Ms;
+  /** 真的推进了才为 true；同一时刻再推一次什么都不变 */
+  advanced: boolean;
+  observation: boolean;
+  /** 往后六小时里已经排好的事 */
+  predicted: WorldEvent[];
+}
+
+export interface LogOptions {
+  from?: Ms;
+  to?: Ms;
+  kinds?: EventKind[];
+  status?: EventStatus[];
+}
+
+export class World {
+  readonly config: WorldConfig;
+  private readonly journal: Journal;
+  private readonly weather: WeatherSource | null;
+  private readonly clock: () => Ms;
+
+  constructor(opts: WorldOptions) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: opts.config.zone });
+    } catch {
+      throw new Error(`时区不认识：${opts.config.zone}`);
+    }
+    this.config = opts.config;
+    this.journal = opts.journal;
+    this.weather = opts.weather ?? null;
+    this.clock = opts.clock ?? Date.now;
+  }
+
+  /** 推进到某个时刻：取一次观测，记一笔账。重复推进同一时刻不会有任何变化。 */
+  async advance(at?: Ms): Promise<AdvanceResult> {
+    const now = at ?? this.clock();
+    const records = await this.journal.readAll();
+    const prev = lastTickOf(records);
+    if (prev !== null && now <= prev) {
+      return { at: prev, advanced: false, observation: false, predicted: [] };
+    }
+    let observation = false;
+    if (this.weather) {
+      const obs = await this.weather.fetch(now);
+      await this.journal.append({ type: 'observation', at: now, source: this.weather.name, weather: obs });
+      observation = obs !== null;
+    }
+    await this.journal.append({ type: 'tick', at: now });
+    const after = await this.journal.readAll();
+    return {
+      at: now,
+      advanced: true,
+      observation,
+      predicted: this.compute(after, now, now + HORIZON_MS, now),
+    };
+  }
+
+  /** 此刻的断面 */
+  async now(at?: Ms): Promise<Snapshot> {
+    const records = await this.journal.readAll();
+    const t = at ?? lastTickOf(records) ?? this.clock();
+    const dateKey = localDateKey(t, this.config.zone);
+    const dayStart = startOfLocalKey(dateKey, this.config.zone);
+    const todayEvents = this.compute(records, dayStart, t, t).filter(
+      (e) => e.status === 'fired' || e.status === 'seen',
+    );
+    return buildSnapshot({
+      config: this.config,
+      at: t,
+      sun: sunTimes(this.config.place.lat, this.config.place.lon, dateKey),
+      weather: latestObservation(records, t),
+      receipt: latestReceipt(records, t),
+      eventsToday: todayEvents.length,
+    });
+  }
+
+  /** 时间窗里的事件 */
+  async window(from: Ms, to: Ms, at?: Ms): Promise<WorldEvent[]> {
+    const records = await this.journal.readAll();
+    const t = at ?? lastTickOf(records) ?? this.clock();
+    return this.compute(records, from, to, t);
+  }
+
+  /** 按条件翻账，默认看今天到现在 */
+  async log(opts: LogOptions = {}): Promise<WorldEvent[]> {
+    const records = await this.journal.readAll();
+    const t = lastTickOf(records) ?? this.clock();
+    const from = opts.from ?? startOfLocalKey(localDateKey(t, this.config.zone), this.config.zone);
+    const to = opts.to ?? t;
+    let events = this.compute(records, from, to, t);
+    if (opts.kinds) events = events.filter((e) => opts.kinds?.includes(e.kind));
+    if (opts.status) events = events.filter((e) => opts.status?.includes(e.status));
+    return events;
+  }
+
+  /** 标已投递：重复标同一个 id 不会多长出一行 */
+  async markSeen(ids: string[], at?: Ms): Promise<void> {
+    if (ids.length === 0) return;
+    const t = at ?? lastTickOf(await this.journal.readAll()) ?? this.clock();
+    await this.journal.append({ type: 'seen', at: t, ids: [...new Set(ids)] });
+  }
+
+  /** 收回执：她说自己在哪、在做什么、睡没睡 */
+  async observe(receipt: Receipt): Promise<void> {
+    await this.journal.append({ type: 'receipt', at: receipt.at, receipt });
+  }
+
+  /**
+   * 重放：只拿账本重算一遍，不看时钟。
+   * 同一个账本、同一个窗口，两次重放必须逐字节一致——这是世界的验收线。
+   */
+  async replay(from: Ms, to: Ms, at?: Ms): Promise<WorldEvent[]> {
+    const records = await this.journal.readAll();
+    const t = at ?? lastTickOf(records) ?? this.clock();
+    return this.compute(records, from, to, t);
+  }
+
+  async health(at?: Ms): Promise<Health> {
+    const records = await this.journal.readAll();
+    const t = at ?? lastTickOf(records) ?? this.clock();
+    const lastObs = latestObservation(records, t);
+    const dateKey = localDateKey(t, this.config.zone);
+    return {
+      lastTick: lastTickOf(records),
+      sources: [
+        {
+          name: this.weather?.name ?? 'none',
+          lastAt: lastObs?.observedAt ?? null,
+          stale: lastObs === null || t - lastObs.observedAt > WEATHER_STALE_MS,
+        },
+      ],
+      events: this.compute(records, startOfLocalKey(dateKey, this.config.zone), t, t).length,
+    };
+  }
+
+  /** 纯计算：账本 + 窗口 → 事件列表。没有副作用，查询和重放走同一条路。 */
+  private compute(records: JournalRecord[], from: Ms, to: Ms, at: Ms): WorldEvent[] {
+    const zone = this.config.zone;
+    const startKey = localDateKey(from, zone);
+    const endKey = localDateKey(to, zone);
+    const days = daysBetweenKeys(startKey, endKey) + 1;
+    if (days > MAX_DAYS) throw new Error(`一次最多算 ${MAX_DAYS} 天，收到 ${days} 天`);
+    const seen = seenIdsOf(records);
+    const receipts = receiptsOf(records);
+    const out: WorldEvent[] = [];
+    for (let i = 0; i < days; i += 1) {
+      const dateKey = addDaysToKey(startKey, i);
+      const dayEnd = localTimeOn(dateKey, '23:59', zone);
+      const ctx: RuleContext = {
+        config: this.config,
+        dateKey,
+        weekday: weekdayOf(dateKey),
+        sun: sunTimes(this.config.place.lat, this.config.place.lon, dateKey),
+        weather: latestObservation(records, Math.min(at, dayEnd)),
+        term: termInfo(this.config, dateKey),
+        holiday: holidayOn(this.config, dateKey),
+      };
+      for (const built of buildDayEvents(this.config, ctx)) {
+        if (built.at < from || built.at > to) continue;
+        out.push({ ...built, status: statusOf(built, at, seen, receipts) });
+      }
+    }
+    return out;
+  }
+}
+
+function weekdayOf(dateKey: string): number {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  return new Date(Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1)).getUTCDay();
+}
+
+function lastTickOf(records: JournalRecord[]): Ms | null {
+  let last: Ms | null = null;
+  for (const r of records) {
+    if (r.type === 'tick' && (last === null || r.at > last)) last = r.at;
+  }
+  return last;
+}
+
+function latestObservation(records: JournalRecord[], at: Ms): WeatherObs | null {
+  let best: WeatherObs | null = null;
+  for (const r of records) {
+    if (r.type !== 'observation' || r.at > at || !r.weather) continue;
+    if (!best || r.weather.observedAt >= best.observedAt) best = r.weather;
+  }
+  return best;
+}
+
+function latestReceipt(records: JournalRecord[], at: Ms): Receipt | null {
+  let best: Receipt | null = null;
+  for (const r of records) {
+    if (r.type !== 'receipt' || r.at > at) continue;
+    if (!best || r.receipt.at >= best.at) best = r.receipt;
+  }
+  return best;
+}
+
+function receiptsOf(records: JournalRecord[]): Receipt[] {
+  return records.filter((r) => r.type === 'receipt').map((r) => r.receipt);
+}
+
+function seenIdsOf(records: JournalRecord[]): Set<string> {
+  const ids = new Set<string>();
+  for (const r of records) {
+    if (r.type === 'seen') for (const id of r.ids) ids.add(id);
+  }
+  return ids;
+}
+
+function statusOf(
+  event: BuiltEvent,
+  at: Ms,
+  seen: Set<string>,
+  receipts: Receipt[],
+): EventStatus {
+  const near = receipts.filter((r) => Math.abs(r.at - event.at) <= VETO_WINDOW_MS);
+  const placeFree = PLACE_FREE_KINDS.includes(event.kind);
+  const asleepNear = near.some((r) => r.asleep === true);
+  const asleepButHome = asleepNear && event.place !== undefined && ASLEEP_KEEPS_PLACES.includes(event.place);
+  // 睡着的时候不可能在外面做外面的事
+  if (!placeFree && asleepNear && !asleepButHome) return 'vetoed';
+  const placeMismatch = near.some(
+    (r) => r.place !== undefined && event.place !== undefined && r.place !== event.place,
+  );
+  if (!placeFree && placeMismatch) return 'vetoed';
+  if (seen.has(event.id)) return 'seen';
+  if (asleepButHome) return 'unobserved';
+  return event.at <= at ? 'fired' : 'predicted';
+}

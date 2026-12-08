@@ -1,0 +1,156 @@
+/** 世界模块的形状定义。domain 层只认这些类型，不碰 IO。 */
+
+export type Ms = number;
+
+export const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+export type DayPhase = 'lateNight' | 'dawn' | 'morning' | 'noon' | 'afternoon' | 'evening' | 'night';
+
+export const DAY_PHASE_NAMES: Record<DayPhase, string> = {
+  lateNight: '凌晨',
+  dawn: '清晨',
+  morning: '上午',
+  noon: '中午',
+  afternoon: '下午',
+  evening: '黄昏',
+  night: '夜里',
+};
+
+export type TermPhase = 'preTerm' | 'term' | 'exam' | 'vacation';
+
+export const TERM_PHASE_NAMES: Record<TermPhase, string> = {
+  preTerm: '还没开学',
+  term: '学期中',
+  exam: '考试周',
+  vacation: '假期',
+};
+
+export type EventKind = 'school' | 'meal' | 'routine' | 'external' | 'body';
+
+/** 确定性分三级：到点必发生 / 带概率 / 纯随机（都由种子定，可复现） */
+export type Certainty = 'certain' | 'probable' | 'random';
+
+export type EventStatus = 'predicted' | 'fired' | 'seen' | 'vetoed' | 'unobserved';
+
+export interface SunTimes {
+  sunrise: Ms;
+  sunset: Ms;
+}
+
+export interface WeatherObs {
+  observedAt: Ms;
+  tempC: number;
+  feelsC: number | null;
+  /** WMO weather code，原样保留，条件文案由 condition 给 */
+  code: number;
+  condition: string;
+  precipProb: number;
+  humidity: number;
+  aqi: number | null;
+}
+
+export interface TimetableEntry {
+  weekday: number;
+  /** 本地时刻 HH:MM */
+  start: string;
+  end: string;
+  name: string;
+  place?: string;
+}
+
+export interface MealWindow {
+  name: string;
+  start: string;
+  end: string;
+  place?: string;
+}
+
+export interface Routine {
+  id: string;
+  name: string;
+  /** 不给就是每天 */
+  weekday?: number;
+  at: string;
+  place?: string;
+}
+
+export interface Holiday {
+  /** 本地日期 YYYY-MM-DD */
+  date: string;
+  name: string;
+}
+
+export interface WorldConfig {
+  zone: string;
+  /** 事件种子的盐，换掉等于换一个世界 */
+  seedSalt: string;
+  place: { name: string; label: string; lat: number; lon: number };
+  term: { start: string; end: string; examStart?: string; examEnd?: string };
+  timetable: TimetableEntry[];
+  meals: MealWindow[];
+  routines: Routine[];
+  holidays: Holiday[];
+  lightsOut?: string;
+  random: { maxDrawsPerDay: number; enabled: boolean };
+}
+
+export interface WorldEvent {
+  /** 稳定 id：同一世界、同一天、同一条规则、同一时刻，重放必须一致 */
+  id: string;
+  at: Ms;
+  kind: EventKind;
+  certainty: Certainty;
+  rule: string;
+  text: string;
+  place?: string;
+  people?: string[];
+  probability?: number;
+  status: EventStatus;
+  seed: string;
+}
+
+export interface Snapshot {
+  at: Ms;
+  zone: string;
+  /** 本地日期 YYYY-MM-DD */
+  localDate: string;
+  weekday: number;
+  weekdayName: string;
+  weekOfTerm: number | null;
+  termPhase: TermPhase;
+  termPhaseName: string;
+  dayPhase: DayPhase;
+  dayPhaseName: string;
+  sun: { sunrise: Ms; sunset: Ms; daylightMinutes: number; isDay: boolean } | null;
+  weather: (WeatherObs & { stale: boolean }) | null;
+  holiday: string | null;
+  place: string;
+  atSchool: boolean | null;
+  eventsToday: number;
+  nextTurn: { at: Ms; label: string } | null;
+}
+
+/**
+ * 回执：外部告诉世界「她此刻在某处、在做什么、睡没睡」。
+ * 世界只拿它校正已发生的事件，不据此推断心情。
+ */
+export interface Receipt {
+  at: Ms;
+  place?: string;
+  doing?: string;
+  asleep?: boolean;
+  source?: string;
+}
+
+export interface Health {
+  lastTick: Ms | null;
+  sources: Array<{ name: string; lastAt: Ms | null; stale: boolean }>;
+  events: number;
+}
+
+/** 账本记录：世界全部状态就是这几类记录的叠加 */
+export type JournalRecord =
+  | { type: 'tick'; at: Ms }
+  | { type: 'observation'; at: Ms; source: string; weather: WeatherObs | null }
+  | { type: 'receipt'; at: Ms; receipt: Receipt }
+  | { type: 'seen'; at: Ms; ids: string[] };

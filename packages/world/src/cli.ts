@@ -1,0 +1,84 @@
+/**
+ * 手动跑一遍世界：给个配置，打印此刻断面和今天已排好的事。
+ * 用法：node src/cli.ts [--config 路径] [--json]
+ */
+import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { World } from './api/world.ts';
+import { fileJournal } from './store/journal.ts';
+import { openMeteoSource } from './intake/weather.ts';
+import { localParts } from './domain/time.ts';
+import type { WorldConfig } from './domain/types.ts';
+import { WEEKDAY_NAMES } from './domain/types.ts';
+
+/** 示例配置：换成自己的城市、课表和学期就对上了 */
+export const EXAMPLE_CONFIG: WorldConfig = {
+  zone: 'Asia/Shanghai',
+  seedSalt: 'demo',
+  place: { name: '学校', label: '示例校区', lat: 36.65, lon: 117.0 },
+  term: { start: '2026-09-01', end: '2027-01-10' },
+  timetable: [
+    { weekday: 2, start: '08:00', end: '09:40', name: '计算机网络', place: '教学楼' },
+    { weekday: 4, start: '10:00', end: '11:40', name: '数据结构', place: '教学楼' },
+  ],
+  meals: [
+    { name: '午饭', start: '12:00', end: '12:40', place: '食堂' },
+    { name: '晚饭', start: '17:50', end: '18:30', place: '食堂' },
+  ],
+  routines: [{ id: 'checkup', name: '每周查体', weekday: 3, at: '10:00', place: '校医院' }],
+  holidays: [],
+  lightsOut: '23:00',
+  random: { maxDrawsPerDay: 2, enabled: true },
+};
+
+function hhmm(ms: number, zone: string): string {
+  const p = localParts(ms, zone);
+  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const configAt = args.indexOf('--config');
+  const json = args.includes('--json');
+  let config = EXAMPLE_CONFIG;
+  if (configAt >= 0) {
+    const path = args[configAt + 1];
+    if (!path) throw new Error('--config 后面要给路径');
+    config = JSON.parse(await readFile(path, 'utf8')) as WorldConfig;
+  }
+  const journalPath = process.env.WORLD_JOURNAL ?? '.tmp/world/journal.jsonl';
+  const world = new World({
+    config,
+    journal: fileJournal(journalPath),
+    weather: openMeteoSource({ lat: config.place.lat, lon: config.place.lon }),
+  });
+  const advanced = await world.advance();
+  const snap = await world.now();
+  const events = await world.log();
+
+  if (json) {
+    console.log(JSON.stringify({ snapshot: snap, events, advanced: advanced.advanced }, null, 2));
+    return;
+  }
+  const sun = snap.sun
+    ? `日出 ${hhmm(snap.sun.sunrise, config.zone)} 日落 ${hhmm(snap.sun.sunset, config.zone)}`
+    : '日照不知道';
+  const weather = snap.weather
+    ? `${snap.weather.condition} ${snap.weather.tempC}℃${snap.weather.stale ? '（数据旧了）' : ''}`
+    : '天气不知道';
+  const term = `第 ${snap.weekOfTerm ?? '?'} 周`;
+  console.log(
+    `${snap.localDate} ${WEEKDAY_NAMES[snap.weekday]} · ${snap.termPhaseName}${snap.weekOfTerm ? ` ${term}` : ''} · ${snap.dayPhaseName}`,
+  );
+  console.log(`${sun} · ${weather}`);
+  if (snap.nextTurn) console.log(`下一个转折点：${snap.nextTurn.label} ${hhmm(snap.nextTurn.at, config.zone)}`);
+  console.log(`今天排好的事（${events.length} 条）：`);
+  for (const e of events) {
+    const mark = e.status === 'fired' ? '·' : e.status === 'vetoed' ? '×' : e.status === 'seen' ? '✓' : ' ';
+    console.log(`  ${mark} ${hhmm(e.at, config.zone)} ${e.text}${e.probability !== undefined ? `（${Math.round(e.probability * 100)}%）` : ''}`);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main();
+}
