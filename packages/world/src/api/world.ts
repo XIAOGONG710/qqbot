@@ -1,5 +1,7 @@
 /**
  * 世界模块的对外入口。只做两件事：推进（记观测）和查询（给断面与事件）。
+ * 它只确定当天的事实：太阳几点起落、食堂几点开饭、图书馆几点关门、
+ * 今天下不下雨、快递到没到。她自己几点做什么不归它管，明天的事也不归它管。
  * 它不主动说话，也不认识别人；谁要用谁拉。
  */
 import type {
@@ -28,8 +30,10 @@ import type { CandidateList } from './deliver.ts';
 
 /** 一次最多算几天，防止有人传个十年进来 */
 const MAX_DAYS = 14;
-/** 预测窗口：默认往后看六小时 */
-export const HORIZON_MS = 6 * 3600000;
+/** 今天二十四点的最后一毫秒：世界只确定当天的事实，不替明天排期 */
+function endOfToday(at: Ms, zone: string): Ms {
+  return startOfLocalKey(addDaysToKey(localDateKey(at, zone), 1), zone) - 1;
+}
 /** 回执和事件差这么多时间以内，才认为是在说同一件事 */
 const VETO_WINDOW_MS = 20 * 60000;
 /** 身体类事件不受地点回执校正（胳膊酸在哪都会酸） */
@@ -51,7 +55,7 @@ export interface AdvanceResult {
   /** 真的推进了才为 true；同一时刻再推一次什么都不变 */
   advanced: boolean;
   observation: boolean;
-  /** 往后六小时里已经排好的事 */
+  /** 今天剩下时间里已经定死的事。过了二十四点就不算，明天的事明天再说 */
   predicted: WorldEvent[];
 }
 
@@ -114,7 +118,7 @@ export class World {
       at: now,
       advanced: true,
       observation,
-      predicted: this.compute(after, now, now + HORIZON_MS, now),
+      predicted: this.compute(after, now, endOfToday(now, this.config.zone), now),
     };
   }
 

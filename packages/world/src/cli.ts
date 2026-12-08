@@ -27,9 +27,9 @@ export const EXAMPLE_CONFIG: WorldConfig = {
     { name: '午饭', start: '12:00', end: '12:40', place: '食堂' },
     { name: '晚饭', start: '17:50', end: '18:30', place: '食堂' },
   ],
-  routines: [
-    { id: 'checkup', name: '每周查体', weekday: 3, at: '10:00', place: '校医院' },
-    { id: 'library', name: '图书馆闭馆', weekday: 6, at: '21:00', place: '图书馆' },
+  venues: [
+    { id: 'library', name: '图书馆', close: '21:00', place: '图书馆' },
+    { id: 'bath', name: '澡堂', open: '12:00', close: '22:30', place: '澡堂' },
   ],
   holidays: [],
   lightsOut: '23:00',

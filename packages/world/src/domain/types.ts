@@ -25,7 +25,7 @@ export const TERM_PHASE_NAMES: Record<TermPhase, string> = {
   vacation: '假期',
 };
 
-export type EventKind = 'school' | 'meal' | 'routine' | 'external' | 'body';
+export type EventKind = 'school' | 'meal' | 'venue' | 'external' | 'body';
 
 /** 确定性分三级：到点必发生 / 带概率 / 纯随机（都由种子定，可复现） */
 export type Certainty = 'certain' | 'probable' | 'random';
@@ -75,12 +75,19 @@ export interface MealWindow {
   place?: string;
 }
 
-export interface Routine {
+/**
+ * 设施的钟：开门、关门。这不是她的事，是这个场所的作息——
+ * 它替所有人定时间，谁都得跟着它。她自己的安排不在这里，那是日程的事。
+ */
+export interface Venue {
   id: string;
   name: string;
+  /** 本地时刻 HH:MM；不写就是这一天不关 */
+  close?: string;
+  /** 本地时刻 HH:MM；不写就是这一天不开门 */
+  open?: string;
   /** 不给就是每天 */
   weekday?: number;
-  at: string;
   place?: string;
 }
 
@@ -98,7 +105,7 @@ export interface WorldConfig {
   term: { start: string; end: string; examStart?: string; examEnd?: string };
   timetable: TimetableEntry[];
   meals: MealWindow[];
-  routines: Routine[];
+  venues: Venue[];
   holidays: Holiday[];
   lightsOut?: string;
   random: { maxDrawsPerDay: number; enabled: boolean };

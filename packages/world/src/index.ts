@@ -2,7 +2,7 @@
  * 世界模块：只随时间和外部条件变的那部分现实。
  * 它不知道她在做什么，只给条件和事件；谁要用谁拉。
  */
-export { World, HORIZON_MS } from './api/world.ts';
+export { World } from './api/world.ts';
 export type { AdvanceResult, LogOptions, PastRecap, WorldOptions } from './api/world.ts';
 export {
   DELIVERY_WINDOW_MS,

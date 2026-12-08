@@ -51,7 +51,7 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
   };
 }
 
-/** 下一个转折点：下一节上课、下一顿饭、日落、熄灯，挑最近的 */
+/** 下一个转折点：下一节上课、下一顿饭、设施关门、熄灯，挑最近的 */
 function nextTurn(config: WorldConfig, dateKey: string, at: Ms): Snapshot['nextTurn'] {
   const candidates: Array<{ at: Ms; label: string }> = [];
   const parts = localParts(at, config.zone);
@@ -61,6 +61,12 @@ function nextTurn(config: WorldConfig, dateKey: string, at: Ms): Snapshot['nextT
   }
   for (const meal of config.meals) {
     candidates.push({ at: localTimeOn(dateKey, meal.start, config.zone), label: `${meal.name}时间` });
+  }
+  for (const venue of config.venues) {
+    if (venue.weekday !== undefined && venue.weekday !== parts.weekday) continue;
+    if (venue.close) {
+      candidates.push({ at: localTimeOn(dateKey, venue.close, config.zone), label: `${venue.name}关门` });
+    }
   }
   if (config.lightsOut) {
     candidates.push({ at: localTimeOn(dateKey, config.lightsOut, config.zone), label: '熄灯' });

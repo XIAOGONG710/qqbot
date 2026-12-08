@@ -209,19 +209,24 @@ const mealRule: Rule = {
   },
 };
 
-const routineRule: Rule = {
-  id: 'routine',
-  kind: 'routine',
+const venueRule: Rule = {
+  id: 'venue',
+  kind: 'venue',
   certainty: 'certain',
   novelty: 0,
   produce(ctx) {
-    return ctx.config.routines
-      .filter((r) => r.weekday === undefined || r.weekday === ctx.weekday)
-      .map((r) => ({
-        at: localTimeOn(ctx.dateKey, r.at, ctx.config.zone),
-        text: r.name,
-        ...(r.place ? { place: r.place } : {}),
-      }));
+    const out: EventDraft[] = [];
+    for (const venue of ctx.config.venues) {
+      if (venue.weekday !== undefined && venue.weekday !== ctx.weekday) continue;
+      const place = venue.place ?? venue.name;
+      if (venue.open) {
+        out.push({ at: localTimeOn(ctx.dateKey, venue.open, ctx.config.zone), text: `${venue.name}开门了`, place });
+      }
+      if (venue.close) {
+        out.push({ at: localTimeOn(ctx.dateKey, venue.close, ctx.config.zone), text: `${venue.name}关门了`, place });
+      }
+    }
+    return out;
   },
 };
 
@@ -371,7 +376,7 @@ const randomRule: Rule = {
 export const RULES: Rule[] = [
   timetableRule,
   mealRule,
-  routineRule,
+  venueRule,
   holidayRule,
   rainRule,
   snowRule,

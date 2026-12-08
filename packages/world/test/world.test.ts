@@ -83,13 +83,13 @@ test('回执能校正：她说自己在宿舍，午饭就没吃成', async () =>
 
 test('睡着的时段里，宿舍里的事算没留意到', async () => {
   const config = testConfig({
-    routines: [{ id: 'snore', name: '室友半夜还在说话', weekday: 2, at: '23:30', place: '宿舍' }],
+    venues: [{ id: 'dorm', name: '宿舍楼', close: '23:30', place: '宿舍' }],
   });
   const world = new World({ config, journal: memoryJournal(), weather: staticWeather(testWeather()) });
   await world.advance(shanghai('2026-12-09', '01:00'));
   await world.observe({ at: shanghai('2026-12-08', '23:30'), place: '宿舍', asleep: true });
   const event = (await world.log({ from: shanghai('2026-12-08', '00:00'), to: shanghai('2026-12-09', '01:00') })).find(
-    (e) => e.text.includes('室友半夜'),
+    (e) => e.text.includes('宿舍楼关门'),
   );
   assert.equal(event?.status, 'unobserved');
 });
