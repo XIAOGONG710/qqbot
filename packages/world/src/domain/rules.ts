@@ -38,6 +38,8 @@ export interface EventDraft {
   start?: Ms;
   /** 不写就取规则的 novelty */
   novelty?: number;
+  /** 世界自己编的氛围（随机池里抽的），不是从任何数据源来的 */
+  generated?: true;
 }
 
 export interface Rule {
@@ -65,9 +67,14 @@ export function flavorOf(config: WorldConfig, dateKey: string): Flavor {
 
 interface RandomItem {
   id: string;
+  /**
+   * 只许是氛围。三份独立论证（正方/反方/裁决）收敛到同一条线：
+   * 会被追问「真的吗」的事实不许编——她说要去取快递、要回个电话，
+   * 世界就是在骗她；而「楼下好像有人唱歌」没人会去查。
+   */
+  nature: 'atmosphere';
   text: string;
   place?: string;
-  people?: string[];
   p: number;
   from: string;
   to: string;
@@ -77,18 +84,19 @@ interface RandomItem {
 }
 
 /**
- * 随机事件的池子：概率、时间窗、周几、和哪种基调更配，都写死在这里。
- * 权重不是等概率——土豆这种无用的日常该常见，妈打电话一周一次才像真的。
+ * 随机事件的池子：全是「看得见、听得见、不用她做任何事」的氛围。
+ * 快递、未接来电、停水、同学来找——这些原来也在池子里，现在全删了：
+ * 它们指向具体的人、物、后果，一旦说出口就要求她去核对，编错了是实打实的伤害。
  */
 const RANDOM_POOL: RandomItem[] = [
-  { id: 'cat-missing', text: '楼下没见到土豆', place: '楼下', p: 0.35, from: '19:00', to: '21:00' },
-  { id: 'cat-there', text: '土豆蹲在楼门口晒太阳', place: '楼下', p: 0.3, from: '10:00', to: '16:00' },
-  { id: 'parcel', text: '快递到了，放在快递柜', place: '快递柜', p: 0.5, from: '12:00', to: '18:00' },
-  { id: 'roommate-noise', text: '室友半夜还在收拾东西', place: '宿舍', p: 0.45, from: '23:00', to: '23:59' },
-  { id: 'roommate-snore', text: '室友打呼，声音还不小', place: '宿舍', p: 0.4, from: '23:00', to: '23:59' },
+  { id: 'cat-missing', nature: 'atmosphere', text: '楼下没见到土豆', place: '楼下', p: 0.35, from: '19:00', to: '21:00' },
+  { id: 'cat-there', nature: 'atmosphere', text: '土豆蹲在楼门口晒太阳', place: '楼下', p: 0.3, from: '10:00', to: '16:00' },
+  { id: 'roommate-noise', nature: 'atmosphere', text: '室友半夜还在收拾东西', place: '宿舍', p: 0.35, from: '23:00', to: '23:59' },
+  { id: 'roommate-snore', nature: 'atmosphere', text: '室友打呼，声音还不小', place: '宿舍', p: 0.35, from: '23:00', to: '23:59' },
   {
     id: 'hot-water',
-    text: '澡堂热水不太稳',
+    nature: 'atmosphere',
+    text: '澡堂热水好像不太稳',
     place: '澡堂',
     p: 0.25,
     from: '19:00',
@@ -96,28 +104,9 @@ const RANDOM_POOL: RandomItem[] = [
     mood: { damp: 1.6 },
   },
   {
-    id: 'mom-call',
-    text: '妈打电话来问这周回不回家',
-    place: '宿舍',
-    people: ['妈妈'],
-    p: 0.3,
-    from: '19:00',
-    to: '21:30',
-    weekdays: [0, 5, 6],
-  },
-  { id: 'classmate-ball', text: '有人喊去打球', place: '操场', p: 0.3, from: '15:00', to: '17:00' },
-  {
-    id: 'classmate-notes',
-    text: '同学来问上周的笔记',
-    place: '宿舍',
-    p: 0.3,
-    from: '14:00',
-    to: '21:00',
-    weekdays: [1, 2, 3, 4, 5],
-  },
-  {
-    id: 'laundry-queue',
-    text: '洗衣房排着队',
+    id: 'laundry-running',
+    nature: 'atmosphere',
+    text: '洗衣房的机器还在转',
     place: '洗衣房',
     p: 0.3,
     from: '20:00',
@@ -126,7 +115,8 @@ const RANDOM_POOL: RandomItem[] = [
   },
   {
     id: 'singing-downstairs',
-    text: '楼下有人唱歌，跑调还挺大声',
+    nature: 'atmosphere',
+    text: '楼下好像有人唱歌，跑调还挺大声',
     place: '楼下',
     p: 0.25,
     from: '21:00',
@@ -135,31 +125,34 @@ const RANDOM_POOL: RandomItem[] = [
   },
   {
     id: 'night-stall',
-    text: '楼下夜宵摊开了，闻着挺香',
+    nature: 'atmosphere',
+    text: '楼下飘着夜宵的味儿',
     place: '楼下',
     p: 0.35,
     from: '21:00',
     to: '23:30',
     mood: { noisy: 1.4 },
   },
+  { id: 'streetlight', nature: 'atmosphere', text: '楼下那盏路灯好像坏了', place: '楼下', p: 0.15, from: '18:00', to: '23:00' },
   {
-    id: 'water-off',
-    text: '宿舍楼临时停水',
+    id: 'windy-window',
+    nature: 'atmosphere',
+    text: '风把窗外的树吹得很响',
     place: '宿舍',
-    p: 0.08,
-    from: '08:00',
-    to: '22:00',
-    mood: { dry: 1.5 },
+    p: 0.3,
+    from: '07:00',
+    to: '23:00',
+    mood: { damp: 1.5, dry: 0.6 },
   },
-  { id: 'streetlight', text: '楼下那盏路灯坏了', place: '楼下', p: 0.15, from: '18:00', to: '23:00' },
   {
-    id: 'group-notice',
-    text: '班级群里在发通知，让看消息',
+    id: 'neighbor-football',
+    nature: 'atmosphere',
+    text: '隔壁在看球，喊声一阵一阵的',
     place: '宿舍',
-    p: 0.35,
-    from: '12:00',
-    to: '22:00',
-    mood: { quiet: 1.3 },
+    p: 0.3,
+    from: '19:00',
+    to: '23:00',
+    mood: { noisy: 1.8, quiet: 0.3 },
   },
 ];
 
@@ -330,6 +323,22 @@ const standRule: Rule = {
   },
 };
 
+/**
+ * 熄灯是学校的钟，不是她的作息：到点整栋楼一起黑。
+ * 原来它只活在 `nextTurn` 的候选里，事件流里没有它，晚上十点以后世界就一片空白。
+ */
+const lightsOutRule: Rule = {
+  id: 'lights-out',
+  kind: 'school',
+  certainty: 'certain',
+  novelty: 0,
+  produce(ctx) {
+    const at = ctx.config.lightsOut;
+    if (!at) return [];
+    return [{ at: localTimeOn(ctx.dateKey, at, ctx.config.zone), text: '熄灯', place: '宿舍' }];
+  },
+};
+
 const swingRule: Rule = {
   id: 'swing',
   kind: 'external',
@@ -395,15 +404,19 @@ function itemAvailable(config: WorldConfig, itemId: string, dateKey: string): bo
   return (day + slot) % every === 0;
 }
 
+/** 一天最多出一条氛围：闲事说一条是她一天里的小意外，说两条就是在给她布置背景 */
+const MAX_RANDOM_PER_DAY = 1;
+
 /** 一天的随机抽取：同一份种子永远抽出同一批 */
 function drawDay(config: WorldConfig, dateKey: string, weekday: number): RandomItem[] {
   const flavor = flavorOf(config, dateKey);
   const r = rng(hashSeed(config.seedSalt, dateKey, 'random'));
+  const cap = Math.min(config.random.maxDrawsPerDay, MAX_RANDOM_PER_DAY);
   const candidates = RANDOM_POOL.filter(
     (item) =>
       (!item.weekdays || item.weekdays.includes(weekday)) && itemAvailable(config, item.id, dateKey),
   ).map((item) => ({ item, weight: item.p * (item.mood?.[flavor] ?? 1) }));
-  return weightedDraw(candidates, config.random.maxDrawsPerDay, r);
+  return weightedDraw(candidates, cap, r);
 }
 
 const randomRule: Rule = {
@@ -413,15 +426,16 @@ const randomRule: Rule = {
   novelty: 0.3,
   produce(ctx) {
     if (!ctx.config.random.enabled) return [];
-    // 昨天真出现过的不连着来：连着两天都是「快递到了」是最假的那种世界
+    // 昨天真出现过的不连着来：连着两天都是「土豆晒太阳」是最假的那种世界
     const picked = drawDay(ctx.config, ctx.dateKey, ctx.weekday);
     const r = rng(hashSeed(ctx.config.seedSalt, ctx.dateKey, 'random-time'));
     return picked.map((item) => ({
       at: localTimeOn(ctx.dateKey, minuteIn(r, item.from, item.to), ctx.config.zone),
       text: item.text,
       ...(item.place ? { place: item.place } : {}),
-      ...(item.people ? { people: item.people } : {}),
       probability: item.p,
+      // 打上标记：宿主拿到的每一条都能分清「这是世界算出来的，还是世界编的」
+      generated: true,
       // 越少见的事越值得一提
       novelty: Math.round((0.2 + item.p * 0.5) * 100) / 100,
     }));
@@ -437,6 +451,7 @@ export const RULES: Rule[] = [
   snowRule,
   swingRule,
   standRule,
+  lightsOutRule,
   airRule,
   termEndRule,
   randomRule,
@@ -456,12 +471,14 @@ export interface BuiltEvent {
   start?: Ms;
   /** 状态类事件的收口：到这一刻就结束了（比如开门到关门、持续到当天结束） */
   until?: Ms;
+  /** 世界自己编出来的（只有氛围类随机事件带这个标记），宿主得能把它和算出来的分开 */
+  generated?: true;
   seed: string;
   novelty: number;
 }
 
-/** 一天的密度上限：防爆，不是目标值 */
-const DENSITY = { certain: 10, probable: 3, random: 2, total: 12 };
+/** 一天的密度上限：防爆，不是目标值。只数「值得说的事」，骨架不占名额 */
+const DENSITY = { certain: 10, probable: 3, random: 2, total: 8 };
 /** 同一天互斥的规则，只留概率高的那条 */
 const MUTEX: string[][] = [['rain', 'snow']];
 /** 十分钟内同文案只留一条 */
@@ -484,6 +501,7 @@ export function buildDayEvents(config: WorldConfig, ctx: RuleContext): BuiltEven
         ...(draft.probability !== undefined ? { probability: draft.probability } : {}),
         ...(draft.start !== undefined ? { start: draft.start } : {}),
         ...(draft.until !== undefined ? { until: draft.until } : {}),
+        ...(draft.generated ? { generated: true } : {}),
         seed: `${config.seedSalt}|${ctx.dateKey}|${rule.id}`,
         novelty: draft.novelty ?? rule.novelty,
       });
@@ -508,12 +526,17 @@ function capDensity(events: BuiltEvent[]): BuiltEvent[] {
   const count = { certain: 0, probable: 0, random: 0 };
   for (const e of sorted) {
     if (dropped.has(e.id)) continue;
-    if (count[e.certainty] >= DENSITY[e.certainty]) continue;
-    if (kept.length >= DENSITY.total) break;
+    // 课表、开饭、熄灯这些是骨架：它们撑起一天的形状，但不该跟「今天有点新鲜事」抢名额，
+    // 也不该被裁掉——裁掉「熄灯」会让晚上十点以后的世界直接空掉。
+    const skeleton = e.novelty === 0;
+    if (!skeleton) {
+      if (count[e.certainty] >= DENSITY[e.certainty]) continue;
+      if (kept.filter((k) => k.novelty > 0).length >= DENSITY.total) continue;
+    }
     const near = kept.find((k) => k.kind === e.kind && k.text === e.text && Math.abs(k.at - e.at) <= DEDUP_MS);
     if (near) continue;
     kept.push(e);
-    count[e.certainty] += 1;
+    if (!skeleton) count[e.certainty] += 1;
   }
   return kept;
 }

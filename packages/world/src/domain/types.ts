@@ -158,6 +158,11 @@ export interface WorldEvent {
   start?: Ms;
   /** 这件事结束的时刻。没有就是瞬时，或者不知道什么时候结束——不知道就不写，不许编 */
   until?: Ms;
+  /**
+   * 世界自己编的氛围（随机池抽出来的），不是从数据源或时刻表算出来的。
+   * 宿主看到这个标记，就该知道它不能当事实引用、也不该驱动任何行动。
+   */
+  generated?: true;
   status: EventStatus;
   seed: string;
   /**
