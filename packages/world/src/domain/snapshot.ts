@@ -64,7 +64,7 @@ function nextTurn(config: WorldConfig, dateKey: string, at: Ms): Snapshot['nextT
   }
   for (const venue of config.venues) {
     if (venue.weekday !== undefined && venue.weekday !== parts.weekday) continue;
-    if (venue.close) {
+    if (venue.close && (!venue.open || venue.close > venue.open)) {
       candidates.push({ at: localTimeOn(dateKey, venue.close, config.zone), label: `${venue.name}关门` });
     }
   }

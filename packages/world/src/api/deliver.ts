@@ -120,6 +120,14 @@ export function selectCandidates(input: SelectInput): CandidateList {
     items.push({ event, salience: round2(salienceOf(event, at)) });
   }
   items.sort((a, b) => b.salience - a.salience || b.event.at - a.event.at);
+  // 同一条规则当天第二件起折价：一件事说一次就够，第二条开始像播报。
+  const perRule = new Map<string, number>();
+  for (const item of items) {
+    const prior = perRule.get(item.event.rule) ?? 0;
+    if (prior > 0) item.salience = round2(item.salience / (2 * prior));
+    perRule.set(item.event.rule, prior + 1);
+  }
+  items.sort((a, b) => b.salience - a.salience || b.event.at - a.event.at);
 
   return { at, items, toldToday, lastToldAt, suppressed };
 }

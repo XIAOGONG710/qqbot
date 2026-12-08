@@ -10,7 +10,7 @@ import type {
 } from './types.ts';
 import { daysBetweenKeys, localTimeOn } from './time.ts';
 import { hashSeed, minuteIn, rng } from './seed.ts';
-import { aqiWord, chanceWord, precipWord } from './words.ts';
+import { aqiWord, chanceWord, precipWord, tempBand } from './words.ts';
 
 export interface RuleContext {
   config: WorldConfig;
@@ -222,7 +222,9 @@ const venueRule: Rule = {
       if (venue.open) {
         out.push({ at: localTimeOn(ctx.dateKey, venue.open, ctx.config.zone), text: `${venue.name}开门了`, place });
       }
-      if (venue.close) {
+      // 关门钟点早于开门（比如二十一点开、零点十一分关）：那一段关在明天凌晨，
+      // 今天只报开门。硬把它塞进今天，会让「关门」排在「开门」前面。
+      if (venue.close && (!venue.open || venue.close > venue.open)) {
         out.push({ at: localTimeOn(ctx.dateKey, venue.close, ctx.config.zone), text: `${venue.name}关门了`, place });
       }
     }
@@ -288,7 +290,10 @@ const swingRule: Rule = {
     const prev = ctx.prevWeather;
     if (!now || !prev) return [];
     const delta = Math.round(now.tempC - prev.tempC);
-    if (Math.abs(delta) < 6) return [];
+    // 两个判据取其一就够：体感跨了一个档，或者一天里差了四度以上。
+    // 原来死守六度，导致「今天比昨天冷五度」这种明摆着的变化一句不说。
+    const crossedBand = tempBand(prev.tempC) !== tempBand(now.tempC);
+    if (!crossedBand && Math.abs(delta) < 4) return [];
     const word = delta < 0 ? `比前一天冷了 ${Math.abs(delta)} 度` : `比前一天暖了 ${delta} 度`;
     return [{ at: localTimeOn(ctx.dateKey, '07:30', ctx.config.zone), text: word }];
   },

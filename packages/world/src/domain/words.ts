@@ -9,13 +9,22 @@ const DIGIT = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '�
 
 /** 体感温度 → 一个字的人话。分档见 ADR 0354 的口径表。 */
 export function tempWord(feelsC: number): string {
-  if (feelsC <= 0) return '冻';
-  if (feelsC <= 6) return '很冷';
-  if (feelsC <= 12) return '冷';
-  if (feelsC <= 18) return '凉';
-  if (feelsC <= 24) return '舒服';
-  if (feelsC <= 29) return '热';
-  return '很热';
+  const bands = ['冻', '很冷', '冷', '凉', '舒服', '热', '很热'] as const;
+  return bands[tempBand(feelsC)] ?? '很热';
+}
+
+/**
+ * 体感落在第几档（0 最冷）。跨档比跨度数更像人话——从 11 度掉到 9 度只差两度，
+ * 但「凉」变「冷」是能感觉到的，所以变化判定看档位，不只看温差。
+ */
+export function tempBand(feelsC: number): number {
+  if (feelsC <= 0) return 0;
+  if (feelsC <= 6) return 1;
+  if (feelsC <= 12) return 2;
+  if (feelsC <= 18) return 3;
+  if (feelsC <= 24) return 4;
+  if (feelsC <= 29) return 5;
+  return 6;
 }
 
 /** 降水强度（毫米/小时）→ 雨的量级；没有数或不下就 null，不许猜 */
@@ -43,13 +52,19 @@ export function windWord(kph: number | null): string | null {
   return '风大';
 }
 
+/**
+ * 空气分档。数字来自 Open-Meteo 的 european_aqi（欧洲环境署那套标度），
+ * 分界是 20/40/60/80/100，不是国标的 50/100/150/200——两套标度能差出一倍，
+ * 拿国标档位去切欧洲数字，会把「一般」说成「很好」。
+ */
 export function aqiWord(aqi: number | null): string | null {
   if (aqi === null) return null;
-  if (aqi <= 50) return '空气好';
-  if (aqi <= 100) return '空气一般';
-  if (aqi <= 150) return '空气有点差';
-  if (aqi <= 200) return '空气差';
-  return '空气很差';
+  if (aqi <= 20) return '空气好';
+  if (aqi <= 40) return '空气还行';
+  if (aqi <= 60) return '空气一般';
+  if (aqi <= 80) return '空气差';
+  if (aqi <= 100) return '空气很差';
+  return '空气糟透了';
 }
 
 /** 湿度只在两头才值得说，中间不提，省得每句话都挂一串数 */
