@@ -106,6 +106,18 @@ export interface Venue {
   /** 不给就是每天 */
   weekday?: number;
   place?: string;
+  /**
+   * 一天里开几段：中午休息、下午再开，就用这个写。写了 windows 就不再管 open/close。
+   * 每段的 close 早于 open 算「开到第二天凌晨」，当天只报开门，不替明天凌晨说话。
+   */
+  windows?: VenueWindow[];
+}
+
+export interface VenueWindow {
+  /** 本地时刻 HH:MM；不写就是从当天零点起 */
+  open?: string;
+  /** 本地时刻 HH:MM；不写就是开到当天结束 */
+  close?: string;
 }
 
 export interface Holiday {

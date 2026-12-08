@@ -4,6 +4,7 @@ import { DAY_PHASE_NAMES, TERM_PHASE_NAMES, WEEKDAY_NAMES } from './types.ts';
 import { localParts, localTimeOn, startOfLocalKey } from './time.ts';
 import { dayPhaseOf } from './dayphase.ts';
 import { holidayOn, termInfo } from './calendar.ts';
+import { crossesMidnight, isOpenAt, venueWindows } from './venues.ts';
 
 export const WEATHER_STALE_MS = 90 * 60000;
 
@@ -52,33 +53,21 @@ export function buildSnapshot(input: SnapshotInput): Snapshot {
   };
 }
 
-/** 本地时刻 HH:MM → 当天第几分钟 */
-function minuteOfDay(hhmm: string): number {
-  const [h, m] = hhmm.split(':').map(Number);
-  return (h ?? 0) * 60 + (m ?? 0);
-}
-
 /**
- * 此刻开着门的设施。跨零点（关门钟点早于开门）的算「从开门那一刻起到今天结束都开着」，
- * 不替明天凌晨背书——只确定当天。
+ * 此刻开着门的设施。一天里每一段窗口都算；跨零点（关门钟点早于开门）的那段
+ * 算「从开门那一刻起到今天结束都开着」，不替明天凌晨背书——只确定当天。
  */
 function openVenuesAt(config: WorldConfig, parts: { hour: number; minute: number; weekday: number }): string[] {
   const now = parts.hour * 60 + parts.minute;
   const open: string[] = [];
   for (const venue of config.venues) {
     if (venue.weekday !== undefined && venue.weekday !== parts.weekday) continue;
-    if (!venue.open) continue;
-    const from = minuteOfDay(venue.open);
-    if (venue.close && venue.close > venue.open) {
-      if (now >= from && now < minuteOfDay(venue.close)) open.push(venue.name);
-    } else if (now >= from) {
-      open.push(venue.name);
-    }
+    if (isOpenAt(venue, now)) open.push(venue.name);
   }
   return open;
 }
 
-/** 下一个转折点：下一节上课、下一顿饭、设施关门、熄灯，挑最近的 */
+/** 下一个转折点：下一节上课、下一顿饭、设施开门或关门、熄灯，挑最近的 */
 function nextTurn(config: WorldConfig, dateKey: string, at: Ms): Snapshot['nextTurn'] {
   const candidates: Array<{ at: Ms; label: string }> = [];
   const parts = localParts(at, config.zone);
@@ -91,8 +80,14 @@ function nextTurn(config: WorldConfig, dateKey: string, at: Ms): Snapshot['nextT
   }
   for (const venue of config.venues) {
     if (venue.weekday !== undefined && venue.weekday !== parts.weekday) continue;
-    if (venue.close && (!venue.open || venue.close > venue.open)) {
-      candidates.push({ at: localTimeOn(dateKey, venue.close, config.zone), label: `${venue.name}关门` });
+    // 每一段的开门和关门都是转折点：中午那会儿关门，下一件定死的事就是它
+    for (const window of venueWindows(venue)) {
+      if (window.open !== undefined) {
+        candidates.push({ at: localTimeOn(dateKey, window.open, config.zone), label: `${venue.name}开门` });
+      }
+      if (window.close !== undefined && !crossesMidnight(window)) {
+        candidates.push({ at: localTimeOn(dateKey, window.close, config.zone), label: `${venue.name}关门` });
+      }
     }
   }
   if (config.lightsOut) {

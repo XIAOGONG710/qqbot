@@ -11,6 +11,7 @@ import type {
 import { daysBetweenKeys, localTimeOn } from './time.ts';
 import { hashSeed, minuteIn, rng } from './seed.ts';
 import { aqiWord, chanceWord, precipWord, tempBand } from './words.ts';
+import { crossesMidnight, venueWindows } from './venues.ts';
 
 export interface RuleContext {
   config: WorldConfig;
@@ -225,28 +226,28 @@ const venueRule: Rule = {
     for (const venue of ctx.config.venues) {
       if (venue.weekday !== undefined && venue.weekday !== ctx.weekday) continue;
       const place = venue.place ?? venue.name;
-      // 开着的这一段是个区间：开门那条带上「到几点关」，关门那条带上「从几点开」。
+      // 一天的每一段都是一头一尾：开门那条带上「到几点关」，关门那条带上「从几点开」。
       // 跨零点（关门钟点早于开门）只在今天报开门，关门落在明天凌晨，今天不管。
-      const crossMidnight = venue.open !== undefined && venue.close !== undefined && venue.close <= venue.open;
-      if (venue.open) {
-        const opens = localTimeOn(ctx.dateKey, venue.open, ctx.config.zone);
-        out.push({
-          at: opens,
-          ...(venue.close && !crossMidnight
-            ? { until: localTimeOn(ctx.dateKey, venue.close, ctx.config.zone) }
-            : {}),
-          text: `${venue.name}开门了`,
-          place,
-        });
-      }
-      if (venue.close && !crossMidnight) {
-        const closes = localTimeOn(ctx.dateKey, venue.close, ctx.config.zone);
-        out.push({
-          at: closes,
-          ...(venue.open ? { start: localTimeOn(ctx.dateKey, venue.open, ctx.config.zone) } : {}),
-          text: `${venue.name}关门了`,
-          place,
-        });
+      for (const window of venueWindows(venue)) {
+        const crossMidnight = crossesMidnight(window);
+        const opens = window.open !== undefined ? localTimeOn(ctx.dateKey, window.open, ctx.config.zone) : undefined;
+        const closes = window.close !== undefined ? localTimeOn(ctx.dateKey, window.close, ctx.config.zone) : undefined;
+        if (opens !== undefined) {
+          out.push({
+            at: opens,
+            ...(closes !== undefined && !crossMidnight ? { until: closes } : {}),
+            text: `${venue.name}开门了`,
+            place,
+          });
+        }
+        if (closes !== undefined && !crossMidnight) {
+          out.push({
+            at: closes,
+            ...(opens !== undefined ? { start: opens } : {}),
+            text: `${venue.name}关门了`,
+            place,
+          });
+        }
       }
     }
     return out;

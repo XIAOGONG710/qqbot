@@ -30,6 +30,16 @@ export const EXAMPLE_CONFIG: WorldConfig = {
   venues: [
     { id: 'library', name: '图书馆', close: '21:00', place: '图书馆' },
     { id: 'bath', name: '澡堂', open: '12:00', close: '22:30', place: '澡堂' },
+    // 一天开两段：中午关门三小时。这种作息写 windows，不用拼 open/close
+    {
+      id: 'study-room',
+      name: '自习室',
+      place: '自习室',
+      windows: [
+        { open: '07:30', close: '11:30' },
+        { open: '14:00', close: '22:00' },
+      ],
+    },
   ],
   holidays: [],
   lightsOut: '23:00',
