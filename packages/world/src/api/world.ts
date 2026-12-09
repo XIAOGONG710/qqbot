@@ -17,7 +17,7 @@ import type {
   WorldConfig,
   WorldEvent,
 } from '../domain/types.ts';
-import { addDaysToKey, daysBetweenKeys, localDateKey, localTimeOn, startOfLocalKey } from '../domain/time.ts';
+import { addDaysToKey, daysBetweenKeys, localDateKey, localTimeOn, parseDateKey, startOfLocalKey } from '../domain/time.ts';
 import { termInfo, holidayOn } from '../domain/calendar.ts';
 import { sunTimes } from '../domain/solar.ts';
 import { buildDayEvents } from '../domain/rules.ts';
@@ -348,8 +348,10 @@ export class World {
 }
 
 function weekdayOf(dateKey: string): number {
-  const [y, m, d] = dateKey.split('-').map(Number);
-  return new Date(Date.UTC(y ?? 1970, (m ?? 1) - 1, d ?? 1)).getUTCDay();
+  // 自己 split('-') 加一堆默认值等于第二套判日期的逻辑，滚日那个 bug 就是这么来的；
+  // 统一走 parseDateKey，不是日历上的一天就抛，别默默给个 1970 的星期几。
+  const { year, month, day } = parseDateKey(dateKey);
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
 }
 
 function lastTickOf(records: JournalRecord[]): Ms | null {

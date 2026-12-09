@@ -64,6 +64,12 @@ export function localDateKey(ms: Ms, zone: string): string {
 export function parseDateKey(key: string): { year: number; month: number; day: number } {
   const [y, m, d] = key.split('-').map(Number);
   if (!y || !m || !d) throw new Error(`日期格式不对：${key}`);
+  // 只查「三段都非零」不够：Date.UTC(2026, 1, 29) 会静默滚成 3 月 1 日，
+  // Date.UTC(99, ...) 会当成 1999 年。回读一遍，落在原地的才算日历上的一天。
+  const back = new Date(Date.UTC(y, m - 1, d));
+  if (back.getUTCFullYear() !== y || back.getUTCMonth() + 1 !== m || back.getUTCDate() !== d) {
+    throw new Error(`日历上没有这一天：${key}`);
+  }
   return { year: y, month: m, day: d };
 }
 

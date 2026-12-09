@@ -2,7 +2,7 @@
 import { appendFile, mkdir, readFile, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { JournalRecord, Ms } from '../domain/types.ts';
-import { localDateKey } from '../domain/time.ts';
+import { localDateKey, parseDateKey } from '../domain/time.ts';
 import type { WriterGate } from './writer-gate.ts';
 
 export interface Journal {
@@ -35,11 +35,15 @@ const SHARD_NAME = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
 
 /**
  * 形状对还不够：`2026-13-99.jsonl` 合正则却不是日历上的一天（孪生实测，见 ADR 0356 第 4 节）。
- * 回读一遍看日期是否原地，比手写闰年/大月判断可靠。
+ * 「是不是真实存在的一天」只在 `parseDateKey` 里判一次（`src/domain/time.ts`），这里不另写一套。
  */
 function isRealDayKey(key: string): boolean {
-  const t = Date.parse(`${key}T00:00:00Z`);
-  return !Number.isNaN(t) && localDateKey(t as Ms, 'UTC') === key;
+  try {
+    parseDateKey(key);
+    return true;
+  } catch {
+    return false;
+  }
 }
 const warnedDirs = new Set<string>();
 const warnedZone = new Set<string>();
