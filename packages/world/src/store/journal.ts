@@ -1,7 +1,7 @@
 /** 账本：只追加，不修改。世界的全部状态都能从这里重放出来。 */
 import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { JournalRecord, Ms } from '../domain/types.ts';
 import { localDateKey, parseDateKey } from '../domain/time.ts';
 import type { WriterGate } from './writer-gate.ts';
@@ -325,10 +325,52 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
         }
         return;
       }
-      // 分片落到哪天、会不会改变合并顺序都不好判，宁可作废下次重读
-      cache = null;
+      // 分片模式也能推进游标：落到哪天、写了几个字节都自己知道。两条硬条件——
+      // 这行必须落在合并顺序的末尾（补写过去的某天要插在中间，宁可作废重读），
+      // 且写完文件大小必须等于「游标 + 这行」，否则说明有人绕过闸门往里面塞过东西。
+      const key = localDateKey(record.at, zone);
+      const target = join(dir, `${key}.jsonl`);
+      if (cache) {
+        // 外部若在我们上次读之后追加过完整行，先把那段新尾吃进来再写，
+        // 字节顺序（它的行在前、我们这行在后）才和数组顺序一致。
+        const decision = await cacheOk(cache);
+        if (!decision.ok) cache = null;
+        else if (decision.mode === 'tail' && !(await applyTail(cache, decision.parts))) cache = null;
+      }
+      const mine = cache?.cursors.find((c) => c.file === target);
+      const last = cache?.cursors[cache.cursors.length - 1];
+      let keep = false;
+      if (cache) {
+        if (mine) keep = mine === last;
+        else if (!last || last.file === path) keep = cache.shardNames !== null;
+        else keep = key > basename(last.file).slice(0, 10);
+      }
       await ensure(dir);
-      await appendFile(join(dir, `${localDateKey(record.at, zone)}.jsonl`), line, 'utf8');
+      await appendFile(target, line, 'utf8');
+      if (!cache) return;
+      let sizeNow = -1;
+      try {
+        sizeNow = (await stat(target)).size;
+      } catch {
+        keep = false;
+      }
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+      if (!keep || sizeNow !== (mine ? mine.offset : 0) + lineBytes) {
+        cache = null;
+        return;
+      }
+      const index = cache.records.length;
+      cache.records.push(record);
+      if (mine) {
+        mine.offset = sizeNow;
+        mine.count += 1;
+      } else if (cache.shardNames !== null) {
+        cache.cursors.push({ file: target, offset: sizeNow, index, count: 1 });
+        cache.shardNames = `${cache.shardNames}|${target}`;
+      } else {
+        // 名单字段不全（正常走不到这条），从实重读
+        cache = null;
+      }
     },
     async readAll() {
       if (cache) {
