@@ -311,3 +311,4 @@
 | [0353](0353-voice-single-source.md) | 跨端人设来源——口气、分寸、称呼写在 persona.yml 的 voice 段，QQ 和 DSH 从同一张卡读 | 已采纳（代码在 main；资料里没写 voice 时一字不差照旧，真实资料等用户自己填） |  |  |
 | [0354](0354-world-module.md) | 世界模块另起炉灶：`packages/world` 独立成包，先完善流程，接到 QQ 还是 DSH 不作考虑 | 推进中（第十一批 2026-12-09：95 个测试全过；写入侧单写者闸门见 [0355](0355-world-journal-single-writer.md)；不读真实资料、不接线上，与 `packages/bot` 里的旧世界代码并行） |  |  |
 | [0355](0355-world-journal-single-writer.md) | 世界账的单写者闸门：一次写操作一把进程间租约罩住「读→判重→写」，读不占 | 已落地（`packages/world/src/store/writer-gate.ts`，真子进程强杀探针跑通；还没接宿主，接线时按本文件用法接） |  |  |
+| [0356](0356-world-journal-date-shards.md) | 世界账按日分片：老账本冻结不搬，新行写 `days/<日期>.jsonl`；读永远兼容、合并不按 at 重排 | 已落地·**默认关**（`WORLD_SHARDS=1` 才分着写；105 个测试；默认开要等断点指针把那步全账读去掉） |  | 本行手写补入（DSH 这台的 `live/` 快照与生成 MAP 那台不同，整表重跑会夹带无关的开关列改动） |

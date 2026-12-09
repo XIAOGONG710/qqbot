@@ -66,8 +66,11 @@ async function main(): Promise<void> {
   // 一整个进程的写罩在同一份租约里：跑完就放，抛错也放。
   // 另一个宿主同时在写这本账时，不排队、不并写，直接说清谁占着（取舍见 ADR 0355）。
   const gate = fileWriterGate(journalPath);
+  // 分片默认关：孪生实测 5000 行时 readAll 反而慢 10.5×，readRange 要到几万行才划算（ADR 0356 第 3 节）。
+  // 等断点指针把「每步读全账」那条路去掉以后再默认开。WORLD_SHARDS=1 可提前打开试。
+  const shards = process.env.WORLD_SHARDS === '1';
   try {
-    await gate.exclusive(() => run(gate, config, journalPath, args));
+    await gate.exclusive(() => run(gate, config, journalPath, args, shards));
   } catch (err) {
     if (err instanceof LeaseBusyError) {
       const holder = err.holderPid ? `PID ${err.holderPid}` : '写入者不详';
@@ -84,12 +87,14 @@ async function run(
   config: WorldConfig,
   journalPath: string,
   args: string[],
+  shards: boolean,
 ): Promise<void> {
   const json = args.includes('--json');
   const wantsAnswers = args.includes('--ask');
   const world = new World({
     config,
-    journal: fileJournal(journalPath, gate),
+    // 按日切分片，日期按她的时区切。默认关（见上面 WORLD_SHARDS 那段注释）；开着时老账本冻结在前，读照样读得到。
+    journal: fileJournal(journalPath, gate, { shards, zone: config.zone }),
     gate,
     weather: openMeteoSource({ lat: config.place.lat, lon: config.place.lon }),
   });
