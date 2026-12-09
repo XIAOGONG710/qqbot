@@ -312,3 +312,4 @@
 | [0354](0354-world-module.md) | 世界模块另起炉灶：`packages/world` 独立成包，先完善流程，接到 QQ 还是 DSH 不作考虑 | 推进中（第十一批 2026-12-09：95 个测试全过；写入侧单写者闸门见 [0355](0355-world-journal-single-writer.md)；不读真实资料、不接线上，与 `packages/bot` 里的旧世界代码并行） |  |  |
 | [0355](0355-world-journal-single-writer.md) | 世界账的单写者闸门：一次写操作一把进程间租约罩住「读→判重→写」，读不占 | 已落地（`packages/world/src/store/writer-gate.ts`，真子进程强杀探针跑通；还没接宿主，接线时按本文件用法接） |  |  |
 | [0356](0356-world-journal-date-shards.md) | 世界账按日分片：老账本冻结不搬，新行写 `days/<日期>.jsonl`；读永远兼容、合并不按 at 重排 | 已落地·**默认关**（`WORLD_SHARDS=1` 才分着写；105 个测试；默认开要等断点指针把那步全账读去掉） |  | 本行手写补入（DSH 这台的 `live/` 快照与生成 MAP 那台不同，整表重跑会夹带无关的开关列改动） |
+| [0357](0357-world-journal-lease-read-cache.md) | 世界账的租约内读缓存：缓存 `readAll()` 合并数组，同 token+epoch、文件大小、分片目录名单三判都过才命中 | 已落地（`packages/world/src/store/journal.ts`；116 个测试、20000 行探针 9 次读加速 8.0×；全账解析仍在，断点指针未做；world 还没接宿主） |  | 本行手写补入（同上，不整表重跑） |
