@@ -1,11 +1,12 @@
 /**
- * 世界账尾游标（第十四批）：租约内文件只追加时，只读新尾、只 parse 新行。
- * 要钉住：整本重读的四种失效证据（截短 / 分片名单变 / 分片模式下老账本变 / token、epoch 变）、
+ * 世界账尾游标（第十四批，第十七批按 0361 改了口径）：文件只追加时，只读新尾、只 parse 新行。
+ * 要钉住：整本重读的失效证据全在字节上（截短 / 分片名单变 / 分片模式下老账本变 / 同尺寸但 mtime 变了），
+ * **换租约本身不再作废旧游标**（跨租约命中、上一任写的行必须读得回来），
  * 半行不重复计也不吞、append 顺带推进游标、readRange miss 不建游标、onRead 分开报盘次与行数。
- * 全程合成数据，不碰真实角色资料；既有用例一个字没动，这里只加。
+ * 全程合成数据，不碰真实角色资料。
  */
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -104,7 +105,7 @@ test('分片目录多出一天：整本重读，新分片的行一条不少、�
   });
 });
 
-test('租约释放再重拿（新 token）：第一次读不拿上一任的游标', async () => {
+test('租约释放再重拿（新 token）：字节一字没动就续用上一任游标', async () => {
   const d = dir();
   const p = join(d, 'journal.jsonl');
   const gate = fileWriterGate(p);
@@ -121,13 +122,38 @@ test('租约释放再重拿（新 token）：第一次读不拿上一任的游�
   await gate.exclusive(async (lease) => {
     tokens.push(lease.token);
     reads.length = 0;
-    assert.deepEqual(await journal.readAll(), seed);
-    assert.equal(reads[0]?.parsedLines, seed.length, '换了 token 整本重读，没用上一任游标');
+    assert.deepEqual(await journal.readAll(), seed, '续用游标也不能少读一行');
+    // 0361：作废判据在字节上，不在「换没换租约」上——尺寸和时间戳都没变就是纯命中
+    assert.equal(reads[0]?.parsedLines, 0, '字节没动 → 跨租约纯命中');
   });
   assert.notEqual(tokens[0], tokens[1], '每次拿租约都是新 token');
 });
 
-test('崩溃接管（epoch 变大）：第一次读也不拿上一任的游标', async () => {
+test('上一任写过才释放：新租约第一次读必须把那几行读回来（0361 的核心安全性）', async () => {
+  const d = dir();
+  const p = join(d, 'journal.jsonl');
+  const gate = fileWriterGate(p);
+  const reads: ReadInfo[] = [];
+  const journal = fileJournal(p, gate, { onRead: (i) => { reads.push(i); } });
+  const seed = [tick(BASE), tick(BASE + 1)];
+  const late = tick(BASE + 2);
+  writeFileSync(p, lines(seed), 'utf8');
+
+  await gate.exclusive(async () => {
+    assert.deepEqual(await journal.readAll(), seed);
+  });
+  // 模拟上一任（或本进程外的写者）在两次租约之间往账本追加了一行
+  appendFileSync(p, lines([late]), 'utf8');
+
+  await gate.exclusive(async () => {
+    reads.length = 0;
+    assert.deepEqual(await journal.readAll(), [...seed, late], '上一任写下的必须读到');
+    assert.equal(reads[0]?.parsedLines, 1, '只补读新尾那一行，不整本重读');
+    assert.ok((reads[0]?.bytes ?? 0) > 0 && (reads[0]?.bytes ?? 0) < 200, '字节数只算新尾');
+  });
+});
+
+test('崩溃接管（epoch 变大）：上一任原地改写过就作废，只追加就补读新尾', async () => {
   const d = dir();
   const p = join(d, 'journal.jsonl');
   const lockPath = `${p}.lock`;
@@ -153,15 +179,46 @@ test('崩溃接管（epoch 变大）：第一次读也不拿上一任的游标',
   });
   assert.equal(firstEpoch, 4, '接管续了上任 epoch');
 
-  // 再摆一个过期锁：epoch 还要涨
+  // 再摆一个过期锁：epoch 还要涨；这次文件被上任追加过一行 → 新尾补读
   clock.value = T + 2 * (LEASE_STALE_MS + 1);
+  appendFileSync(p, lines([tick(BASE + 2)]), 'utf8');
   writeFileSync(lockPath, JSON.stringify({ pid: 424242, token: 'old-b', epoch: 10, acquiredAt: clock.value }), 'utf8');
   writeFileSync(`${lockPath}.hb`, JSON.stringify({ pid: 424242, token: 'old-b', at: clock.value - LEASE_STALE_MS - 1 }), 'utf8');
   await gate.exclusive(async (lease) => {
     assert.ok(lease.epoch > firstEpoch, '新一任 epoch 更大');
     reads.length = 0;
-    assert.deepEqual(await journal.readAll(), seed);
-    assert.equal(reads[0]?.parsedLines, seed.length, 'epoch 变了整本重读，不拿上任游标');
+    const rows = await journal.readAll();
+    assert.equal(rows.length, 3, '上一任追加的那行读回来了');
+    assert.equal(reads[0]?.parsedLines, 1, '按字节证据补新尾，不必整本重读');
+  });
+});
+
+test('原地同尺寸改写（改一个不改长度的修订）：mtime 变了 → 游标作废，整本重读', async () => {
+  const d = dir();
+  const p = join(d, 'journal.jsonl');
+  const gate = fileWriterGate(p);
+  const reads: ReadInfo[] = [];
+  const journal = fileJournal(p, gate, { onRead: (i) => { reads.push(i); } });
+  const a: JournalRecord = { type: 'receipt', at: BASE + 1, receipt: { at: BASE + 1, place: 'AAA' } };
+  const b: JournalRecord = { type: 'receipt', at: BASE + 2, receipt: { at: BASE + 2, place: 'BBB' } };
+  const one = line(a);
+  const two = line(b);
+  assert.equal(Buffer.byteLength(one), Buffer.byteLength(two), '构造前提：两行字节数相同，光比尺寸看不出被改过');
+  writeFileSync(p, one, 'utf8');
+
+  await gate.exclusive(async () => {
+    assert.equal((await journal.readAll()).length, 1);
+  });
+  // 外部把整行换成同长度的另一行，并把 mtime 推到后面（文件系统时间戳粒度可能比这次改写粗）
+  writeFileSync(p, two, 'utf8');
+  const st = statSync(p);
+  utimesSync(p, st.atime, new Date(st.mtimeMs + 5_000));
+
+  await gate.exclusive(async () => {
+    reads.length = 0;
+    const rows = await journal.readAll();
+    assert.deepEqual(rows, [b], '改写后的内容必须读到');
+    assert.equal(reads[0]?.parsedLines, 1, '尺寸没变但 mtime 变了 → 整本重读');
   });
 });
 

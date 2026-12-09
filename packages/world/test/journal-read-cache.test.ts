@@ -162,7 +162,7 @@ test('不给 gate：两次读都 cached:false，缓存压根不启用', async ()
   assert.deepEqual(reads.map((r) => r.cached), [false, false], '没闸门就不敢缓存');
 });
 
-test('换一次 exclusive：token 变了，不拿上一任的缓存，能看到上一任写的东西', async () => {
+test('换一次 exclusive：字节对得上就续用上一任缓存，上一任写的东西照样读到', async () => {
   const d = dir();
   const journalPath = join(d, 'journal.jsonl');
   const gate = fileWriterGate(journalPath);
@@ -180,13 +180,13 @@ test('换一次 exclusive：token 变了，不拿上一任的缓存，能看到�
     tokens.push(lease.token);
     reads.length = 0;
     const rows = await journal.readAll();
-    assert.deepEqual(rows.map((r) => r.at), [at]);
-    assert.equal(reads[0]?.cached, false, '换了租约就重读');
+    assert.deepEqual(rows.map((r) => r.at), [at], '0361：续用缓存也不能少读上一任写下的那一行');
+    assert.equal(reads[0]?.cached, true, '0361：文件一字没动，换租约不必重读');
   });
   assert.notEqual(tokens[0], tokens[1], '每次拿租约都是新 token');
 });
 
-test('崩溃接管：epoch 变大后不拿上任缓存，读到新任写的内容', async () => {
+test('崩溃接管：epoch 变大后照样读到上一任写下的内容（0361 起按字节证据续用缓存）', async () => {
   const d = dir();
   try {
     const journalPath = join(d, 'journal.jsonl');
@@ -226,7 +226,8 @@ test('崩溃接管：epoch 变大后不拿上任缓存，读到新任写的内�
       const rows = await journal.readAll();
       assert.deepEqual(rows.map((r) => r.at), [at], '读到上一任写下的内容');
       assert.equal(reads.length, 1);
-      assert.equal(reads[0]?.cached, false, '绝不拿上任的缓存答');
+      // 0361：接管这一任不因为「换了锁」就重读；能读到上一任那一行，靠的是 append 时验过的字节证据
+      assert.equal(reads[0]?.cached, true, '字节没动 → 接管也续用缓存');
     });
   } finally {
     rmSync(d, { recursive: true, force: true });

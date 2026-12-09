@@ -1,5 +1,6 @@
 /** 账本：只追加，不修改。世界的全部状态都能从这里重放出来。 */
 import { createReadStream } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { JournalRecord, Ms } from '../domain/types.ts';
@@ -49,7 +50,8 @@ export interface FileJournalOptions {
 }
 
 /**
- * 租约内的读缓存 + 尾游标。ADR 0357 去掉了同约重复读，这一层再去掉「每读一次全本 parse」：
+ * 读缓存 + 尾游标。ADR 0357 去掉了同约重复读，0358 去掉了「每读一次全本 parse」，
+ * 0361 把「只在本把租约内有效」换成按字节证据续用（见下面 ReadCache 的注释）。
  * 缓存的是 `readAll()` 那份合并数组；`cursors` 记每个文件已同步到哪个字节、贡献的记录落在数组的哪一段。
  * 命中且文件只追加时，只读新尾、只 parse 完整行、push 进对应段；其余情况整本重读。
  * 记录对象本身与调用方共享（现有调用方只读），只有外层数组每次都新给一份。
@@ -58,16 +60,22 @@ interface FileCursor {
   file: string;
   /** 已同步到的字节偏移，永远停在最后一个 `\n` 之后（半行不吞） */
   offset: number;
+  /** 建/推进游标那一刻文件的 mtimeMs；尺寸没变但时间戳变了 = 原地改写过，作废重读 */
+  mtimeMs: number;
   /** 该文件贡献的记录在 records 里的起始下标 */
   index: number;
   /** 该文件贡献的记录数 */
   count: number;
 }
 
+/**
+ * 读缓存。0357 定的是「只在持着租约那一段时间里有效」，本批（0361）改成
+ * **只要还持着某把租约、且每个文件的字节证据对得上就续用**，跨不跨租约无关：
+ * 作废判据全在内容上（分片名单、每文件尺寸、mtime、半行），不靠「换了一把锁」这件事本身。
+ * 写侧不受影响——append 仍旧 `assertHeld()` 拿锁文件验明正身（writer-gate.ts:314）。
+ */
 interface ReadCache {
   records: JournalRecord[];
-  token: string;
-  epoch: number;
   /** 分片目录名单；null = 单文件模式，'' = 分片模式但还没有分片 */
   shardNames: string | null;
   cursors: FileCursor[];
@@ -83,6 +91,8 @@ interface TailPart {
   cursor: FileCursor;
   from: number;
   to: number;
+  /** 这次 stat 看到的 mtimeMs，尾吃完要一并写回游标，否则下次误判成原地改写过 */
+  mtimeMs: number;
 }
 
 interface Parsed {
@@ -163,8 +173,16 @@ async function parseLines(file: string): Promise<Parsed> {
 /**
  * 建游标时的整本读：记录只取完整行，offset 停在最后一个 \n 之后。
  * 文件不存在按空处理；size 给真实字节数，供 onRead 报账。
+ * mtimeMs 是 0361 的作废证据之一：多一次 stat（60000 行 42 个分片实测总共 +0.5ms 上下），
+ * 换的是「别人原地改写过我也能看出来」——只看尺寸的话，改一个字不改长度的修订会被漏掉。
  */
-async function readWholeWithCursor(file: string): Promise<{ records: JournalRecord[]; size: number; offset: number } | null> {
+async function readWholeWithCursor(file: string): Promise<{ records: JournalRecord[]; size: number; offset: number; mtimeMs: number } | null> {
+  let st: Stats;
+  try {
+    st = await stat(file);
+  } catch {
+    return null;
+  }
   let buf: Buffer;
   try {
     buf = await readFile(file);
@@ -173,7 +191,7 @@ async function readWholeWithCursor(file: string): Promise<{ records: JournalReco
   }
   const lastNl = buf.lastIndexOf(0x0a);
   const offset = lastNl < 0 ? 0 : lastNl + 1;
-  return { records: parseText(buf.subarray(0, offset).toString('utf8')), size: buf.length, offset };
+  return { records: parseText(buf.subarray(0, offset).toString('utf8')), size: buf.length, offset, mtimeMs: st.mtimeMs };
 }
 
 /** 只读 [from, to) 这段新尾；读失败返回 null，调用方退化成整本重读。 */
@@ -260,43 +278,47 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       bytes += loaded[i]?.size ?? 0;
       parsedLines += recs.length;
       for (const r of recs) merged.push(r);
-      cursors.push({ file: files[i]!, offset: loaded[i]?.offset ?? 0, index: idx, count: recs.length });
+      cursors.push({ file: files[i]!, offset: loaded[i]?.offset ?? 0, mtimeMs: loaded[i]?.mtimeMs ?? 0, index: idx, count: recs.length });
       idx += recs.length;
     }
     return { records: merged, shardNames: shards ? files.slice(1).join('|') : null, cursors, bytes, parsedLines };
   };
   /**
-   * 缓存还能不能用、要不要读新尾。token/epoch、分片名单、截短都在这里一票否决，
-   * readAll / readRange / append 都走它，不许绕过。
+   * 缓存还能不能用、要不要读新尾。分片名单、截短、原地改写（尺寸没变但 mtime 变了）都在这里
+   * 一票否决，readAll / readRange / append 都走它，不许绕过。
+   * 0361 起这里**不再比 token/epoch**：换租约本身不是作废理由，字节证据才是。
+   * 但没持着租约就一个字节都不缓存——`gate.held()` 为空时照样整本重读。
    */
   const cacheOk = async (c: ReadCache): Promise<CacheDecision> => {
     // 没给闸门时压根不建缓存；这里再挡一道，防止谁误把缓存塞进来
     if (!gate) return { ok: false };
-    const held = gate.held();
-    if (!held || held.token !== c.token || held.epoch !== c.epoch) return { ok: false };
+    if (!gate.held()) return { ok: false };
     // 换一天会多出一个新分片：老文件大小都没变，光比大小看不出「多了个文件」，必须连目录名单一起比
     const currentNames = shards ? (await shardFiles()).join('|') : null;
     if (currentNames !== c.shardNames) return { ok: false };
     const parts: TailPart[] = [];
     for (const cur of c.cursors) {
-      let size: number;
+      let st: Stats | null;
       try {
-        size = (await stat(cur.file)).size;
+        st = await stat(cur.file);
       } catch (e) {
         // 建缓存时文件就不存在，按 0 算；别的 stat 错误宁可判过期
-        if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') size = 0;
+        if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') st = null;
         else return { ok: false };
       }
+      const size = st?.size ?? 0;
       if (size < cur.offset) return { ok: false }; // 被截短 / 换了文件，游标指到了不存在的字节
+      // 字节一个没多却换了时间戳：那是原地改写（改一个不改长度的修订），游标说不了它改了什么
+      if (st && size === cur.offset && st.mtimeMs !== cur.mtimeMs) return { ok: false };
       // 分片模式下老账本是冻结的，它变了（含凭空出现/消失）就整本重读，绝不当成新尾
       if (shards && cur.file === path && size !== cur.offset) return { ok: false };
-      if (size > cur.offset) parts.push({ cursor: cur, from: cur.offset, to: size });
+      if (size > cur.offset) parts.push({ cursor: cur, from: cur.offset, to: size, mtimeMs: st ? st.mtimeMs : cur.mtimeMs });
     }
     return parts.length ? { ok: true, mode: 'tail', parts } : { ok: true, mode: 'fresh' };
   };
   /** 把新尾里的完整行 parse 出来插进对应段；任一段读失败返回 null → 调用方整本重读 */
   const applyTail = async (c: ReadCache, parts: TailPart[]): Promise<{ bytes: number; parsedLines: number } | null> => {
-    const adds: Array<{ cursor: FileCursor; recs: JournalRecord[]; next: number }> = [];
+    const adds: Array<{ cursor: FileCursor; recs: JournalRecord[]; next: number; mtimeMs: number }> = [];
     let bytes = 0;
     let parsedLines = 0;
     for (const part of parts) {
@@ -307,7 +329,7 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       // 整段都没有 \n：是写了一半的片段，不 parse、不推进，等下次补全再整段读回来
       if (lastNl < 0) continue;
       const recs = parseText(buf.subarray(0, lastNl + 1).toString('utf8'));
-      adds.push({ cursor: part.cursor, recs, next: part.from + lastNl + 1 });
+      adds.push({ cursor: part.cursor, recs, next: part.from + lastNl + 1, mtimeMs: part.mtimeMs });
       parsedLines += recs.length;
     }
     // 从合并顺序末尾往前插，前面各段的 index 才不会被后面的插入带偏
@@ -318,6 +340,8 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       c.records.splice(at, 0, ...a.recs);
       a.cursor.count += a.recs.length;
       a.cursor.offset = a.next;
+      // 这段新尾是别人写的，mtime 也一起认下来；不认的话下次一比就是「尺寸没变但时间戳变了」，误判成原地改写
+      a.cursor.mtimeMs = a.mtimeMs;
     }
     let idx = 0;
     for (const cur of c.cursors) { cur.index = idx; idx += cur.count; }
@@ -339,15 +363,26 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
         }
         await ensure(dirname(path));
         await appendFile(path, line, 'utf8');
-        // 写盘成功后才 push 并推进游标；写失败不动缓存。记录对象直接共享（调用方只读）。
-        if (cache) {
-          cache.records.push(record);
-          const cur = cache.cursors[0];
-          if (cur) {
-            cur.offset += Buffer.byteLength(line, 'utf8');
-            cur.count += 1;
-          }
+        if (!cache) return;
+        // 写盘成功后再拿真实尺寸对账（和分片分支同一条口径，0359 定的）：必须正好等于
+        // 「游标 + 这行字节数」。差一个字节就是有人在我们验完之后塞过东西，行照写，游标不认。
+        const cur = cache.cursors[0];
+        let st: Stats | null;
+        try {
+          st = await stat(path);
+        } catch {
+          st = null;
         }
+        const lineBytes = Buffer.byteLength(line, 'utf8');
+        if (!cur || !st || st.size !== cur.offset + lineBytes) {
+          cache = null;
+          return;
+        }
+        // 记录对象直接共享（调用方只读）
+        cache.records.push(record);
+        cur.offset = st.size;
+        cur.mtimeMs = st.mtimeMs;
+        cur.count += 1;
         return;
       }
       // 分片模式也能推进游标：落到哪天、写了几个字节都自己知道。两条硬条件——
@@ -373,14 +408,15 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       await ensure(dir);
       await appendFile(target, line, 'utf8');
       if (!cache) return;
-      let sizeNow = -1;
+      let st: Stats | null;
       try {
-        sizeNow = (await stat(target)).size;
+        st = await stat(target);
       } catch {
-        keep = false;
+        st = null;
       }
+      const sizeNow = st?.size ?? -1;
       const lineBytes = Buffer.byteLength(line, 'utf8');
-      if (!keep || sizeNow !== (mine ? mine.offset : 0) + lineBytes) {
+      if (!keep || !st || sizeNow !== (mine ? mine.offset : 0) + lineBytes) {
         cache = null;
         return;
       }
@@ -388,9 +424,10 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       cache.records.push(record);
       if (mine) {
         mine.offset = sizeNow;
+        mine.mtimeMs = st.mtimeMs;
         mine.count += 1;
       } else if (cache.shardNames !== null) {
-        cache.cursors.push({ file: target, offset: sizeNow, index, count: 1 });
+        cache.cursors.push({ file: target, offset: sizeNow, mtimeMs: st.mtimeMs, index, count: 1 });
         cache.shardNames = `${cache.shardNames}|${target}`;
       } else {
         // 名单字段不全（正常走不到这条），从实重读
@@ -415,9 +452,11 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       }
       const loaded = await loadAll();
       if (gate) {
-        const held = gate.held();
-        if (held) cache = { records: loaded.records, token: held.token, epoch: held.epoch, shardNames: loaded.shardNames, cursors: loaded.cursors };
-        else cache = null;
+        // 建缓存只要求「此刻持着租约」，不把 token/epoch 记进缓存（0361）：
+        // 有效性由后面 cacheOk 的字节证据说话，换下一把租约也能接着用。
+        cache = gate.held()
+          ? { records: loaded.records, shardNames: loaded.shardNames, cursors: loaded.cursors }
+          : null;
       }
       // 老账本在前、分片按日期接在后面，不排序：单文件时代读出来的就是写入顺序，
       // 这里悄悄改成别的顺序等于动语义。loadAll 守的就是这个口径。
