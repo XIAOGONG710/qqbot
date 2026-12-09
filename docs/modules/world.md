@@ -24,6 +24,7 @@
 - `world/fact-resolution.ts`
 - `world/highlights.ts`
 - `world/weather.ts`
+- `world/climate.ts`
 - `world/air-quality.ts`
 - `world/daylight.ts`
 - `world/calendar.ts`

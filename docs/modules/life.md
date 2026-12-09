@@ -15,6 +15,7 @@
 - `life/self-pursuits.ts`
 - `life/money.ts`
 - `life/body.ts`
+- `body/body-state.ts`
 - `life/needs.ts`
 - `life/regulation.ts`
 - `life/motivation.ts`
