@@ -81,11 +81,11 @@ interface ReadCache {
   cursors: FileCursor[];
 }
 
-/** 缓存决策：invalid=整本重读；fresh=一字未变纯命中；tail=只读新尾 */
+/** 缓存决策：invalid=整本重读；fresh=一字未变纯命中；delta=只补差异（已有文件的新尾 + 目录末尾新增的分片） */
 type CacheDecision =
   | { ok: false }
   | { ok: true; mode: 'fresh' }
-  | { ok: true; mode: 'tail'; parts: TailPart[] };
+  | { ok: true; mode: 'delta'; parts: TailPart[]; added: string[] };
 
 interface TailPart {
   cursor: FileCursor;
@@ -284,8 +284,9 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
     return { records: merged, shardNames: shards ? files.slice(1).join('|') : null, cursors, bytes, parsedLines };
   };
   /**
-   * 缓存还能不能用、要不要读新尾。分片名单、截短、原地改写（尺寸没变但 mtime 变了）都在这里
-   * 一票否决，readAll / readRange / append 都走它，不许绕过。
+   * 缓存还能不能用、要补哪些差异（已有文件的新尾 + 目录末尾新增的分片）。截短、原地改写
+   * （尺寸没变但 mtime 变了）、分片名单对不上前缀都在这里一票否决，
+   * readAll / readRange / append 都走它，不许绕过。
    * 0361 起这里**不再比 token/epoch**：换租约本身不是作废理由，字节证据才是。
    * 但没持着租约就一个字节都不缓存——`gate.held()` 为空时照样整本重读。
    */
@@ -293,9 +294,19 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
     // 没给闸门时压根不建缓存；这里再挡一道，防止谁误把缓存塞进来
     if (!gate) return { ok: false };
     if (!gate.held()) return { ok: false };
-    // 换一天会多出一个新分片：老文件大小都没变，光比大小看不出「多了个文件」，必须连目录名单一起比
-    const currentNames = shards ? (await shardFiles()).join('|') : null;
-    if (currentNames !== c.shardNames) return { ok: false };
+    // 换一天会多出一个新分片。0358 的做法是「名单一变就整本重读」，可账本只要活着，
+    // 每过一天必然多一个文件——真跑一年就是每轮把七百多个分片全读一遍（实测 429.61ms/轮，
+    // 比分片之前还慢 37 倍）。名单变化不再一票否决，改成按前缀比：原来的名单必须一字不差
+    // 地还是现在名单的前头一段，多出来的只允许是排在末尾的新日期文件；否则（少了、改了名、
+    // 中间插了更早的一天）照旧整本重读。
+    let added: string[] = [];
+    if (shards) {
+      const now = await shardFiles();
+      const before = c.shardNames ? c.shardNames.split('|') : [];
+      if (now.length < before.length) return { ok: false };
+      for (let i = 0; i < before.length; i++) if (now[i] !== before[i]) return { ok: false };
+      added = now.slice(before.length);
+    }
     const parts: TailPart[] = [];
     for (const cur of c.cursors) {
       let st: Stats | null;
@@ -314,7 +325,24 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       if (shards && cur.file === path && size !== cur.offset) return { ok: false };
       if (size > cur.offset) parts.push({ cursor: cur, from: cur.offset, to: size, mtimeMs: st ? st.mtimeMs : cur.mtimeMs });
     }
-    return parts.length ? { ok: true, mode: 'tail', parts } : { ok: true, mode: 'fresh' };
+    return parts.length || added.length ? { ok: true, mode: 'delta', parts, added } : { ok: true, mode: 'fresh' };
+  };
+  /** 目录末尾新增的分片：整本读它们，接在合并顺序末尾，并给它们建游标。任一文件读不到 → null，调用方整本重读 */
+  const applyAdded = async (c: ReadCache, added: string[]): Promise<{ bytes: number; parsedLines: number } | null> => {
+    const loaded = await mapPool(added, (file) => readWholeWithCursor(file));
+    let bytes = 0;
+    let parsedLines = 0;
+    for (let i = 0; i < added.length; i++) {
+      const one = loaded[i];
+      const file = added[i];
+      if (!one || !file) return null;
+      bytes += one.size;
+      parsedLines += one.records.length;
+      c.records.push(...one.records);
+      c.cursors.push({ file, offset: one.offset, mtimeMs: one.mtimeMs, index: c.records.length - one.records.length, count: one.records.length });
+      c.shardNames = c.shardNames ? `${c.shardNames}|${file}` : file;
+    }
+    return { bytes, parsedLines };
   };
   /** 把新尾里的完整行 parse 出来插进对应段；任一段读失败返回 null → 调用方整本重读 */
   const applyTail = async (c: ReadCache, parts: TailPart[]): Promise<{ bytes: number; parsedLines: number } | null> => {
@@ -346,6 +374,17 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
     let idx = 0;
     for (const cur of c.cursors) { cur.index = idx; idx += cur.count; }
     return { bytes, parsedLines };
+  };
+  /** 把一次 delta 全吃完：先补已有文件的新尾（它们排在前面），再接目录末尾的新分片 */
+  const applyDelta = async (
+    c: ReadCache,
+    d: { parts: TailPart[]; added: string[] },
+  ): Promise<{ bytes: number; parsedLines: number } | null> => {
+    const tail = d.parts.length ? await applyTail(c, d.parts) : { bytes: 0, parsedLines: 0 };
+    if (!tail) return null;
+    const grow = d.added.length ? await applyAdded(c, d.added) : { bytes: 0, parsedLines: 0 };
+    if (!grow) return null;
+    return { bytes: tail.bytes + grow.bytes, parsedLines: tail.parsedLines + grow.parsedLines };
   };
   let cache: ReadCache | null = null;
   return {
@@ -395,7 +434,7 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
         // 字节顺序（它的行在前、我们这行在后）才和数组顺序一致。
         const decision = await cacheOk(cache);
         if (!decision.ok) cache = null;
-        else if (decision.mode === 'tail' && !(await applyTail(cache, decision.parts))) cache = null;
+        else if (decision.mode === 'delta' && !(await applyDelta(cache, decision))) cache = null;
       }
       const mine = cache?.cursors.find((c) => c.file === target);
       const last = cache?.cursors[cache.cursors.length - 1];
@@ -428,7 +467,7 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
         mine.count += 1;
       } else if (cache.shardNames !== null) {
         cache.cursors.push({ file: target, offset: sizeNow, mtimeMs: st.mtimeMs, index, count: 1 });
-        cache.shardNames = `${cache.shardNames}|${target}`;
+        cache.shardNames = cache.shardNames ? `${cache.shardNames}|${target}` : target;
       } else {
         // 名单字段不全（正常走不到这条），从实重读
         cache = null;
@@ -442,7 +481,7 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
             emit(0, true, 0, 0);
             return [...cache.records];
           }
-          const applied = await applyTail(cache, decision.parts);
+          const applied = await applyDelta(cache, decision);
           if (applied) {
             emit(applied.bytes, false, applied.parsedLines, applied.bytes);
             return [...cache.records];

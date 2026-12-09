@@ -81,7 +81,7 @@ test('外部追加一行：只 parse 新增行、只读新尾字节；外部截�
   });
 });
 
-test('分片目录多出一天：整本重读，新分片的行一条不少、老前新后', async () => {
+test('分片目录末尾多出一天：只读新分片，老账本不再整本重读', async () => {
   const d = dir();
   const p = join(d, 'journal.jsonl');
   const gate = fileWriterGate(p);
@@ -101,7 +101,36 @@ test('分片目录多出一天：整本重读，新分片的行一条不少、�
     reads.length = 0;
     const after = await journal.readAll();
     assert.deepEqual(after, [legacy, day1, day2a, day2b], '新分片行一条不少，老前新后不重排');
-    assert.equal(reads[0]?.parsedLines, 4, '目录名单变了 → 整本重读，没有部分结果');
+    // 0362：名单只长尾巴 → 只读新增那两个分片的字节（老账本那 1 行不再 parse）。
+    // 改之前这里是整本重读 parsedLines=4；账本一年长 365 个分片，每轮全读实测 429ms/轮。
+    assert.equal(reads[0]?.parsedLines, 3, '只补新分片里的三行，老账本那行不重读');
+    assert.equal(reads[0]?.cached, false, '确实读了盘');
+    const again = await journal.readAll();
+    assert.deepEqual(again, [legacy, day1, day2a, day2b]);
+    assert.equal(reads[1]?.cached, true, '新分片的游标建好了，下一轮纯命中');
+  });
+});
+
+test('分片目录中间插进一天（补写过去的日期）：名单前缀对不上，整本重读', async () => {
+  const d = dir();
+  const p = join(d, 'journal.jsonl');
+  const gate = fileWriterGate(p);
+  const reads: ReadInfo[] = [];
+  const journal = fileJournal(p, gate, { shards: true, zone: ZONE, onRead: (i) => { reads.push(i); } });
+  const legacy = tick(BASE);
+  mkdirSync(join(d, 'days'), { recursive: true });
+  writeFileSync(p, line(legacy), 'utf8');
+  writeFileSync(join(d, 'days', '2026-01-02.jsonl'), line(tick(BASE + 86_400_000)), 'utf8');
+
+  await gate.exclusive(async () => {
+    assert.equal((await journal.readAll()).length, 2);
+    // 外部往更早的一天塞了个分片：合并顺序里它要插在中间，增量拼不出来
+    writeFileSync(join(d, 'days', '2026-01-01.jsonl'), line(tick(BASE + 3_600_000)), 'utf8');
+    reads.length = 0;
+    const after = await journal.readAll();
+    assert.equal(after.length, 3, '补的那行也得读到，一条不能少');
+    assert.equal(reads[0]?.parsedLines, 3, '新增分片排在中间 → 整本重读，不走增量');
+    assert.deepEqual(after.map((r) => r.at), [BASE, BASE + 3_600_000, BASE + 86_400_000].map((at) => tick(at).at));
   });
 });
 

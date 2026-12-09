@@ -89,7 +89,9 @@ test('租约内 append 后再读：单文件命中并带上新的；分片作废
     assert.ok(lines(journalPath).includes(JSON.stringify(tick(t2))), '记录确实落了盘');
   }
 
-  // 分片：cache 作废，下次重读
+  // 分片：append 自己把新分片记进名单和游标（0359），所以缓存照样续用。
+  // 从前这里断的是 cached=false——原因是 cache.shardNames 初值 '' 被拼成 "|path"，
+  // 跟目录里真实的 "path" 对不上，白重读了一遍（0362 修掉这个前导竖线）。
   {
     const d = dir();
     const journalPath = join(d, 'journal.jsonl');
@@ -102,8 +104,8 @@ test('租约内 append 后再读：单文件命中并带上新的；分片作废
       await journal.append(tick(t2));
       reads.length = 0;
       const after = await journal.readAll();
-      assert.deepEqual(after.map((r) => r.at), [t1, t2], '分片重读能看到刚写的');
-      assert.equal(reads[0]?.cached, false, '分片 append 让缓存作废');
+      assert.deepEqual(after.map((r) => r.at), [t1, t2], '刚写的分片行看得见');
+      assert.equal(reads[0]?.cached, true, '自己 append 的分片自己知道，不必重读');
     });
   }
 });
