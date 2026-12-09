@@ -1,4 +1,5 @@
 /** 账本：只追加，不修改。世界的全部状态都能从这里重放出来。 */
+import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { JournalRecord, Ms } from '../domain/types.ts';
@@ -17,6 +18,17 @@ export interface Journal {
   readRange(from: Ms): Promise<JournalRecord[]>;
 }
 
+/** 调试回调的载荷。探针与测试靠 parsedLines 分开数「读了几次盘」和「真解析了几行」。 */
+export interface ReadInfo {
+  file: string;
+  bytes: number;
+  cached: boolean;
+  /** 本次真解析了几行：整本重读=整本行数，尾读=新增行数，纯命中=0 */
+  parsedLines: number;
+  /** 本次从新尾读到的字节数；整本重读与纯命中记 0 */
+  tailBytes: number;
+}
+
 export interface FileJournalOptions {
   /**
    * 按日落盘到 `<dir>/<本地日期>.jsonl`。默认关——关着就是原来的单文件行为，
@@ -31,27 +43,46 @@ export interface FileJournalOptions {
   /**
    * 调试用：每次 readAll/readRange 真去读盘还是命中缓存。给测试和探针用，生产可以不传。
    * `cached: true` 表示这次没读文件内容（stat 不算读内容），`bytes` 给 0；
-   * `file` 固定是账本路径，当个标签用。
+   * 尾读时 `cached: false` 但 `tailBytes` 只是新尾那一段，`parsedLines` 只是新增行。
    */
-  onRead?: (info: { file: string; bytes: number; cached: boolean }) => void;
+  onRead?: (info: ReadInfo) => void;
 }
 
 /**
- * 租约内的读缓存。建缓存时必须手上有租约；缓存的是 `readAll()` 那份合并后的记录数组，
- * 不是原始行，所以命中时省掉的是整本 readFile + JSON.parse。
+ * 租约内的读缓存 + 尾游标。ADR 0357 去掉了同约重复读，这一层再去掉「每读一次全本 parse」：
+ * 缓存的是 `readAll()` 那份合并数组；`cursors` 记每个文件已同步到哪个字节、贡献的记录落在数组的哪一段。
+ * 命中且文件只追加时，只读新尾、只 parse 完整行、push 进对应段；其余情况整本重读。
  * 记录对象本身与调用方共享（现有调用方只读），只有外层数组每次都新给一份。
  */
+interface FileCursor {
+  file: string;
+  /** 已同步到的字节偏移，永远停在最后一个 `\n` 之后（半行不吞） */
+  offset: number;
+  /** 该文件贡献的记录在 records 里的起始下标 */
+  index: number;
+  /** 该文件贡献的记录数 */
+  count: number;
+}
+
 interface ReadCache {
   records: JournalRecord[];
   token: string;
   epoch: number;
-  /** 每个参与合并的文件的期望字节数；文件本来不存在也记 0 */
-  sizes: Map<string, number>;
-  /**
-   * 分片模式下建缓存时看到的分片文件名（升序拼一串）。只比对各文件大小不够：
-   * 换了一天时会**多出一个新文件**，那些文件一个都没变、大小也没变，光看 sizes 会误判成有效。
-   */
+  /** 分片目录名单；null = 单文件模式，'' = 分片模式但还没有分片 */
   shardNames: string | null;
+  cursors: FileCursor[];
+}
+
+/** 缓存决策：invalid=整本重读；fresh=一字未变纯命中；tail=只读新尾 */
+type CacheDecision =
+  | { ok: false }
+  | { ok: true; mode: 'fresh' }
+  | { ok: true; mode: 'tail'; parts: TailPart[] };
+
+interface TailPart {
+  cursor: FileCursor;
+  from: number;
+  to: number;
 }
 
 interface Parsed {
@@ -77,14 +108,11 @@ function isRealDayKey(key: string): boolean {
 const warnedDirs = new Set<string>();
 const warnedZone = new Set<string>();
 
-async function parseLines(file: string): Promise<Parsed> {
-  let buf: Buffer;
-  try {
-    buf = await readFile(file);
-  } catch {
-    return { records: [], bytes: 0 };
-  }
-  const text = buf.toString('utf8');
+/**
+ * 只认「以 \n 结尾」的完整行：尾部没换行的半个片段留着，下次被补全时再读，
+ * 这样既不重复计行、也不会把写了一半的 JSON 当成一条记录。坏行照旧跳过。
+ */
+function parseText(text: string): JournalRecord[] {
   const out: JournalRecord[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
@@ -95,7 +123,51 @@ async function parseLines(file: string): Promise<Parsed> {
       // 坏了的一行跳过，不让它拖垮整本账
     }
   }
-  return { records: out, bytes: buf.length };
+  return out;
+}
+
+/** readRange 用的老路：整本读、parse 全部片段（含末行无换行的情况）。 */
+async function parseLines(file: string): Promise<Parsed> {
+  let buf: Buffer;
+  try {
+    buf = await readFile(file);
+  } catch {
+    return { records: [], bytes: 0 };
+  }
+  return { records: parseText(buf.toString('utf8')), bytes: buf.length };
+}
+
+/**
+ * 建游标时的整本读：记录只取完整行，offset 停在最后一个 \n 之后。
+ * 文件不存在按空处理；size 给真实字节数，供 onRead 报账。
+ */
+async function readWholeWithCursor(file: string): Promise<{ records: JournalRecord[]; size: number; offset: number } | null> {
+  let buf: Buffer;
+  try {
+    buf = await readFile(file);
+  } catch {
+    return null;
+  }
+  const lastNl = buf.lastIndexOf(0x0a);
+  const offset = lastNl < 0 ? 0 : lastNl + 1;
+  return { records: parseText(buf.subarray(0, offset).toString('utf8')), size: buf.length, offset };
+}
+
+/** 只读 [from, to) 这段新尾；读失败返回 null，调用方退化成整本重读。 */
+function readTail(file: string, from: number, to: number): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const done = (value: Buffer | null): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const stream = createReadStream(file, { start: from, end: to - 1 });
+    stream.on('data', (chunk) => { chunks.push(Buffer.from(chunk)); });
+    stream.on('end', () => done(Buffer.concat(chunks)));
+    stream.on('error', () => done(null));
+  });
 }
 
 export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOptions = {}): Journal {
@@ -139,44 +211,92 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
   };
   const onRead = opts.onRead;
   /** 命中/未命中都喊一次，探针才数得清；命中时压根没读内容，bytes 给 0 */
-  const emit = (bytes: number, cached: boolean): void => {
-    onRead?.({ file: path, bytes, cached });
+  const emit = (bytes: number, cached: boolean, parsedLines: number, tailBytes: number): void => {
+    onRead?.({ file: path, bytes, cached, parsedLines, tailBytes });
   };
   /** 一次 readAll 的全量口径：老账本在前、分片按日期接在后面，不排序 */
-  const loadAll = async (): Promise<{ records: JournalRecord[]; sizes: Map<string, number>; bytes: number; shardNames: string | null }> => {
-    const sizes = new Map<string, number>();
+  const loadAll = async (): Promise<{
+    records: JournalRecord[];
+    shardNames: string | null;
+    cursors: FileCursor[];
+    bytes: number;
+    parsedLines: number;
+  }> => {
     let bytes = 0;
+    let parsedLines = 0;
+    const cursors: FileCursor[] = [];
     const take = async (file: string): Promise<JournalRecord[]> => {
-      const parsed = await parseLines(file);
-      sizes.set(file, parsed.bytes);
-      bytes += parsed.bytes;
-      return parsed.records;
+      const loaded = await readWholeWithCursor(file);
+      bytes += loaded?.size ?? 0;
+      const recs = loaded?.records ?? [];
+      parsedLines += recs.length;
+      cursors.push({ file, offset: loaded?.offset ?? 0, index: 0, count: recs.length });
+      return recs;
     };
     const merged: JournalRecord[] = await take(path);
     let names: string | null = null;
     if (shards) { const files = await shardFiles(); names = files.join('|'); for (const file of files) merged.push(...(await take(file))); }
-    return { records: merged, sizes, bytes, shardNames: names };
+    let idx = 0;
+    for (const c of cursors) { c.index = idx; idx += c.count; }
+    return { records: merged, shardNames: names, cursors, bytes, parsedLines };
   };
-  /** 缓存能不能用：同一个租约 + 每个参与合并的文件大小都没变。三条缺一不可 */
-  const cacheOk = async (c: ReadCache): Promise<boolean> => {
+  /**
+   * 缓存还能不能用、要不要读新尾。token/epoch、分片名单、截短都在这里一票否决，
+   * readAll / readRange / append 都走它，不许绕过。
+   */
+  const cacheOk = async (c: ReadCache): Promise<CacheDecision> => {
     // 没给闸门时压根不建缓存；这里再挡一道，防止谁误把缓存塞进来
-    if (!gate) return false;
+    if (!gate) return { ok: false };
     const held = gate.held();
-    if (!held || held.token !== c.token || held.epoch !== c.epoch) return false;
-    // 换一天时会多出一个新分片：老文件大小都没变，光比大小看不出「多了个文件」，必须连目录名单一起比
-    if (c.shardNames !== null && (await shardFiles()).join('|') !== c.shardNames) return false;
-    for (const [file, expected] of c.sizes) {
+    if (!held || held.token !== c.token || held.epoch !== c.epoch) return { ok: false };
+    // 换一天会多出一个新分片：老文件大小都没变，光比大小看不出「多了个文件」，必须连目录名单一起比
+    const currentNames = shards ? (await shardFiles()).join('|') : null;
+    if (currentNames !== c.shardNames) return { ok: false };
+    const parts: TailPart[] = [];
+    for (const cur of c.cursors) {
       let size: number;
       try {
-        size = (await stat(file)).size;
+        size = (await stat(cur.file)).size;
       } catch (e) {
         // 建缓存时文件就不存在，按 0 算；别的 stat 错误宁可判过期
         if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') size = 0;
-        else return false;
+        else return { ok: false };
       }
-      if (size !== expected) return false;
+      if (size < cur.offset) return { ok: false }; // 被截短 / 换了文件，游标指到了不存在的字节
+      // 分片模式下老账本是冻结的，它变了（含凭空出现/消失）就整本重读，绝不当成新尾
+      if (shards && cur.file === path && size !== cur.offset) return { ok: false };
+      if (size > cur.offset) parts.push({ cursor: cur, from: cur.offset, to: size });
     }
-    return true;
+    return parts.length ? { ok: true, mode: 'tail', parts } : { ok: true, mode: 'fresh' };
+  };
+  /** 把新尾里的完整行 parse 出来插进对应段；任一段读失败返回 null → 调用方整本重读 */
+  const applyTail = async (c: ReadCache, parts: TailPart[]): Promise<{ bytes: number; parsedLines: number } | null> => {
+    const adds: Array<{ cursor: FileCursor; recs: JournalRecord[]; next: number }> = [];
+    let bytes = 0;
+    let parsedLines = 0;
+    for (const part of parts) {
+      const buf = await readTail(part.cursor.file, part.from, part.to);
+      if (buf === null) return null;
+      bytes += buf.length;
+      const lastNl = buf.lastIndexOf(0x0a);
+      // 整段都没有 \n：是写了一半的片段，不 parse、不推进，等下次补全再整段读回来
+      if (lastNl < 0) continue;
+      const recs = parseText(buf.subarray(0, lastNl + 1).toString('utf8'));
+      adds.push({ cursor: part.cursor, recs, next: part.from + lastNl + 1 });
+      parsedLines += recs.length;
+    }
+    // 从合并顺序末尾往前插，前面各段的 index 才不会被后面的插入带偏
+    for (let i = adds.length - 1; i >= 0; i--) {
+      const a = adds[i];
+      if (!a) continue;
+      const at = a.cursor.index + a.cursor.count;
+      c.records.splice(at, 0, ...a.recs);
+      a.cursor.count += a.recs.length;
+      a.cursor.offset = a.next;
+    }
+    let idx = 0;
+    for (const cur of c.cursors) { cur.index = idx; idx += cur.count; }
+    return { bytes, parsedLines };
   };
   let cache: ReadCache | null = null;
   return {
@@ -186,15 +306,22 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       gate?.assertHeld();
       const line = `${JSON.stringify(record)}\n`;
       if (!shards) {
-        // 写之前先验一次：绕过闸门的外部写入若改过文件，不能把它的大小「认领」进缓存，
-        // 否则下次 stat 对得上、缓存里却缺了那几行。
-        if (cache && !(await cacheOk(cache))) cache = null;
+        // 写之前先验一次：外部若动过文件就作废旧游标，不能把它的字节「认领」进缓存。
+        // 只有 fresh（每个文件大小都等于游标）才接着 push + 推进偏移。
+        if (cache) {
+          const decision = await cacheOk(cache);
+          if (!(decision.ok && decision.mode === 'fresh')) cache = null;
+        }
         await ensure(dirname(path));
         await appendFile(path, line, 'utf8');
-        // 写盘成功后才 push；写失败不动缓存。记录对象直接共享（调用方只读）。
+        // 写盘成功后才 push 并推进游标；写失败不动缓存。记录对象直接共享（调用方只读）。
         if (cache) {
           cache.records.push(record);
-          cache.sizes.set(path, (cache.sizes.get(path) ?? 0) + Buffer.byteLength(line, 'utf8'));
+          const cur = cache.cursors[0];
+          if (cur) {
+            cur.offset += Buffer.byteLength(line, 'utf8');
+            cur.count += 1;
+          }
         }
         return;
       }
@@ -204,30 +331,47 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       await appendFile(join(dir, `${localDateKey(record.at, zone)}.jsonl`), line, 'utf8');
     },
     async readAll() {
-      if (cache && await cacheOk(cache)) {
-        emit(0, true);
-        return [...cache.records];
+      if (cache) {
+        const decision = await cacheOk(cache);
+        if (decision.ok) {
+          if (decision.mode === 'fresh') {
+            emit(0, true, 0, 0);
+            return [...cache.records];
+          }
+          const applied = await applyTail(cache, decision.parts);
+          if (applied) {
+            emit(applied.bytes, false, applied.parsedLines, applied.bytes);
+            return [...cache.records];
+          }
+          // 新尾读失败：掉到下面整本重读，绝不拿半截结果答
+        }
       }
       const loaded = await loadAll();
       if (gate) {
         const held = gate.held();
-        if (held) cache = { records: loaded.records, token: held.token, epoch: held.epoch, sizes: loaded.sizes, shardNames: loaded.shardNames };
+        if (held) cache = { records: loaded.records, token: held.token, epoch: held.epoch, shardNames: loaded.shardNames, cursors: loaded.cursors };
+        else cache = null;
       }
       // 老账本在前、分片按日期接在后面，不排序：单文件时代读出来的就是写入顺序，
       // 这里悄悄改成别的顺序等于动语义。loadAll 守的就是这个口径。
-      emit(loaded.bytes, false);
+      emit(loaded.bytes, false, loaded.parsedLines, 0);
       return [...loaded.records];
     },
     async readRange(from) {
-      if (cache && await cacheOk(cache)) {
-        emit(0, true);
-        // 缓存是整本合并数组，按同一个 at 口径筛；filter 本身就给新数组
-        return cache.records.filter((r) => r.at >= from);
+      if (cache) {
+        const decision = await cacheOk(cache);
+        // 只有一字未变才用整本缓存筛；有新尾时走老路，不拿部分结果建游标
+        if (decision.ok && decision.mode === 'fresh') {
+          emit(0, true, 0, 0);
+          return cache.records.filter((r) => r.at >= from);
+        }
       }
       let bytes = 0;
+      let parsedLines = 0;
       const take = async (file: string): Promise<JournalRecord[]> => {
         const parsed = await parseLines(file);
         bytes += parsed.bytes;
+        parsedLines += parsed.records.length;
         return parsed.records;
       };
       let merged: JournalRecord[] = await take(path);
@@ -236,7 +380,7 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       }
       // 命中不了就照老路读，不拿 readRange 的部分结果建缓存——分片模式它只覆盖了 from 那天起的文件，
       // 拿它当整本会让后面的 readAll 漏掉老记录。
-      emit(bytes, false);
+      emit(bytes, false, parsedLines, 0);
       return merged.filter((r) => r.at >= from);
     },
   };
