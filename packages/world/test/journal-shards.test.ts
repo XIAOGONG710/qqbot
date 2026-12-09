@@ -198,3 +198,48 @@ test('闸门罩住分片写入：没持锁连目录都不造', async () => {
   });
   assert.equal(linesOf(join(d, 'days', '2026-12-08.jsonl')).length, 1);
 });
+
+// 第十六批：整本读改成并发发出去（保序分池），这里钉两件事——并发不能打乱合并顺序；
+// parseText 去掉逐行 trim 之后，CRLF / 空行 / 坏行的取舍结果跟原来一模一样。
+test('四十个分片并发读：合并顺序仍是老账本在前、分片按日期升序', async () => {
+  const d = dir();
+  const journalPath = join(d, 'journal.jsonl');
+  const dayDir = join(d, 'days');
+  mkdirSync(dayDir, { recursive: true });
+  const keyOf = (n: number) => new Date(Date.UTC(2026, 4, 1 + n)).toISOString().slice(0, 10);
+  // 老账本装 cutoff 之前的两天，分片装 40 天，故意让分片日期跨过整月
+  writeFileSync(journalPath, [shanghai('2026-04-28', '09:00'), shanghai('2026-04-29', '21:00')].map((at) => `${JSON.stringify(tick(at))}\n`).join(''), 'utf8');
+  for (let n = 0; n < 40; n++) {
+    const key = keyOf(n);
+    const recs = [shanghai(key, '00:30'), shanghai(key, '08:00'), shanghai(key, '20:00')];
+    writeFileSync(join(dayDir, `${key}.jsonl`), recs.map((at) => `${JSON.stringify(tick(at))}\n`).join(''), 'utf8');
+  }
+  const rows = await fileJournal(journalPath, undefined, { shards: true, zone: ZONE }).readAll();
+  assert.equal(rows.length, 2 + 40 * 3, '一个都不能漏');
+  const keys = rows.map((r) => localDateKey(r.at, ZONE));
+  assert.deepEqual(keys.slice(0, 2), ['2026-04-28', '2026-04-29'], '老账本永远在最前');
+  for (let i = 2; i < keys.length; i++) assert.ok(keys[i]! >= keys[i - 1]!, `第 ${i} 条把顺序打乱了：${keys[i - 1]} → ${keys[i]}`);
+  assert.deepEqual([...new Set(keys.slice(2))], Array.from({ length: 40 }, (_, n) => keyOf(n)), '分片按日期升序，每天三条连着');
+});
+
+test('分片里的 CRLF、空行、坏行：能读的照旧读，坏的一行拖不垮整本', async () => {
+  const d = dir();
+  const journalPath = join(d, 'journal.jsonl');
+  const dayDir = join(d, 'days');
+  mkdirSync(dayDir, { recursive: true });
+  const a = shanghai('2026-07-01', '08:00');
+  const b = shanghai('2026-07-01', '19:30');
+  const c = shanghai('2026-07-01', '22:00');
+  const junk = [
+    `${JSON.stringify(tick(a))}\r\n`, // CRLF 行（外部编辑器写出来的）
+    '\r\n',                            // 空行
+    '\t   \n',                         // 只有空白的一行
+    '{"note":"半截的片段 {\n',          // 行内再套 { 的坏行
+    `   ${JSON.stringify(tick(b))}   \n`, // 前后带空白的一行好数据
+    `${JSON.stringify(tick(c))}`,      // 末行没有换行：留着下次补，这次不读
+  ].join('');
+  writeFileSync(join(dayDir, '2026-07-01.jsonl'), junk, 'utf8');
+  const rows = await fileJournal(journalPath, undefined, { shards: true, zone: ZONE }).readAll();
+  assert.deepEqual(rows.map((r) => r.at), [a, b], 'CRLF 和带空白的行读得出来，坏行与末行无换行的片段跳过');
+});
+

@@ -94,6 +94,28 @@ interface Parsed {
 const SHARD_NAME = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
 
 /**
+ * 并发读的分池上限。不封顶的话，账本长到几年就有上千个分片，
+ * 一次全发出去是同时开上千个 fd——不是快慢问题，是会 EMFILE。
+ * 8 个一路走已经把 I/O 延迟叠得差不多，再大收益也平了。
+ */
+const READ_POOL = 8;
+
+/** 按分池并发跑 fn，结果保持原顺序（分片顺序就是合并顺序，不能让谁先回来决定） */
+async function mapPool<T, R>(items: readonly T[], fn: (item: T) => Promise<R>, limit = READ_POOL): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+/**
  * 形状对还不够：`2026-13-99.jsonl` 合正则却不是日历上的一天（孪生实测，见 ADR 0356 第 4 节）。
  * 「是不是真实存在的一天」只在 `parseDateKey` 里判一次（`src/domain/time.ts`），这里不另写一套。
  */
@@ -111,14 +133,15 @@ const warnedZone = new Set<string>();
 /**
  * 只认「以 \n 结尾」的完整行：尾部没换行的半个片段留着，下次被补全时再读，
  * 这样既不重复计行、也不会把写了一半的 JSON 当成一条记录。坏行照旧跳过。
+ * 不做逐行 trim：纯空行 JSON.parse 一样抛错，跳过的结果相同；带回车换行的行 JSON.parse 也认
+ * （值后面的空白不算语法错误），少一次字符串分配，60000 行的账就少 60000 次。
  */
 function parseText(text: string): JournalRecord[] {
   const out: JournalRecord[] = [];
   for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+    if (!line) continue;
     try {
-      out.push(JSON.parse(trimmed) as JournalRecord);
+      out.push(JSON.parse(line) as JournalRecord);
     } catch {
       // 坏了的一行跳过，不让它拖垮整本账
     }
@@ -225,20 +248,22 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
     let bytes = 0;
     let parsedLines = 0;
     const cursors: FileCursor[] = [];
-    const take = async (file: string): Promise<JournalRecord[]> => {
-      const loaded = await readWholeWithCursor(file);
-      bytes += loaded?.size ?? 0;
-      const recs = loaded?.records ?? [];
-      parsedLines += recs.length;
-      cursors.push({ file, offset: loaded?.offset ?? 0, index: 0, count: recs.length });
-      return recs;
-    };
-    const merged: JournalRecord[] = await take(path);
-    let names: string | null = null;
-    if (shards) { const files = await shardFiles(); names = files.join('|'); for (const file of files) merged.push(...(await take(file))); }
+    // 一次整本读要摸十几个甚至几十个分片。串行 await 就是把这点 I/O 延迟一个个加起来
+    // （60000 行 42 个分片实测 100ms，其中光排队就占掉三成），改成并发发出去、按原顺序装配。
+    // 顺序不能乱：老账本在最前、分片按日期升序接在后面，游标的 index 也照这个顺序算。
+    const files = shards ? [path, ...(await shardFiles())] : [path];
+    const loaded = await mapPool(files, (file) => readWholeWithCursor(file));
+    const merged: JournalRecord[] = [];
     let idx = 0;
-    for (const c of cursors) { c.index = idx; idx += c.count; }
-    return { records: merged, shardNames: names, cursors, bytes, parsedLines };
+    for (let i = 0; i < files.length; i++) {
+      const recs = loaded[i]?.records ?? [];
+      bytes += loaded[i]?.size ?? 0;
+      parsedLines += recs.length;
+      for (const r of recs) merged.push(r);
+      cursors.push({ file: files[i]!, offset: loaded[i]?.offset ?? 0, index: idx, count: recs.length });
+      idx += recs.length;
+    }
+    return { records: merged, shardNames: shards ? files.slice(1).join('|') : null, cursors, bytes, parsedLines };
   };
   /**
    * 缓存还能不能用、要不要读新尾。token/epoch、分片名单、截短都在这里一票否决，
@@ -410,15 +435,15 @@ export function fileJournal(path: string, gate?: WriterGate, opts: FileJournalOp
       }
       let bytes = 0;
       let parsedLines = 0;
-      const take = async (file: string): Promise<JournalRecord[]> => {
-        const parsed = await parseLines(file);
-        bytes += parsed.bytes;
-        parsedLines += parsed.records.length;
-        return parsed.records;
-      };
-      let merged: JournalRecord[] = await take(path);
-      if (shards) {
-        for (const file of await shardFiles(localDateKey(from, zone))) merged.push(...(await take(file)));
+      // 同 loadAll：并发发出去、按原顺序装配。这里已经按日期剪过一刀，一般只有个位数文件，
+      // 但窗口给得很宽（比如「今年整年」）时也是几十上百个，别在这儿退化成串行
+      const files = shards ? [path, ...(await shardFiles(localDateKey(from, zone)))] : [path];
+      const parsed = await mapPool(files, (file) => parseLines(file));
+      const merged: JournalRecord[] = [];
+      for (const p of parsed) {
+        bytes += p.bytes;
+        parsedLines += p.records.length;
+        for (const r of p.records) merged.push(r);
       }
       // 命中不了就照老路读，不拿 readRange 的部分结果建缓存——分片模式它只覆盖了 from 那天起的文件，
       // 拿它当整本会让后面的 readAll 漏掉老记录。

@@ -315,4 +315,5 @@
 | [0357](0357-world-journal-lease-read-cache.md) | 世界账的租约内读缓存：缓存 `readAll()` 合并数组，同 token+epoch、文件大小、分片目录名单三判都过才命中 | 已落地（`packages/world/src/store/journal.ts`；116 个测试、20000 行探针 9 次读加速 8.0×；全账解析仍在，断点指针未做；world 还没接宿主） |  | 本行手写补入（同上，不整表重跑） |
 | [0358](0358-world-journal-tail-cursor.md) | 世界账的尾游标：每文件记字节游标，租约内只读新追加那截、只 parse 新行；截短/名单变/token·epoch 变→整本重读 | 已落地，未接宿主（第十四批） | — | 分片 `append` 仍作废缓存，0356 默认开等写侧游标 |
 | [0359](0359-world-journal-shard-write-cursor.md) | 分片 `append` 也推进游标：只认最新分片且写完尺寸对得上；补写更早一天/老账本动过/尺寸不符 → 整本重读 | 已落地（131 个测试；分片一轮 1.3–1.4×；线上轮轮新租约，跨轮收益要靠收窄读窗） |  | 本行手写补入（同上，不整表重跑） |
+| [0360](0360-world-journal-parallel-read.md) | 整本读并发化：`mapPool(READ_POOL=8)` 保序并发 + 去逐行 trim；60000 行冷启动 100.5→42.95ms，窗口读 10.1ms | 已落地（133 个测试；一轮租约 5.3ms；缓存跨租约存活与收窄读窗未做） |  | 本行手写补入（同上，不整表重跑） |
 | [0357](0357-world-journal-lease-read-cache.md) | 世界账的租约内读缓存：缓存 `readAll()` 合并数组，同 token+epoch、文件大小、分片目录名单三判都过才命中 | 已落地（`packages/world/src/store/journal.ts`；116 个测试、20000 行探针 9 次读加速 8.0×；全账解析仍在，断点指针未做；world 还没接宿主） |  | 本行手写补入（同上，不整表重跑） |

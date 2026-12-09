@@ -30,6 +30,7 @@
 | **0357** | 世界账的租约内读缓存 | 缓存 `readAll()` 的合并数组，命中要同 token+同 epoch+文件大小与分片目录名单都没变；单文件 append 带进缓存，分片 append 作废 | **已落地**·`packages/world/src/store/journal.ts`，116 个测试，20000 行探针 9 次读加速 8.0×；全账解析仍在（断点指针未做），world 还没接宿主 |
 | **0358** | 世界账的尾游标：同一段租约内只读新追加的那截字节 | 每文件记 `offset/index/count`，`offset` 永远停在 `\n` 后；长出来的才读（`createReadStream` 按字节区间），无 `\n` 的半段 pending；截短/名单变/token·epoch 变/分片模式下老账本动过 → 整本重读 | **已落地**·`packages/world/src/store/journal.ts`，125 个测试，20000 行一轮 `readAll×3` 加速 1.7×（后两步 `parsedLines` 0）；分片 `append` 仍作废缓存，故 0356 默认开还得等写侧游标 |
 | **0359** | 分片模式 `append` 也推进游标 | 写之前先吃外部新尾，只认「最新分片 + 写完尺寸正好等于游标加这行字节数」；补写更早一天、新分片早于最后一个、老账本动过、尺寸对不上 → 整本重读；`append` 内部那次自愈读不计入 `onRead` | **已落地**·`packages/world/src/store/journal.ts`，131 个测试，分片 20000 行一轮 1.3×、60000 行 1.4×；线上是一轮一把租约，缓存只在一轮内有用，跨轮要靠 `readRange` 收窄窗口（本批未做） |
+| **0360** | 整本读并发化（第十六批） | `loadAll`/`readRange` 的分片读改 `mapPool` 并发（`READ_POOL=8`，保序，不封顶会 EMFILE）；`parseText` 去掉逐行 `trim` | **已落地**·`packages/world/src/store/journal.ts` 469 行，133 个测试；60000 行/42 分片冷启动整本读 100.5→42.95ms（2.3×）、窗口读 21.3→10.1ms；一轮租约本身 5.3ms，每轮开头那次读必作废（换租约换 token），下一刀是缓存跨租约存活（本批未做）；0359 记的分片 1.2–1.4× 已被本批改写 |
 
 ## 分配规则
 
