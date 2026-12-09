@@ -24,6 +24,7 @@ import { buildDayEvents } from '../domain/rules.ts';
 import type { BuiltEvent, RuleContext } from '../domain/rules.ts';
 import { buildSnapshot, WEATHER_STALE_MS } from '../domain/snapshot.ts';
 import type { Journal } from '../store/journal.ts';
+import type { WriterGate } from '../store/writer-gate.ts';
 import type { WeatherSource } from '../intake/types.ts';
 import { DELIVERY_WINDOW_MS, selectCandidates } from './deliver.ts';
 import type { CandidateList } from './deliver.ts';
@@ -48,6 +49,11 @@ export interface WorldOptions {
   weather?: WeatherSource | null;
   /** 时钟，测试里换成固定的 */
   clock?: () => Ms;
+  /**
+   * 写闸门：接两个宿主时必须给（同一本账两个进程写会交错，见 ADR 0355）。
+   * 不给就是单写者假设——测试里用 memoryJournal，本来也只有一个调用方。
+   */
+  gate?: WriterGate | null;
 }
 
 export interface AdvanceResult {
@@ -85,6 +91,7 @@ export class World {
   private readonly journal: Journal;
   private readonly weather: WeatherSource | null;
   private readonly clock: () => Ms;
+  private readonly gate: WriterGate | null;
 
   constructor(opts: WorldOptions) {
     try {
@@ -96,11 +103,29 @@ export class World {
     this.journal = opts.journal;
     this.weather = opts.weather ?? null;
     this.clock = opts.clock ?? Date.now;
+    this.gate = opts.gate ?? null;
+  }
+
+  /**
+   * 写操作整段罩进租约。罩的必须是「读全账判重 → 跨 await → 写」这一段：
+   * 只罩 appendFile，两个写者照样能同时读到「还没写过」，各记一条（ADR 0355 第 2 节）。
+   * 没给闸门就照原样跑——查询本来也不加锁。
+   */
+  private writing<T>(fn: () => Promise<T>): Promise<T> {
+    return this.gate ? this.gate.exclusive(fn) : fn();
+  }
+
+  /** 退了就把写租约让出来（幂等；没闸门时什么都不做） */
+  stop(): void {
+    this.gate?.close();
   }
 
   /** 推进到某个时刻：取一次观测，记一笔账。重复推进同一时刻不会有任何变化。 */
   async advance(at?: Ms): Promise<AdvanceResult> {
-    const now = at ?? this.clock();
+    return this.writing(() => this.advanceAt(at ?? this.clock()));
+  }
+
+  private async advanceAt(now: Ms): Promise<AdvanceResult> {
     const records = await this.journal.readAll();
     const prev = lastTickOf(records);
     if (prev !== null && now <= prev) {
@@ -177,7 +202,8 @@ export class World {
     };
   }
 
-  /** 按条件翻账，默认看今天到现在 */  async log(opts: LogOptions = {}): Promise<WorldEvent[]> {
+  /** 按条件翻账，默认看今天到现在 */
+  async log(opts: LogOptions = {}): Promise<WorldEvent[]> {
     const records = await this.journal.readAll();
     const t = lastTickOf(records) ?? this.clock();
     const from = opts.from ?? startOfLocalKey(localDateKey(t, this.config.zone), this.config.zone);
@@ -188,13 +214,45 @@ export class World {
     return events;
   }
 
-  /** 标已投递：重复标同一个 id 不会多长出一行 */
+  /**
+   * 标已投递：重复标同一个 id 不再多长出一行。
+   * 上一批之前这句只是注释——两次调用各落一行（读语义无害，`seenIdsOf` 按 Set 去重，
+   * 但账白长，而且并发时两路都能读到「没标过」各写一条，实测红 2 行 / 绿 1 行，
+   * 见 ADR 0355 第 2 节）。现在判重真做了，整段罩在写闸门里。
+   */
   async markSeen(ids: string[], atOrOpts?: Ms | { kind?: SeenKind; at?: Ms }): Promise<void> {
     if (ids.length === 0) return;
-    const opts = typeof atOrOpts === 'number' ? { at: atOrOpts } : (atOrOpts ?? {});
-    const t = opts.at ?? lastTickOf(await this.journal.readAll()) ?? this.clock();
-    const record = { type: 'seen' as const, at: t, ids: [...new Set(ids)], kind: opts.kind ?? 'told' };
-    await this.journal.append(record);
+    return this.writing(async () => {
+      const opts = typeof atOrOpts === 'number' ? { at: atOrOpts } : (atOrOpts ?? {});
+      const kind: SeenKind = opts.kind ?? 'told';
+      // 判重只看同一种 kind：offered 过不代表 told 过（candidates.test.ts 钉着这条）
+      const records = await this.recordsForDedupe(ids);
+      const already = new Set<string>();
+      for (const r of records) {
+        if (r.type === 'seen' && (r.kind ?? 'told') === kind) for (const id of r.ids) already.add(id);
+      }
+      const fresh = [...new Set(ids)].filter((id) => !already.has(id));
+      if (fresh.length === 0) return;
+      // 落账时间跟着最后一笔 tick：判重读到的那段已经覆盖到今天，不必再读一遍全本
+      const t = opts.at ?? lastTickOf(records) ?? this.clock();
+      await this.journal.append({ type: 'seen', at: t, ids: fresh, kind });
+    });
+  }
+
+  /**
+   * 判重要读账，但不必读整本：事件 id 的头一段是当天日期（`rules.ts` 里的
+   * `${dateKey}|${rule}|${at}|${判别}`），按最早那天往前留两天就够。
+   * 认不出日期的 id（宿主自己编的、测试里的短 id）退回全量——宁可多读，不许漏判。
+   */
+  private async recordsForDedupe(ids: string[]): Promise<JournalRecord[]> {
+    let earliest: string | null = null;
+    for (const id of ids) {
+      const day = /^(\d{4}-\d{2}-\d{2})\|/.exec(id)?.[1];
+      if (!day) return this.journal.readAll();
+      if (!earliest || day < earliest) earliest = day;
+    }
+    if (!earliest) return this.journal.readAll();
+    return this.journal.readRange(startOfLocalKey(addDaysToKey(earliest, -2), this.config.zone));
   }
 
   /**
@@ -214,7 +272,9 @@ export class World {
 
   /** 收回执：她说自己在哪、在做什么、睡没睡 */
   async observe(receipt: Receipt): Promise<void> {
-    await this.journal.append({ type: 'receipt', at: receipt.at, receipt });
+    return this.writing(async () => {
+      await this.journal.append({ type: 'receipt', at: receipt.at, receipt });
+    });
   }
 
   /**

@@ -158,3 +158,12 @@
 验收：84 个测试全过（原 78，新增 6：节假日不排课但「今天是什么节」照说、两设施同刻关门 id 不撞、offered 不把没说出口的话当已知、跨天观测不出天气事且当天观测照常出、空账本 replay 换墙钟结果逐字相同、回看文案把编的点出来且不混进列表）。`npm test -w @qqbot/world` 与 `npm run typecheck -w @qqbot/world` 干净；全仓 `npm test` 在 12-09 19:04 那次 exit 0、无失败行（日志 `.tmp/full-test-1209.log`）。这一批刚跑完时它红在一处与本批无关的既有问题：`packages/bot/test/modules.test.ts:18`「src 下每个文件恰好属于一个模块」说 `body/body-state.ts`、`world/climate.ts` 没登记（`git log` 显示这两个文件分别来自 `7222d144`/`b26a8f32`，改动前后都红），已随本次提交登记进 `packages/bot/src/platform/modules.ts` 并用 `node packages/bot/src/ops/modules-doc.ts` 重新生成 `docs/modules/`。更正一处早先的记录：我先前把它写成「两条红在 `packages/prompt-studio/test/manifest.test.ts`，那个包缺 `dist` 构建」，复查不复现——该路径不在工作区（`Get-ChildItem packages` 无此项、`packages` 目录 12-08 21:01 后没动过），不在 git 历史（`git log --all -- packages/prompt-studio` 空、三个 stash 的未跟踪部分也没有），也不在 `npm query .workspace` 列出的 7 个 workspace 里。那条红当时是从一次带 `Select-String` 过滤的运行里认出来的，过滤后的片段不是全貌：以后写验收只贴能当场复跑的那条命令和它的原始输出。账本性能另测：混合负载 35,000 行 tick 62ms、350,000 行 672ms，最贵的是 `advance()` 里两次 `readAll()`；分片方案（`days/<日期>.jsonl`）留到十万行量级再做。
 
 没采纳的：`OFFERED_TTL_MS` 我先按任务书改成 40 分钟，跑测试就撞在 `candidates.test.ts:93`「offered 四小时内不再给」上——那是既有断言，不该为了让产出好看去动它，已回退成 4 小时，只在注释里写清默认窗口内不会有回潮、宿主想看回潮要自己放宽 `windowMs`。任务 06 提的「跨午夜 `isOpenAt` 在次日 00:00–02:00 答没开着」要改 `isOpenAt` 的签名把日期传进去，牵连三处，先记着没动。账本裁剪、投递分派、宿主接线都不在这一批。
+
+## 更正（2026-12-09 晚，随第十一批补）
+
+第 64 行那句性能账「三万五千行 13ms、三十五万行 130ms」复跑是成立的，但它量的账本**每行都是 tick（35 字节）**。
+真账本 `packages/world/.tmp/world/journal.jsonl` 现在 34 行，均值 **141.9 字节/行**（tick + 规则事件 + 回执混着）——第十一批开工时有人把这行宽当成整本账的平均，写成「34 字节/行」，那是把行数读成了行宽。
+按真实行宽重跑：35,000 行 tick 62ms、350,000 行 **672ms**（本文件第 158 行已记），启动一次性读全账 614ms；
+`readRange` 的字节下推实测只省 1.1%，真正贵的是 `advance()` 里两次 `readAll()`（`src/api/world.ts`）。
+所以分片的门槛从上文「留到十万行量级」收紧为 **5 万行 / 约 1.75MB** 再谈，量法与结论见 [ADR 0355](0355-world-journal-single-writer.md)；
+同批立了写入侧的单写者闸门，「单宿主单写者」这条从前只是假设。

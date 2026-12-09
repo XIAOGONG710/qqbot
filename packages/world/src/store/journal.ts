@@ -2,6 +2,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { JournalRecord, Ms } from '../domain/types.ts';
+import type { WriterGate } from './writer-gate.ts';
 
 export interface Journal {
   append(record: JournalRecord): Promise<void>;
@@ -15,7 +16,7 @@ export interface Journal {
   readRange(from: Ms): Promise<JournalRecord[]>;
 }
 
-export function fileJournal(path: string): Journal {
+export function fileJournal(path: string, gate?: WriterGate): Journal {
   let ready: Promise<unknown> | null = null;
   const ensure = (): Promise<unknown> => {
     ready ??= mkdir(dirname(path), { recursive: true });
@@ -23,6 +24,10 @@ export function fileJournal(path: string): Journal {
   };
   return {
     async append(record) {
+      // 给了闸门就必须持着租约才能写。闸门罩的是「读全账判重 → 跨 await → 写」这一整段，
+      // 只罩 appendFile 这一行挡不住重复落账（取证见 ADR 0355 第 2 节）。
+      // 写完不再复查：接管之后那一行的窗口封不死，实话写在 ADR 第 5 节，不冒称 fencing 完整。
+      gate?.assertHeld();
       await ensure();
       await appendFile(path, `${JSON.stringify(record)}\n`, 'utf8');
     },

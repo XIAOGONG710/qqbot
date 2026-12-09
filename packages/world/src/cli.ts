@@ -8,6 +8,8 @@ import { World } from './api/world.ts';
 import { ask, answerPast } from './api/answers.ts';
 import type { AskWhat } from './api/answers.ts';
 import { fileJournal } from './store/journal.ts';
+import { LeaseBusyError, fileWriterGate } from './store/writer-gate.ts';
+import type { WriterGate } from './store/writer-gate.ts';
 import { openMeteoSource } from './intake/weather.ts';
 import { addDaysToKey, localDateKey, localParts, startOfLocalKey } from './domain/time.ts';
 import type { WorldConfig } from './domain/types.ts';
@@ -54,8 +56,6 @@ function hhmm(ms: number, zone: string): string {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const configAt = args.indexOf('--config');
-  const json = args.includes('--json');
-  const wantsAnswers = args.includes('--ask');
   let config = EXAMPLE_CONFIG;
   if (configAt >= 0) {
     const path = args[configAt + 1];
@@ -63,9 +63,34 @@ async function main(): Promise<void> {
     config = JSON.parse(await readFile(path, 'utf8')) as WorldConfig;
   }
   const journalPath = process.env.WORLD_JOURNAL ?? '.tmp/world/journal.jsonl';
+  // 一整个进程的写罩在同一份租约里：跑完就放，抛错也放。
+  // 另一个宿主同时在写这本账时，不排队、不并写，直接说清谁占着（取舍见 ADR 0355）。
+  const gate = fileWriterGate(journalPath);
+  try {
+    await gate.exclusive(() => run(gate, config, journalPath, args));
+  } catch (err) {
+    if (err instanceof LeaseBusyError) {
+      const holder = err.holderPid ? `PID ${err.holderPid}` : '写入者不详';
+      console.error(`世界账本正被另一个进程写着（${holder}），这次不写。等它跑完再试。`);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+}
+
+async function run(
+  gate: WriterGate,
+  config: WorldConfig,
+  journalPath: string,
+  args: string[],
+): Promise<void> {
+  const json = args.includes('--json');
+  const wantsAnswers = args.includes('--ask');
   const world = new World({
     config,
-    journal: fileJournal(journalPath),
+    journal: fileJournal(journalPath, gate),
+    gate,
     weather: openMeteoSource({ lat: config.place.lat, lon: config.place.lon }),
   });
   const advanced = await world.advance();

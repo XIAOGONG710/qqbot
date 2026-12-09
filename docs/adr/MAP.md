@@ -309,4 +309,5 @@
 | [0351](0351-dsh-panel-boundaries.md) | DSH 面板化用成我们自己的插件——三层与边界 | 已采纳（代码在 main；DSH 那台重载后生效，重载要用户点头） |  |  |
 | [0352](0352-trust-boundaries.md) | 信谁、不信谁——只认他的东西按 QQ 号认，别人写的字先拆标记再进提示词 | 已采纳（把 11-26 八份审查里已经落地的修复收成一套规矩；代码在 main，部署后生效） |  |  |
 | [0353](0353-voice-single-source.md) | 跨端人设来源——口气、分寸、称呼写在 persona.yml 的 voice 段，QQ 和 DSH 从同一张卡读 | 已采纳（代码在 main；资料里没写 voice 时一字不差照旧，真实资料等用户自己填） |  |  |
-| [0354](0354-world-module.md) | 世界模块另起炉灶：`packages/world` 独立成包，先完善流程，接到 QQ 还是 DSH 不作考虑 | 推进中（第十批 2026-12-09：84 个测试全过；不读真实资料、不接线上，与 `packages/bot` 里的旧世界代码并行） |  |  |
+| [0354](0354-world-module.md) | 世界模块另起炉灶：`packages/world` 独立成包，先完善流程，接到 QQ 还是 DSH 不作考虑 | 推进中（第十一批 2026-12-09：95 个测试全过；写入侧单写者闸门见 [0355](0355-world-journal-single-writer.md)；不读真实资料、不接线上，与 `packages/bot` 里的旧世界代码并行） |  |  |
+| [0355](0355-world-journal-single-writer.md) | 世界账的单写者闸门：一次写操作一把进程间租约罩住「读→判重→写」，读不占 | 已落地（`packages/world/src/store/writer-gate.ts`，真子进程强杀探针跑通；还没接宿主，接线时按本文件用法接） |  |  |
