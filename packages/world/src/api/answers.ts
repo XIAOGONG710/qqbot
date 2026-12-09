@@ -240,16 +240,26 @@ export function answerPast(recap: PastRecap, config: WorldConfig): Answer {
   const happened = recap.events.filter(
     (e) => e.status === 'fired' || e.status === 'seen' || e.status === 'unobserved',
   );
+  // 编的氛围和算出来的事实不能并列成「一共 N 件事」：原来「澡堂热水好像不太稳」和
+  // 「图书馆关门了」在同一句里数给宿主，标记就白打了（取证：probe-stale.ts 的 C2）。
+  const facts = happened.filter((e) => !e.generated);
+  const invented = happened.filter((e) => e.generated);
   const pieces: string[] = [];
   if (happened.length === 0) {
     pieces.push(`${label}没排过事`);
   } else {
-    const showed = happened.slice(0, 8).map((e) => {
+    // 条数还是总条数（那是账本里真有几件事），但编的要当场点出来，宿主才不会把
+    // 「楼下飘着夜宵的味儿」和「图书馆关门了」当成同一类话复述。
+    const head =
+      invented.length > 0
+        ? `${label}一共 ${happened.length} 件事，其中 ${invented.length} 条是世界编的氛围、不算事实：`
+        : `${label}一共 ${happened.length} 件事：`;
+    const showed = facts.slice(0, 8).map((e) => {
     const when = `${clockWord(e.at, zone)} ${e.text}`;
     return recap.days > 1 ? `${localDateKey(e.at, zone).slice(5)} ${when}` : when;
   });
-    pieces.push(`${label}一共 ${happened.length} 件事：${showed.join('；')}`);
-    if (happened.length > showed.length) pieces.push(`还有 ${happened.length - showed.length} 件`);
+    const rest = happened.length - showed.length;
+    pieces.push(head + showed.join('；') + (rest > 0 ? `；还有 ${rest} 件` : ''));
   }
 
   const weather: string[] = [];

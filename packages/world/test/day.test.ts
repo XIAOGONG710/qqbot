@@ -45,6 +45,35 @@ function eventsOfDay(weather: Parameters<typeof testWeather>[0]) {
   });
 }
 
+test('法定节假日当天不排课，但「今天是什么节」照样说得出（第十批 F1）', () => {
+  // 2026-09-29 星期二，正好撞上课表里唯一有课的那一天；日期是合成配置，不指任何真实放假安排
+  const config = testConfig({ holidays: [{ date: '2026-09-29', name: '中秋' }] });
+  const ctx = {
+    config,
+    dateKey: '2026-09-29',
+    weekday: 2,
+    sun: { sunrise: shanghai('2026-09-29', '06:10'), sunset: shanghai('2026-09-29', '18:05') },
+    weather: null,
+    prevWeather: null,
+    term: { week: 5, phase: 'term' as const },
+    holiday: '中秋',
+  };
+  const day = buildDayEvents(config, ctx);
+  const classes = day.filter((e) => e.rule === 'timetable');
+  assert.equal(classes.length, 0, `法定节假日不该排出课，实际：${classes.map((e) => e.text).join(' / ')}`);
+  assert.ok(
+    day.some((e) => e.rule === 'holiday' && e.text.includes('中秋')),
+    `节日本身还是要说：${day.map((e) => e.text).join(' / ')}`,
+  );
+
+  // 对照：同样这个星期二不是节假日时，课照上——别把守卫写成「学期中一律不排课」
+  const normal = buildDayEvents(config, { ...ctx, holiday: null });
+  assert.ok(
+    normal.some((e) => e.rule === 'timetable' && e.text.includes('计算机网络')),
+    `非节假日的周二该有课：${normal.map((e) => e.text).join(' / ')}`,
+  );
+});
+
 test('折子：空数组与全 null 都给不出走势，不拿 0 冒充', () => {
   assert.equal(summarizeDay(undefined), undefined);
   assert.equal(summarizeDay({ temperature_2m: [] }), undefined);

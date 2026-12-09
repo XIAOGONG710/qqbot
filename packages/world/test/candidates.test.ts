@@ -145,6 +145,33 @@ test('今天说过几条，世界照实报，掐不掐由宿主定', async () =>
   assert.equal(list.lastToldAt, shanghai('2026-12-08', '08:10'));
 });
 
+test('offered 只挡投递，不把没说出口的话当成她已知（World 级，第十批 F3）', async () => {
+  const d = '2026-12-08';
+  const journal = memoryJournal([obsRecord(shanghai(d, '07:00'))]);
+  const world = new World({ config: testConfig(), journal, clock: () => shanghai(d, '23:00') });
+  await world.advance(shanghai(d, '23:00'));
+  const day = () => world.window(shanghai(d, '00:00'), shanghai(d, '23:59'), shanghai(d, '23:00'));
+  const target = (await day()).find((e) => e.rule === 'random' && e.novelty > 0);
+  assert.ok(target, '这天该有一条随机小事，没有就得换天测');
+  const id = target!.id;
+  const at = target!.at + 10 * 60000;
+
+  const before = await world.candidates(at, { windowMs: 3 * 3600000 });
+  assert.ok(
+    before.items.some((c) => c.event.id === id),
+    `递之前候选里该有它：${before.items.map((c) => c.event.text).join(' / ')}`,
+  );
+
+  await world.markSeen([id], { kind: 'offered', at });
+  const after = await world.candidates(at, { windowMs: 3 * 3600000 });
+  assert.equal(after.items.length, 0, '递过去没说的，同一段上下文里不再端第二次');
+  assert.ok(after.suppressed >= 1, '要数得出来是「被挡着」，不是悄悄消失');
+  assert.equal((await day()).find((e) => e.id === id)?.status, 'fired', 'offered 不许把事件标成已知');
+
+  await world.markSeen([id], { kind: 'told', at });
+  assert.equal((await day()).find((e) => e.id === id)?.status, 'seen', '说出口的才算已知');
+});
+
 test('旧账本里没有 kind 的 seen 一律按说过读', () => {
   const at = shanghai('2026-12-08', '12:00');
   const records = [

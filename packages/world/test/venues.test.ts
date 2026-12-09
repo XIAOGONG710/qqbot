@@ -69,6 +69,18 @@ test('老写法（只有 open/close）还是一段，跟 windows 一条路算出
   assert.equal(isOpenAt(legacy, 21 * 60), false);
 });
 
+test('两个设施同一刻关门是两件事：事件 id 不许撞（第十批 F2）', () => {
+  const library: Venue = { id: 'library', name: '图书馆', close: '21:00', place: '图书馆' };
+  const canteen: Venue = { id: 'canteen', name: '食堂', close: '21:00', place: '食堂' };
+  const events = eventsOfDay([library, canteen]);
+  assert.equal(events.length, 2, `两条关门事件都该在，实际：${events.map((e) => e.text).join(' / ')}`);
+  assert.notEqual(
+    events[0]?.id,
+    events[1]?.id,
+    '同一天同一条规则同一分钟，id 得靠内容判别——撞了以后 markSeen 标一条等于标两条，MUTEX 互斥裁剪也会失效',
+  );
+});
+
 test('只有关门没有开门的设施仍然报关门，不因为在窗口里写不全就不管', () => {
   const closesOnly: Venue = { id: 'reading-room', name: '阅览室', close: '21:00', place: '阅览室' };
   const events = eventsOfDay([closesOnly]);

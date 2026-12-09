@@ -223,7 +223,10 @@ export class World {
    */
   async replay(from: Ms, to: Ms, at?: Ms): Promise<WorldEvent[]> {
     const records = await this.journal.readAll();
-    const t = at ?? lastTickOf(records) ?? this.clock();
+    // 重放不许读墙钟：空账本又不传 at 时，原来回退到 this.clock()，同一本账换个时钟
+    // 就能给出一套不同的 status（取证：probe-stale.ts 的 D，12-08 全天 6 条事件
+    // predicted / fired 两套答案）。没有 tick 可依据就按窗口的结尾算——那是参数里的时间，不是墙上的。
+    const t = at ?? lastTickOf(records) ?? to;
     return this.compute(records, from, to, t);
   }
 
@@ -259,12 +262,18 @@ export class World {
       const dateKey = addDaysToKey(startKey, i);
       const dayEnd = localTimeOn(dateKey, '23:59', zone);
       const dayStart = startOfLocalKey(dateKey, zone);
+      // 一天的天气事实只许用这一天的观测。原来直接拿「最近一条」，于是一条 11-30 的
+      // 观测能喂出 12-01..12-05 五条「预报有雨，八成」——旧闻当新闻说（取证：
+      // .tmp/world-b10/probe-stale.ts 的 B1，以及 .tmp/world-b10/06/findings.md 第 1 项）。
+      // 快照和投递那道 90 分钟门槛管的是「此刻能不能说」，管不到 log/past/replay 这条路。
+      const rawWeather = latestObservation(records, Math.min(at, dayEnd));
+      const dayWeather = rawWeather && rawWeather.observedAt >= dayStart ? rawWeather : null;
       const ctx: RuleContext = {
         config: this.config,
         dateKey,
         weekday: weekdayOf(dateKey),
         sun: sunTimes(this.config.place.lat, this.config.place.lon, dateKey),
-        weather: latestObservation(records, Math.min(at, dayEnd)),
+        weather: dayWeather,
         prevWeather: latestObservation(records, dayStart - 1),
         term: termInfo(this.config, dateKey),
         holiday: holidayOn(this.config, dateKey),
@@ -316,7 +325,12 @@ function receiptsOf(records: JournalRecord[]): Receipt[] {
 function seenIdsOf(records: JournalRecord[]): Set<string> {
   const ids = new Set<string>();
   for (const r of records) {
-    if (r.type === 'seen') for (const id of r.ids) ids.add(id);
+    // 只算「她已经说出口」的（told）。kind==='offered' 是候选递给宿主、她没提，
+    // 不能算已知：一旦混进来，statusOf 直接把事件标成 seen，
+    // selectCandidates 首行 `status !== 'fired'` 就把它丢了，
+    // 下面那道 OFFERED_TTL_MS 回潮的分支永远走不到——两级已读退化成一级
+    //（取证见 .tmp/world-b10/03/gap-report.md G1）。
+    if (r.type === 'seen' && (r.kind ?? 'told') === 'told') for (const id of r.ids) ids.add(id);
   }
   return ids;
 }

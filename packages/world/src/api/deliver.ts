@@ -13,7 +13,9 @@ import { localDateKey } from '../domain/time.ts';
 export const DELIVERY_WINDOW_MS = 4 * 3600000;
 /** 回执超过这么久就当不知道她此刻在哪 */
 export const RECEIPT_TTL_MS = 2 * 3600000;
-/** offered 的分量：只挡同一段上下文里别再说一遍，过了就回池子 */
+/** offered 的分量：只挡同一段上下文里别再说一遍，过了就回池子。
+ *  和 DELIVERY_WINDOW_MS 同长（4 小时）：默认窗口内不出回潮，宿主想看回潮要把 windowMs 放宽，
+ *  这条线由 candidates.test.ts「说过的不再说；offered 只压四小时，过后回池子」钉着。 */
 export const OFFERED_TTL_MS = 4 * 3600000;
 /** 显著性半衰：两个小时掉一半，越新越靠前 */
 const HALF_LIFE_MS = 2 * 3600000;

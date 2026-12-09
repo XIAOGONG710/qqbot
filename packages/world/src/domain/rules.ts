@@ -183,6 +183,11 @@ const timetableRule: Rule = {
   novelty: 0,
   produce(ctx) {
     if (ctx.term.phase === 'vacation') return [];
+    // 法定节假日当天学校不上课：国务院的放假安排是事先公布、当天就成立的事实，
+    // 不是「替明天排期」，所以可以进事件流（取证见 .tmp/world-b10/01/intake-design.md）。
+    // 注意：调休补班得靠数据侧把那个日子标成上课日（holiday 留空 + timetable 里排课），
+    // 代码不许拿 weekday 猜——猜错就是当着人面说她去上课，而她根本没去。
+    if (ctx.holiday) return [];
     return ctx.config.timetable
       .filter((entry) => entry.weekday === ctx.weekday)
       .map((entry) => ({
@@ -490,7 +495,7 @@ export function buildDayEvents(config: WorldConfig, ctx: RuleContext): BuiltEven
   for (const rule of RULES) {
     for (const draft of rule.produce(ctx)) {
       all.push({
-        id: `${ctx.dateKey}|${rule.id}|${draft.at}`,
+        id: `${ctx.dateKey}|${rule.id}|${draft.at}|${eventDiscriminator(draft)}`,
         at: draft.at,
         kind: rule.kind,
         certainty: rule.certainty,
@@ -510,8 +515,15 @@ export function buildDayEvents(config: WorldConfig, ctx: RuleContext): BuiltEven
   return capDensity(all);
 }
 
-function capDensity(events: BuiltEvent[]): BuiltEvent[] {
-  const sorted = [...events].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+/** 事件 id 的第三位判别：同一条规则在同一分钟产出两条内容不同的事件时（两个设施同时关门），
+ *  只靠 dateKey|rule|at 会撞成同一个 id——撞了以后 markSeen 标一条等于标两条，
+ *  MUTEX 互斥裁剪也因为 `e.id !== keep.id` 不成立而失效（取证见 .tmp/world-b10/06/findings.md 第 2 项）。
+ *  取内容哈希而不是取全文：id 要写进账本，长度得控住；文本改了本来就是另一件事。 */
+function eventDiscriminator(draft: { text: string; place?: string; people?: string[] }): string {
+  return hashSeed(draft.text, draft.place ?? '', draft.people?.join(',') ?? '').toString(36);
+}
+
+function capDensity(events: BuiltEvent[]): BuiltEvent[] {  const sorted = [...events].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
 
   // 互斥：同一天只留一条
   const dropped = new Set<string>();
