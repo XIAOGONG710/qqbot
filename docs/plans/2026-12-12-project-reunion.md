@@ -52,7 +52,7 @@
 - 该版本 `@deepseek-ai/dsh` 的依赖里有 `@deepseek-ai/dsh-mcp-client@^0.1.5-rc.2`（拆包核对），故自带 MCP 客户端，她不需要另装任何东西。
 - 她那版 `mcp-client` 的 `transport` 判别联合与本机 0.2.2 同形：`stdio` 与 `streamable-http`；后者字段为 `serverName` / `url` / `headers` / `toolCallTimeoutMs` / `failOnStartupError` / `reconnect{enabled,initialDelayMs,maxDelayMs,maxAttempts}`。
 - 网络：两端同一 Wi-Fi。本机临时探口 `10.135.102.93:18730/health`，她 21ms 拿到 `200` 与预期 JSON；探口随后关闭并复核端口不可达。
-- 协议：用她那版所依赖的客户端 SDK `1.32.2`（满足 `^1.12.0`）连 2.x 服务端 `@modelcontextprotocol/server-everything@2.4.1`，握手成功，协商 `protocolVersion` 为 `2025-11-25`，`tools/list` 拿到 16 个工具，`echo` 调用返回正确。**结论：她不需要升级 DSH，服务端也不必降版。**
+- 协议：用她那版所依赖的客户端 SDK `1.32.2`（满足 `^1.12.0`）连 2.x 服务端 `@modelcontextprotocol/server-everything@2.4.1`，握手成功，协商 `protocolVersion` 为 `2025-11-25`，`tools/list` 拿到 16 个工具，`echo` 调用返回正确。**结论：她不需要升级 DSH，服务端也不必降版。** 命令、原始输出与局限见 `docs/plans/2026-12-12-project-reunion-evidence.md`；这次只算 L1（协议兼容），不算信箱功能验收，区别见 7.0。
 
 **本设计按 A/B 为主干写，C 作为降级形态兼容**：C 时泠泠经她那台电脑上的 DSH 接入，地址簿里她仍然是 `lingling`，只是背后多一跳。
 
@@ -310,6 +310,13 @@
 **磁盘占用的监控**：每天记一次 `runtime/reunion` 体积与消息条数，超过 400 MB 告警。归档策略见 5.6。
 
 ## 七、故障注入测试
+
+### 7.0 两级验证，不混用「通过」
+
+- **L1 协议兼容性验证**（已完成，2026-12-12）：只证明两端能握手、能协商协议版本、能列工具、能调工具。证据与复现步骤见 `docs/plans/2026-12-12-project-reunion-evidence.md`。它不涉及任何信箱语义，**不能**当作 MVP-1 的验收依据。
+- **L2 信箱功能验收**（未开始）：本节下面十项故障注入，加上幂等、游标、身份隔离、离线三态、资源限额，全部属于这一级。代码一行未写；逐项通过之前，任何一级都不得写成「信箱可用」。
+
+两级之间没有替代关系：L1 过了不代表 L2 能过；L2 失败也不能拿 L1 的结论去解释。
 
 清宁列了五种，我补到十种。每条写清注入方式、期望结果、判据——**测试必须可复现**，不能靠「感觉应该没问题」。
 
