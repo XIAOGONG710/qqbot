@@ -38,9 +38,10 @@ test('1. 撤回后复制数据目录：副本看不到该条，mat/ 与 keys/ �
   const store = new ShardedStore(copy);
   assert.throws(() => store.open(m.contentRef, keyId), /content-destroyed/);
   // 连审计记录里都只剩哈希，没有正文
-  const audit = store.entries().find((e) => e.kind === 'withdraw');
-  assert.equal(audit.targetHash.length, 64);
-  assert.equal(JSON.stringify(audit).includes(TEXT), false);
+  const intent = store.entries().find((e) => e.kind === 'withdraw-intent');
+  assert.equal(intent.targetHash.length, 64);
+  assert.equal(JSON.stringify(intent).includes(TEXT), false);
+  assert.equal(store.entries().some((e) => e.kind === 'withdraw-done'), true, '清理完成后应有 done 记录');
 });
 
 test('2. 撤回后重启：新实例读到空，revision 与撤回前不同', () => {
