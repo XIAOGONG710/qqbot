@@ -97,6 +97,7 @@
 | `experiments/continuity-lab/test/helpers/worker.mjs` | 子进程 worker（崩溃/竞争注入） |
 | `experiments/continuity-lab/bench/stage6-perf.mjs` | 性能基准 |
 | `docs/design/2026-12-13-continuity-stage6-report.md` | 第六阶段完整报告 |
+| `docs/review-package/identity-continuity/` | 新记忆架构独立包（设计 v1.2、Schema、参考实现、73 条数据、50 条断言） |
 | `packages/bot/src/memory/` | 现有生产记忆模块（未接入，供对照） |
 
 ## 10. 对应提交

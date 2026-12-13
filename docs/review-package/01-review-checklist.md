@@ -17,6 +17,7 @@
 | meta 崩溃恢复与损坏重建 | `test/stage6-meta.test.mjs`（5 组，7 个崩溃点） |
 | 外部动作持久化、幂等、irreversible | `test/stage6-external.test.mjs`（5 项） |
 | 锁回收、密钥丢失、重复撤回、缓存复活、租约/fencing、部分恢复 | `test/stage6-audit.test.mjs`（9 项） |
+| 新记忆架构独立包（不在 `node --test` 里） | `identity-continuity/verify/run.js` 50/0，`schema-check.js` 73 条 / 14 分支，本轮本机复跑，输出在 `assets/identity-*.txt` |
 
 一次运行：`node --test experiments/continuity-lab/test/*.test.mjs` → 93 tests / 93 pass / 0 fail（原始输出在 `assets/continuity-lab-test-results.txt`）。
 

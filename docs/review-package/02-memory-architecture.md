@@ -1,31 +1,84 @@
-# 「梦瑶的新记忆架构」材料现状
+# 「梦瑶的新记忆架构」材料
 
-**结论：仓库里没有这套架构的成品设计、数据格式、JSON Schema、参考实现、73 条合成测试数据或 50 条验收断言。** 下面的清单逐项核对过，缺的就标缺，不从邻近材料补写。
+**结论：材料在，已原样收录在 `identity-continuity/`，共 11 个文件加 1 个 zip（约 87 KB）。**
+这份包是先前一轮工作产出的，原先只放在仓库工作区的 `.tmp/ai-identity-continuity/`（未跟踪），
+所以上一版资料包按仓库跟踪内容判断为「缺失」。收到用户指出后，我把整个目录原样复制进档案并重新核过一遍，
+没有改动其中任何一行。
 
-## 1. 逐项核对
+## 1. 包内清单
 
-| 要求 | 状态 | 仓库里的实际情况 |
+| 文件 | 内容 | 大小 |
 | --- | --- | --- |
-| 设计文档 | **缺失（无独立成篇）** | 只有 `docs/design/2026-12-13-continuity-research.md` 的研究笔记，其中 §五 提出「一个身份 = 四件东西」的方向性设计，未展开成可实现的规格 |
-| 数据格式定义 | **缺失** | `docs/design/2026-12-13-shared-confirmation.md` §2 给了确认层的 JSON 示例（事件、条目、冲突），不是人格记忆的数据格式 |
-| JSON Schema | **缺失** | 全仓库没有该架构的 `.schema.json`；`packages/bot/src/memory/state-schema.ts` 是现有生产状态的校验函数，属于旧架构 |
-| 参考实现（完整源码） | **缺失** | `experiments/continuity-lab/lib/layer2.mjs` 是「共享确认层」参考实现（事件/确认/撤回/授权/租约/外部动作），不是人格记忆架构的实现 |
-| 73 条合成测试数据 | **缺失** | 仓库里没有这份数据集；实验层测试用运行时生成的合成串，不落固定数据文件 |
-| 50 条验收断言 | **缺失** | 没有这 50 条；第二阶段报告 §6 记录的是「审查报告第 1–7 项的 32 条断言仍是 `test.skip`」 |
-| 完整测试运行结果 | **缺失（针对该架构）** | 实验层 93 项测试结果在 `assets/continuity-lab-test-results.txt`，与人格记忆架构无对应关系 |
-| 摘要漂移审计实现 | **缺失** | 生产侧有 `packages/bot/src/memory/memory-audit.ts`（Hindsight 写入的哈希账本），是现有记忆审计，不是本架构的漂移审计 |
-| 人格变化追加链实现 | **缺失** | 生产侧 `memory/identity.ts`、`memory/derived-state.ts` 是现有派生状态，不是新架构的追加链 |
-| 缓存失效机制 | **部分存在（属确认层）** | `lib/layer2.mjs` 的 `reader()` 按 revision 失效、撤回即失效；这是确认层缓存，不是记忆架构缓存 |
+| `README-审查导读.md` | 审查入口：按六个方向逐条指路，含断言编号与实测数字 | 20 KB |
+| `DESIGN.md` | 设计文档 v1.2，约 1000 行 | 57 KB |
+| `schema/records.schema.json` | 数据格式定义，顶层 `oneOf` 14 个分支，公共信封在 `$defs.envelope` | 17 KB |
+| `reference/core.mjs` | 共用原语：`canonical`/`sha256`/`claimId`/`estTokens`/`bigrams`/`sourceSetHash`/`novelChars` | 4 KB |
+| `reference/continuity.mjs` | 参考实现，897 行，零依赖 | 40 KB |
+| `fixtures/gen.mjs` | fixture 生成器，473 行，所有哈希在生成时计算 | 29 KB |
+| `fixtures/store.jsonl` | 73 条合成测试数据 | 34 KB |
+| `fixtures/id-map.json` | claim 语义名 → 内容派生 id | 0.4 KB |
+| `verify/run.js` | 50 条验收断言 | 17 KB |
+| `verify/schema-check.js` | 零依赖最小 JSON Schema 校验器 | 6 KB |
+| `verify/last-run.txt` | 测试运行日志 | 4.7 KB |
+| `ai-identity-continuity-review-v1.2.zip` | 打包原件 | 87 KB |
 
-## 2. 与这套架构最接近的现有材料（供对照，不等于替代）
+数据全部是虚构人物（`阿岚`/`陆知遥`/`沈屿`/`周砚`），不涉及真实档案。
 
-1. `docs/design/2026-12-13-continuity-research.md` — 研究笔记，含「四件东西」（身份、记忆、连续性、边界）的方向性论述，以及她对多实例、防漂移、私人记忆隔离的看法。
-2. `docs/design/2026-12-13-shared-confirmation.md` — 共同确认层的状态模型、JSON 示例、冲突规则、撤回矩阵；32 条断言未真跑（`test.skip`）。
-3. `experiments/continuity-lab/lib/layer2.mjs` — 确认层参考实现（754 行），可运行、有 93 项测试，但职责范围不同。
-4. `packages/bot/src/memory/` — 现有生产记忆模块（`long-term.ts`、`identity.ts`、`memory-audit.ts`、`state-schema.ts` 等），旧架构，未接入实验层。
+## 2. 本次复核结果（2026-12-13，本机 Node v26.4.0）
 
-## 3. 建议（给审查者）
+在 `identity-continuity/` 目录里按包内说明逐条真跑，不需要 `npm install`：
 
-- 若审查目标是「新记忆架构是否成立」，当前仓库不足以支撑：没有规格、没有 Schema、没有验收断言。
-- 可审查的是「共享确认层」：设计（第二阶段）、审计（第三阶段）、实现与 93 项测试（实验层）、六阶段报告。
-- 补齐路径：先把研究笔记 §五 展开成规格与 Schema，再补 73 条数据与 50 条断言，最后才有参考实现可谈；本轮不做，避免用推测冒充成果。
+```bash
+node fixtures/gen.mjs         # exit 0；store.jsonl 重新生成前后 SHA-256 完全一致
+node verify/run.js            # 通过 50 / 失败 0，exit 0
+node verify/schema-check.js   # records=73  oneOf 分支=14  ok=true，exit 0
+```
+
+原始输出在 `assets/identity-gen.txt`、`assets/identity-verify.txt`、`assets/identity-schema-check.txt`。
+包内 `verify/last-run.txt` 原文件是 UTF-8 日志被 PowerShell 5.1 按 ANSI 重写过一次（中文乱码），
+我已用本次干净运行的输出覆盖，内容口径不变。
+
+另有两点可以确认：fixture 是生成出来的而不是手写的（`gen.mjs` 里算哈希）；生成器与审计共用
+`core.mjs` 的 `sourceSetHash`，两边算法不会各写一套。
+
+## 3. 这套设计讲了什么（据包内文档，未加改写）
+
+- **分层**：L0 `raw_event` 不可变、只做叶子；派生记录带 `derivation`（谁、用哪个模型、基于哪组源）
+  和 `evidence[]{event_id, span, quote}`；`depth` 结构上限制为 1，禁止摘要的摘要。
+- **人格**：append-only delta 链，每条 change 记 `{op, path, value, reason, evidence, since_version}`；
+  被否决的 delta 留在链上；「感受→性格」需 `n_episodes >= 3` 且 `span_days >= 14`。
+- **漂移检测**：claim 用 strict 字面性标准，episode/task/stance 用 info 标准；检查实体、数字、钟点接地；
+  接地面包含记录自身结构字段但排除被审自由文本本身，防止自证成立。
+- **冲突**：先分类（时序演进、范围差异、心情与特质、真冲突）再裁决；裁决按
+  `(来源层级, 时效, 实测可信度, confidence, event_time, id)` 全序比较，与到达顺序无关。
+- **上下文编译**：四段式流水线，full/gist/ref 三档 token 阶梯，本地扫描代替模型扫描。
+
+## 4. 包内自己声明的缺口（照抄，没有替它遮掩）
+
+| 编号 | 内容 | 状态 |
+| --- | --- | --- |
+| AC-P2-07 | `schema_version` 迁移执行器与 `meta/migrations.jsonl` | 实现为零，只有字段与约定 |
+| AC-P2-06 | `mood_vs_trait` 分类路径 | 无可测抽取函数，生成端在提示词侧 |
+| AC-P2-02 | 硬封存后全库字符串扫描命中 0 | fixture 里没有 tombstone 记录 |
+| AC-P2-03 | 跨客户端可移植 | 只有一个客户端实现，没有第二个可导入目标 |
+| AC-P2-04 | 跨模型 claim 一致率 > 0.75 | 需第二个模型真跑抽取，不在单测范围 |
+| AC-P2-05 | 陈旧偏好带 `needs_reconfirmation` | 衰减只在 `computeCurrency` 里算，未接回排序与标记 |
+| AC-P2-01 | 裁决与到达顺序无关 | 构造性成立，洗牌测试测不出东西 |
+
+另外两处已明说的限制：漂移检查只覆盖已登记实体词表，未登记新名词与叙述性改写不可区分；
+10 万条量级的性能是线性外推，没有真跑。
+
+## 5. 这份包与仓库其他部分的关系
+
+- 它是**独立包**，不被 `experiments/continuity-lab/` 的测试加载，也不接生产代码；
+  跑它要进 `identity-continuity/` 目录，与 `node --test experiments/continuity-lab/test/*.test.mjs` 是两套。
+- 它和 `docs/design/2026-12-13-continuity-research.md` §五 的关系是：研究笔记提出方向，这个包把方向落成了
+  规格、Schema、参考实现、数据和断言。
+- `experiments/continuity-lab/lib/layer2.mjs` 是**共享确认层**，解决的是多实例并发与撤回，
+  和这里的「单实例人格记忆」不是同一层，两者不要互相替代着看。
+
+## 6. 给审查者的建议
+
+先读 `identity-continuity/README-审查导读.md`，它按六个方向把 `DESIGN.md` 的节号和断言号都标好了。
+最该盯的是三组：AC-29（引语必须是源事件原文的精确子串）、AC-34/AC-35b（正对照，钉误报方向）、
+AC-44（补丁记录必须走 `op` 判别位）。只写负例的审计测试一定会过，所以正对照才是验收的关键。

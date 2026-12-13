@@ -1,0 +1,2 @@
+records=73  oneOf 分支=14  ok=true
+各类记录数: {"claim":13,"edge":4,"entity":14,"episode":7,"error_log":1,"persona_delta":3,"raw_event":18,"retraction":1,"source":6,"stance":3,"task":2,"voice_anchor":1}

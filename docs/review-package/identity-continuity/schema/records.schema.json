@@ -1,0 +1,375 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/aic/records.schema.json",
+  "title": "AI Identity Continuity — canonical record schema (v1)",
+  "description": "Synthetic design fixture. All persons named here are fictional. OneOf over record kinds; every record carries the common envelope.",
+  "type": "object",
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "id": { "type": "string", "minLength": 3 },
+        "rev": { "type": "integer", "minimum": 1, "description": "Monotonic append order, assigned by the writer. Fold sorts by rev, so array order is irrelevant (AC-14)." },
+        "recorded_at": { "type": "string", "format": "date-time", "description": "Transaction time: when the system learned it. Truth queries use valid.from/to or event_time instead (I4)." },
+        "actor": { "type": ["string", "object"] },
+        "schema_version": { "const": 1 },
+        "_ext": { "type": "object", "description": "Vendor extensions. Importers may drop this wholesale (portability rule 2)." }
+      },
+      "required": ["kind", "id", "rev", "recorded_at", "schema_version"]
+    },
+    "derivation": {
+      "type": "object",
+      "description": "Provenance of a derived record. depth MUST be 1 and every source id MUST resolve to a raw_event (invariant I2).",
+      "properties": {
+        "producer": { "type": "string" },
+        "model_id": { "type": "string" },
+        "prompt_version": { "type": "string" },
+        "source_set_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "depth": { "const": 1 },
+        "produced_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["producer", "model_id", "prompt_version", "source_set_hash", "depth"]
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "event_id": { "type": "string", "description": "MUST reference an L0 raw_event." },
+        "span": {
+          "type": "array", "items": { "type": "integer", "minimum": 0 },
+          "minItems": 2, "maxItems": 2, "description": "[start,end) char offsets into the raw_event text."
+        },
+        "quote": { "type": "string", "minLength": 1 },
+        "source_id": { "type": "string" }
+      },
+      "required": ["event_id", "quote", "source_id"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["active", "superseded", "retracted", "disputed", "stale", "sealed", "demoted"]
+    },
+    "epistemic": {
+      "type": "string",
+      "enum": ["stated", "observed", "inferred", "felt", "corrected"],
+      "description": "I3: epistemic typing drives override rules, half-life, and trait-promotion eligibility."
+    }
+  },
+
+  "oneOf": [
+    {
+      "title": "L0 raw_event",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "raw_event" },
+        "hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "event_time": { "type": "string", "format": "date-time" },
+        "session_id": { "type": "string" },
+        "client_id": { "type": "string", "description": "Provenance only. No read path may depend on it." },
+        "model_id": { "type": "string", "description": "Provenance only. No read path may depend on it." },
+        "actor": { "type": "object", "properties": { "id": { "type": "string" }, "role": { "type": "string" } }, "required": ["id"] },
+        "channel": { "type": "string" },
+        "seq_in_session": { "type": "integer", "minimum": 0 },
+        "parent_event": { "type": ["string", "null"] },
+        "text": { "type": "string" },
+        "media_refs": { "type": "array", "items": { "type": "string" } },
+        "redaction": {
+          "type": "object",
+          "properties": {
+            "level": { "enum": ["none", "partial", "sealed"] },
+            "sealed": { "type": "boolean" },
+            "sealed_at": { "type": ["string", "null"] },
+            "reason": { "type": ["string", "null"] }
+          },
+          "required": ["level", "sealed"]
+        }
+      },
+      "required": ["kind", "hash", "event_time", "text", "redaction"]
+    },
+
+    {
+      "title": "L1 episode",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "episode" },
+        "time": { "type": "object", "properties": { "start": { "type": "string" }, "end": { "type": "string" } }, "required": ["start"] },
+        "title": { "type": "string" },
+        "gist": { "type": "string", "maxLength": 120 },
+        "place": { "type": ["string", "null"] },
+        "activity": { "type": ["string", "null"] },
+        "participants": { "type": "array", "items": { "type": "string" } },
+        "valence": {
+          "type": "object",
+          "properties": {
+            "score": { "type": "number", "minimum": -1, "maximum": 1 },
+            "label": { "type": "string" },
+            "note": { "type": "string" }
+          },
+          "required": ["score", "label"]
+        },
+        "salience": { "type": "number", "minimum": 0, "maximum": 1 },
+        "formative": { "type": "boolean" },
+        "source_events": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "pin_verbatim": { "type": "array", "items": { "type": "string" } },
+        "derivation": { "$ref": "#/$defs/derivation" }
+      },
+      "required": ["kind", "title", "gist", "source_events", "derivation"]
+    },
+
+    {
+      "title": "L2 claim",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "claim" },
+        "claim_key": {
+          "type": "object",
+          "properties": {
+            "subject": { "type": "string" },
+            "predicate": { "type": "string" },
+            "object": { "type": "string" }
+          },
+          "required": ["subject", "predicate", "object"]
+        },
+        "scope": { "type": ["object", "null"], "description": "Non-null scope means two differing claims are NOT in conflict." },
+        "text": { "type": "string" },
+        "epistemic": { "$ref": "#/$defs/epistemic" },
+        "reasoning": { "type": ["string", "null"], "description": "Required when epistemic=inferred." },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" }, "minItems": 1 },
+        "source_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "currency": { "type": "number", "minimum": 0, "maximum": 1 },
+        "valid": {
+          "type": "object",
+          "properties": { "from": { "type": "string" }, "to": { "type": ["string", "null"] } },
+          "required": ["from", "to"]
+        },
+        "status": { "$ref": "#/$defs/status" },
+        "superseded_by": { "type": ["string", "null"] },
+        "retracted_by": { "type": ["string", "null"] },
+        "pin": { "type": "boolean", "description": "Pinned claims are never budget-evicted. inferred claims must not be pinned." },
+        "needs_reconfirmation": { "type": "boolean" },
+        "sensitivity": { "enum": ["normal", "sensitive", "sealed"] },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "derivation": { "$ref": "#/$defs/derivation" }
+      },
+      "required": ["kind", "claim_key", "text", "epistemic", "evidence", "source_ids", "valid", "status"],
+      "allOf": [
+        {
+          "if": { "properties": { "epistemic": { "const": "inferred" } } },
+          "then": {
+            "properties": { "reasoning": { "type": "string", "minLength": 1 }, "pin": { "const": false }, "confidence": { "maximum": 0.35 } }
+          }
+        }
+      ]
+    },
+
+    {
+      "title": "L3 edge",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "edge" },
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "rel": { "type": "string", "description": "e.g. corrects, supersedes, supports, contradicts, part_of, knows, lives_with" },
+        "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } }
+      },
+      "required": ["kind", "from", "to", "rel"]
+    },
+
+    {
+      "title": "L4 persona_delta",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "persona_delta" },
+        "version": { "type": "integer", "minimum": 1 },
+        "parent_hash": { "type": ["string", "null"] },
+        "changes": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "op": { "enum": ["set", "remove"] },
+              "path": { "type": "string" },
+              "value": { "type": ["string", "object", "null"] },
+              "reason": { "type": "string", "minLength": 1 },
+              "evidence": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+              "since_version": { "type": "integer" }
+            },
+            "required": ["op", "path", "reason", "evidence"]
+          }
+        },
+        "formative": { "type": "boolean" },
+        "guard": {
+          "type": "object",
+          "properties": {
+            "rule": { "type": "string" },
+            "supporting_episodes": { "type": "integer" },
+            "span_days": { "type": "number" },
+            "passed": { "type": "boolean" }
+          },
+          "required": ["rule", "passed"]
+        },
+        "applied": { "type": "boolean", "description": "false = a rejected change; still recorded, because the near-miss is part of the growth history." },
+        "rejected_reason": { "type": ["string", "null"] }
+      },
+      "required": ["kind", "version", "changes", "guard", "applied"]
+    },
+
+    {
+      "title": "L4 voice_anchor",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "voice_anchor" },
+        "version_from": { "type": "integer" },
+        "version_to": { "type": ["integer", "null"] },
+        "text": { "type": "string", "minLength": 1 },
+        "context": { "type": "string" },
+        "captured_from": { "type": "string" }
+      },
+      "required": ["kind", "version_from", "text", "captured_from"]
+    },
+
+    {
+      "title": "L5 task",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "task" },
+        "title": { "type": "string" },
+        "objective": { "type": "string", "minLength": 1 },
+        "objective_verbatim": { "const": true, "description": "Objective and acceptance are carried across sessions/models verbatim; only progress_notes may be summarized." },
+        "status": { "enum": ["open", "blocked", "done", "cancelled", "superseded"] },
+        "acceptance": { "type": "array", "items": { "type": "string" } },
+        "next_action": { "type": ["string", "null"] },
+        "blocked_reason": { "type": ["string", "null"] },
+        "progress_notes": { "type": "array", "items": { "type": "object", "properties": { "at": { "type": "string" }, "note": { "type": "string" } } } },
+        "source_events": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["kind", "title", "objective", "status"]
+    },
+
+    {
+      "title": "L6 stance",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "stance" },
+        "topic": { "type": "string" },
+        "position": { "type": "string" },
+        "held_from": { "type": "string" },
+        "held_to": { "type": ["string", "null"] },
+        "revision_of": { "type": ["string", "null"] },
+        "reason": { "type": "string" },
+        "evidence": { "type": "array", "items": { "type": "string" } },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+      },
+      "required": ["kind", "topic", "position", "held_from"],
+      "description": "Stances form a revision_of chain and never enter conflict resolution: changing one's mind is not an error."
+    },
+
+    {
+      "title": "X1 source",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "source" },
+        "class": { "enum": ["user_direct_statement", "user_correction", "observed_behavior", "third_party_quoted", "model_inference", "first_person_feeling", "external_doc"] },
+        "base_trust": { "type": "number", "minimum": 0, "maximum": 1 },
+        "assertions": { "type": "integer", "minimum": 0 },
+        "corrections_against": { "type": "integer", "minimum": 0 },
+        "policy": {
+          "type": "object",
+          "properties": {
+            "half_life_days": { "type": "number", "exclusiveMinimum": 0 },
+            "requires_corroboration": { "type": "integer", "minimum": 1 },
+            "pin_on_correction": { "type": "boolean" },
+            "always_pin": { "type": "boolean" },
+            "never_pin": { "type": "boolean" },
+            "never_promote_to_trait": { "type": "boolean" },
+            "note": { "type": "string" }
+          },
+          "required": ["half_life_days"]
+        }
+      },
+      "required": ["kind", "class", "base_trust", "policy"]
+    },
+
+    {
+      "title": "X2 rev",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "rev" },
+        "op": { "enum": ["append", "upsert_claim", "supersede", "retract", "seal", "persona_delta", "task_update", "stance_add", "migration", "checkpoint"] },
+        "target": { "type": ["string", "null"] },
+        "before_hash": { "type": ["string", "null"] },
+        "after_hash": { "type": ["string", "null"] },
+        "reason": { "type": "string" },
+        "prev_rev_hash": { "type": ["string", "null"] },
+        "rev_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "state_hash": { "type": ["string", "null"], "description": "Present on checkpoint entries; used to verify rollback." }
+      },
+      "required": ["kind", "op", "rev_hash"]
+    },
+
+    {
+      "title": "X3 retraction",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "retraction" },
+        "mode": { "enum": ["soft", "seal"], "description": "soft = forget the fact; seal = erase the data (keeps hash tombstone)." },
+        "targets": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "reason": { "type": "string" },
+        "requested_by": { "type": "string" },
+        "cascade": { "type": "array", "items": { "type": "string" }, "description": "ids marked stale by this retraction" }
+      },
+      "required": ["kind", "mode", "targets", "reason", "requested_by"]
+    },
+
+    {
+      "title": "X4 error_log",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "error_log" },
+        "wrong_pattern": { "type": "string" },
+        "wrong_claim": { "type": "string" },
+        "correction_claim": { "type": "string" },
+        "trigger": { "type": "array", "items": { "type": "string" } },
+        "suppress_confidence_to": { "type": "number", "minimum": 0, "maximum": 1 }
+      },
+      "required": ["kind", "wrong_pattern", "wrong_claim", "correction_claim"]
+    },
+
+    {
+      "title": "X5 entity",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "kind": { "const": "entity" },
+        "display_name": { "type": "string", "minLength": 1 },
+        "etype": { "enum": ["person", "place", "concept", "object", "self"] },
+        "aliases": { "type": "array", "items": { "type": "string" } },
+        "fictional": { "const": true, "description": "Every entity in this fixture set is synthetic." }
+      },
+      "required": ["kind", "display_name", "etype"],
+      "description": "Entity registry. Doubles as the vocabulary for entity-aware support checking (§4.3) and for the entity index (§7.2)."
+    },
+
+    {
+      "title": "X6 update (append-only patch)",
+      "allOf": [{ "$ref": "#/$defs/envelope" }],
+      "properties": {
+        "op": { "const": "update" },
+        "kind": {
+          "enum": ["raw_event", "episode", "claim", "edge", "persona_delta", "voice_anchor", "task", "stance", "source", "rev", "retraction", "error_log", "entity"],
+          "description": "The kind of the record being patched. Deliberately NOT const 'update': kind says what the record is about, op says whether this is an insert or a patch. A two-field discriminator keeps fold's per-kind dispatch working, which a separate kind would break."
+        },
+        "id": { "type": "string", "minLength": 3, "description": "The id of the record being patched — never a fresh id." },
+        "patch": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Keys support dotted paths ('valid.to') and an array-append suffix ('progress_notes+'). See applyPatch() in reference/continuity.mjs."
+        },
+        "reason": { "type": "string" },
+        "requested_by": { "type": "string" }
+      },
+      "required": ["op", "patch"],
+      "description": "State transitions never rewrite the original record; they append a patch (§8.3). Only with this does fold(records, {asOfRev:N}) equal 'the world as of the Nth write' — rollback and time travel depend on it. Writing the final state straight into the original record is the common anti-pattern: the log looks clean and no historical moment can ever be queried again. The envelope already requires kind/id/rev/recorded_at/schema_version."
+    }
+  ]
+}
