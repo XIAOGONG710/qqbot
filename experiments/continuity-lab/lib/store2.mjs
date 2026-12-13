@@ -20,17 +20,42 @@ const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 export class LockTimeout extends Error {}
 
+/** 持锁进程被 SIGKILL 时 finally 不会执行，锁文件会留在盘上：按 pid 存活判断回收。 */
+function lockIsStale(lockPath) {
+  let pid;
+  let mtime;
+  try {
+    pid = Number(readFileSync(lockPath, 'utf8'));
+    mtime = statSync(lockPath).mtimeMs;
+  } catch {
+    return false;
+  }
+  if (Date.now() - mtime > 30_000) return true; // 超龄锁一律回收
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false; // 还活着
+  } catch (error) {
+    return error?.code === 'ESRCH';
+  }
+}
+
 /** 跨进程文件锁：wx 独占 + 短退避。只管同一文件系统。 */
 export function withLock(dir, fn) {
   const lockPath = join(dir, 'lock');
   mkdirSync(dir, { recursive: true });
   const started = Date.now();
-  let fd;
   for (;;) {
     try {
-      fd = writeLockFile(lockPath);
+      writeFileSync(lockPath, String(process.pid), { flag: 'wx' });
       break;
     } catch {
+      if (lockIsStale(lockPath)) {
+        try {
+          unlinkSync(lockPath);
+        } catch {}
+        continue;
+      }
       if (Date.now() - started > LOCK_WAIT_MS) throw new LockTimeout('拿不到账本锁');
       Atomics.wait(sleepCell, 0, 0, 20);
     }
@@ -39,19 +64,10 @@ export function withLock(dir, fn) {
     return fn();
   } finally {
     try {
-      if (fd) closeFd(fd);
       unlinkSync(lockPath);
     } catch {}
   }
 }
-
-function writeLockFile(lockPath) {
-  // 用 fs.openSync 的 'wx' 语义；这里走 writeFileSync 的 flag
-  writeFileSync(lockPath, String(process.pid), { flag: 'wx' });
-  return null;
-}
-
-function closeFd() {}
 
 export class ShardedStore {
   constructor(root) {
@@ -137,8 +153,8 @@ export class ShardedStore {
     return entry;
   }
 
-  maybeSnapshot() {
-    if (this._dirty >= 256) this.snapshot();
+  maybeSnapshot(every = 256) {
+    if (this._dirty >= every) this.snapshot();
   }
 
   snapshot() {
@@ -146,9 +162,27 @@ export class ShardedStore {
     const entries = this._entries;
     const sha = createHash('sha256').update(JSON.stringify(entries)).digest('hex');
     const snap = { sha256: sha, shard: this._shard, count: this._count, entries };
-    writeFileSync(`${this.snapshotPath}.tmp`, JSON.stringify(snap));
-    renameSync(`${this.snapshotPath}.tmp`, this.snapshotPath);
+    // 直接覆盖写：tmp+rename 在 Windows 下遇到读端占用会间歇 EPERM。
+    // 半截写的快照由 sha256 校验识别并丢弃，回退全量重放。
+    writeFileSync(this.snapshotPath, JSON.stringify(snap));
     this._dirty = 0;
+  }
+
+  /** 所有分片文件字节数之和。写者都在锁内，字节数变化可当作「磁盘有新增」的廉价判据。 */
+  totalBytes() {
+    let bytes = 0;
+    for (let i = 0; existsSync(this._shardPath(i)); i += 1) bytes += statSync(this._shardPath(i)).size;
+    return bytes;
+  }
+
+  /** 廉价判据：只有最后一个分片会被追加；新分片出现说明跨过了 512 条边界。 */
+  lastShardSize() {
+    if (this._shard < 0 || !existsSync(this._shardPath(this._shard))) return 0;
+    return statSync(this._shardPath(this._shard)).size;
+  }
+
+  hasNewShard() {
+    return existsSync(this._shardPath(this._shard + 1));
   }
 
   entries() {
