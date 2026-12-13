@@ -20,11 +20,11 @@
 | --- | --- |
 | [`architecture.md`](architecture.md) | 分层、写入权、数据流、部署形态、十个架构问题的回答、接口总表 |
 | [`module-specifications.md`](module-specifications.md) | 八大系统的职责、接口、不变量、失败处理 |
-| [`data-model.md`](data-model.md) | 公共信封、14 类记录、可变性/可见性矩阵、与实验层映射 |
+| [`data-model.md`](data-model.md) | 公共信封、15 类记录（第三轮加 `external_action`）、可变性/可见性矩阵、与实验层映射 |
 | [`revision-model.md`](revision-model.md) | revision 权威来源、三类可变性、fold/快照、重建校验（第二轮新增） |
-| [`state-transitions.md`](state-transitions.md) | raw_event/claim/episode/authorization/retraction/task/external_action/sync_ack 的合法迁移与审计（第二轮新增） |
-| [`schemas/`](schemas/) | JSON Schema、零依赖校验器、负例、ajv 交叉检查、可执行样例 |
-| [`protocol-tests/`](protocol-tests/) | 同步游标参考实现与 9 项合成测试（断档/重复/迟到撤回/授权撤销/乱序/篡改/续传） |
+| [`state-transitions.md`](state-transitions.md) | raw_event/claim/episode/authorization/retraction/task/external_action/sync_ack 的合法迁移与审计（第三轮与 Schema 对齐） |
+| [`schemas/`](schemas/) | JSON Schema、零依赖校验器、21 条负例、ajv 交叉检查、跨文档一致性检查、可执行样例 |
+| [`protocol-tests/`](protocol-tests/) | 同步游标参考实现（18 项测试）、状态迁移白名单（4 项测试） |
 | [`protocols.md`](protocols.md) | 实例注册、三层同步游标、密钥分发与轮换、断线恢复、任务交接、跨模型行为验收 |
 | [`security-and-governance.md`](security-and-governance.md) | 权限、撤回、并发、五项已知限制与修复方案 |
 | [`migration-plan.md`](migration-plan.md) | 旧系统盘点、复用/重构/废弃分类、P0–P4 迁移、回退 |

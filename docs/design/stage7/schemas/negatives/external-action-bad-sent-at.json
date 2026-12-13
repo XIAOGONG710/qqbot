@@ -1,0 +1,38 @@
+{
+  "kind": "external_action",
+  "id": "xa_01J8Z3M0Q1",
+  "owner": "idn_01J8Z3K4Z9",
+  "creator": {
+    "instance_id": "ins_01J8Z4A1",
+    "actor": "engine:cognition",
+    "model_id": "qwen3.8-max",
+    "client_id": "dsh"
+  },
+  "source": {
+    "type": "derived",
+    "ref": "cl_01J8Z3K4QD"
+  },
+  "created_at": "2026-12-13T21:09:00+08:00",
+  "effective_at": "2026-12-13T21:09:00+08:00",
+  "rev": 44,
+  "schema_version": 1,
+  "visibility": {
+    "scope": "private",
+    "principals": [
+      "idn_01J8Z3K4Z9"
+    ]
+  },
+  "modify": {
+    "policy": "patchable"
+  },
+  "retraction": {
+    "policy": "none"
+  },
+  "action": "send_message",
+  "args_hash": "sha256:9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+  "idempotency_key": "xa-key-0001",
+  "state": "sent",
+  "sent_at": "昨天下午",
+  "completed_at": null,
+  "irreversible_reason": null
+}

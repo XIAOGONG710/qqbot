@@ -9,7 +9,7 @@
 
 1. **身份层**：`caller.identity_id` 是该记录 owner，或记录 `visibility.principals` 含 caller。
 2. **授权层**：存在 `active` 的 authorization，`grantee` 匹配、`scope` 覆盖 `kind`、
-   `instance_id` 匹配或为 null、`epoch ≥ caller.epoch`。
+   `instance_id` 匹配或为 null、`grant_epoch` 与 owner 级 `auth_epoch` 都严格等于调用方所见（小于拒绝、大于拒绝）。
 3. **撤回层**：记录本身未被 `seal` 撤回；若被撤回，无论授权如何都不返回。
 
 **为什么不是 RBAC**：这里的权限不是"角色能做什么"，而是"这个人授权了谁看哪些记忆"。
@@ -23,14 +23,14 @@
 | `grantee` | 被授权主体（identity_id 或 instance_id） |
 | `scope` | kind 列表；`*` 不允许，必须显式 |
 | `purpose` | 授权目的；跨用途使用视为越权 |
-| `epoch` | 授予版本，单调递增 |
-| `state` | active / revoked / expired |
+| `grant_epoch` | grant 自身版本，单调递增；与 owner 级 `auth_epoch` 分开 |
+| `state` | pending / active / revoked / expired |
 | `expires_at` | 到期时间；到期后自动视同 revoked（读取时判断，不依赖后台任务） |
 
 **撤销语义**
 
-- 只能 `active → revoked`，不可逆；重复撤销幂等（返回原记录，`epoch` 不变）。
-- 撤销写 `revoked_at`，并推进 `epoch`；任何持有旧 epoch 的实例在下次校验时失败。
+- 只能 `pending → active → revoked`，不可逆；重复撤销幂等（返回原记录，`grant_epoch` 不变）。
+- 撤销写 `revoked_at`，并推进 `grant_epoch`；任何持有旧 epoch 的实例在下次校验时失败。
 - **迟到的旧授权消息**（epoch 小于当前）直接丢弃，不覆盖撤销记录。
 
 ### 1.1 所有者读取与第三方授权是两套判定

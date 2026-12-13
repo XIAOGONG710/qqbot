@@ -9,7 +9,7 @@
 1. **只同步有确定语义的记录**：`raw_event`、`retraction`、`authorization`。
    摘要、立场、人格状态一律不同步，接收方自己重算。
 2. **幂等优先**：任何消息重复投递结果相同；去重靠 id，不靠时间窗。
-3. **先校验后落盘**：哈希不符、epoch 过期、rev 断档，整批拒绝，不做部分写入。
+3. **先校验后落盘**：哈希不符、epoch 非法、`sync_seq` 断档，整批拒绝或缓存，不做部分写入；`local_rev` 的洞不是断档（见 §3）。
 4. **顺序由 rev 决定**：不依赖发送方时钟；`rev` 是每个 owner 内的全序。
 5. **失败可重放**：接收方始终保留"最后一个完整 rev"，重发从那里继续。
 
@@ -69,6 +69,7 @@
 
 **幂等键**：`(stream, sync_seq)` 判重；记录级再按 `id` 判重，两层都幂等。
 **哈希**：`records[i].hash = sha256(canonical({kind, id, rev, target_id?, epoch?, state?}))`，
+其中 `target_id`、`epoch`、`state` 是安全相关字段，**必须**进入规范化（第三轮补上）；缺失时按 `null` 参与计算。
 接收方复算，任一不符整条消息拒绝，`ack` 不前移。
 
 ## 4. 同步流程
@@ -85,13 +86,13 @@ B: 按 id 幂等写入 → 按 rev 排序应用 → 推进 ack_seq 与 applied_r
 B: 回复 ack { stream, ack_seq: 41, applied_rev, watermark }
 ```
 
-**断档处理（第二轮更正）**
+**断档处理（第三轮统一，唯一权威定义）**
 
-- 只按 `sync_seq` 判断档：收到 `seq > ack_seq + 1` 时先缓存，等缺失序号到达后连续应用；
+- **断档 = `sync_seq` 不连续**。收到 `seq > ack_seq + 1` 时先缓存，等缺失序号到达后连续应用；
   缓存超过 64 条或超过 30 秒仍缺，才向对端 `resend(from_seq = ack_seq + 1)`。
-- `local_rev` 的洞**不是**断档：接收方用 `rev_range` 与 `rev_watermark` 判断「这段 revision 属于未同步 kind，还是本应出现却缺失」。
-  判断方法：若 `rev_watermark ≥ 记录最大 rev` 且本批 `rev_range.to ≥ 期望值`，说明发送方已越过该 rev，洞由未同步 kind 造成；
-  若连续两批都没覆盖某 rev 且该 rev 小于 `rev_watermark`，记 `audit` 并请求发送方解释，不静默跳过。
+- **`local_rev` 的洞一律不是断档**。断档只按 `sync_seq` 判断，`rev_range`/`rev_watermark` 只用于排查，不参与拒绝、不触发重拉。
+- 若某 `rev` 在 `rev_range` 内却连续多批未出现，只记一条 `audit.action=gap_note` 供人工排查；
+  不阻断同步、不请求全量重传。
 - 断线恢复从 `ack.applied_rev` 继续（不是 `rev_watermark`：watermark 是发送方水位，可能包含尚未投递的记录）。
 
 ### 4.2 推送

@@ -26,9 +26,11 @@
 | `active` | `superseded` | 新 claim 覆盖 | 写 `superseded_by`，旧 claim 仍可追溯 | `op=state` + `audit.action=judge` |
 | `active` | `disputed` | 发现真实矛盾 | 进入裁决队列 | `op=state` |
 | `active`/`disputed` | `retracted` | 用户撤回证据或明确否认 | 不可读 | `op=state` + retraction |
+| `active` | `sealed` | 用户要求「不再参与派生、但保留可读」 | 冻结：新派生不得引用，读取仍可见 | `op=state` + `audit.action=seal` |
 | `disputed` | `active` | 裁决判定其为胜者 | 败者转 `superseded` | `op=state` + `audit.action=judge` |
 
 - `superseded` 不自动转回 `active`；要恢复只能新建 claim 并引用旧的。
+- `sealed` 是软撤回的终态，不能再转 `retracted`；要彻底撤回，对来源 `raw_event` 发 retraction，claim 随之转 `retracted`。
 - 状态迁移必须带 `reason` 与 `decided_by`；缺失则拒绝。
 
 ## 3. episode
@@ -53,12 +55,14 @@ pending ──user_confirm──> active ──revoke──> revoked
 
 | 前态 | 后态 | 触发 | 副作用 | 审计 |
 | --- | --- | --- | --- | --- |
-| — | `pending` | 用户发起授权 | `auth_epoch` +1 | `op=create` |
+| — | `pending` | 用户发起授权 | owner `auth_epoch` +1；本 grant `grant_epoch`=1 | `op=create` |
 | `pending` | `active` | 用户确认（PIN/本人设备） | 同 | `op=state` + `audit.action=authorize` |
-| `pending` | `revoked` | 用户取消 | `auth_epoch` +1 | `op=state` |
-| `active` | `revoked` | 用户撤销 | `auth_epoch` +1；所有使用该 grant 的实例下次校验失败 | `op=state` + `audit.action=revoke` |
+| `pending` | `revoked` | 用户取消 | owner `auth_epoch` +1；本 grant `grant_epoch` +1 | `op=state` |
+| `active` | `revoked` | 用户撤销 | owner `auth_epoch` +1；本 grant `grant_epoch` +1；所有使用该 grant 的实例下次校验失败 | `op=state` + `audit.action=revoke` |
 | `active` | `expired` | `expires_at` 到期（读取时判断并落状态） | 同 revoked，但 `audit.result=expired` | `op=state` |
 | `revoked`/`expired` | 任意 | — | 拒绝；重复撤销幂等返回原记录 | 无新 revision |
+
+- owner 级 `auth_epoch` 存在 `identity` 上，grant 级 `grant_epoch` 存在每条 `authorization` 上；两者分开计数，**不存在全局 revoked 布尔**。
 
 - 只有用户（owner）能撤销；实例只能拒绝使用，不能代撤销。
 - `revoked` 是终态；要重新授权必须新建 grant，`auth_epoch` 继续递增。
@@ -94,7 +98,8 @@ pending ──intent_written──> revoking ──ciphertext_removed──> wit
 | --- | --- | --- | --- | --- |
 | `open` | `leased` | `claimTask` | `lease={holder,fence,expires_at}`，fence+1 | `op=state` |
 | `leased` | `leased` | `renewLease` | 延长 `expires_at`，fence 不变 | `op=state` |
-| `leased` | `submitted` | 持有者提交 | 校验 fence 与授权 | `op=state` + `audit.result=ok/denied` |
+| `leased` | `running` | 持有者开始执行 | 记开始时间 | `op=state` |
+| `leased`/`running` | `submitted` | 持有者提交 | 校验 fence 与授权 | `op=state` + `audit.result=ok/denied` |
 | `submitted` | `accepted` / `failed` | 审核 | 失败可回到 `open` | `op=state` |
 | `leased`（过期） | `open` | 任意实例在锁内发现过期 | 清租约，fence 保留历史 | `op=state` |
 

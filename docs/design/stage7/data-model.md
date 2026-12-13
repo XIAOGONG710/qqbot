@@ -48,7 +48,7 @@
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `kind` | 枚举，14 值 | 记录类型判别位，见 §3 |
+| `kind` | 枚举，15 值 | 记录类型判别位，见 §3 |
 | `id` | 字符串 | 前缀 + 26 位 Crockford Base32（ULID 风格），全局唯一、可按时间排序 |
 | `owner` | identity id | 这条记录属于哪个身份。跨身份共享靠 `visibility`，不靠改 `owner` |
 | `creator.instance_id` | instance id | 哪个实例写的。导入的记录写导入它的实例 |
@@ -108,6 +108,7 @@
 | `lineage.parent_identity_id` | 派生自哪个身份（分叉、复制），根身份为 `null` |
 | `lineage.reason` | 分叉原因 |
 | `status` | `active` / `archived` |
+| `auth_epoch` | owner 级授权水位：任何 grant 的增删改撤销都让它 +1；请求必须带等于它的值 |
 
 ```json
 {
@@ -124,7 +125,8 @@
     { "anchor_id": "an_core_02", "statement": "正经事上不糊弄，先给结果", "weight": 0.9 }
   ],
   "lineage": { "parent_identity_id": null, "reason": "initial" },
-  "status": "active"
+  "status": "active",
+  "auth_epoch": 3
 }
 ```
 
@@ -201,6 +203,7 @@
 | `time` | `{start, end}`，可空一端 |
 | `derivation` | `{producer, model_id, prompt_version, source_set_hash, depth}`，`depth` 固定 1 |
 | `evidence` | `[{event_id, span, quote}]`，`quote` 必须是源文本精确子串 |
+| `state` | `active` / `superseded` / `retracted`；被源事件撤回时由 M8 级联置 `retracted` |
 
 ```json
 {
@@ -220,7 +223,8 @@
   },
   "evidence": [
     { "event_id": "ev_01J8Z3K5A1", "span": [0, 14], "quote": "今晚把资料包推上去" }
-  ]
+  ],
+  "state": "active"
 }
 ```
 
@@ -391,11 +395,11 @@
 
 | 专属字段 | 说明 |
 | --- | --- |
-| `epoch` | 单调递增的授权世代，每次变更 +1 |
+| `grant_epoch` | **grant 级**授权世代，每份授权自己递增；与 owner 级 `identity.auth_epoch` 分开 |
 | `grantee` | `{identity_id, instance_id?}` |
 | `scope` | 允许的动作与数据范围 |
 | `purpose` | 为什么授权（给审计看） |
-| `state` | `active` / `revoked` / `expired` |
+| `state` | `pending` / `active` / `revoked` / `expired`；撤销只作用于这一份 grant，不存在全局 revoked 布尔 |
 | `issued_at` / `revoked_at` / `revoked_by` | 时间与撤销者 |
 
 ```json
@@ -407,7 +411,7 @@
   "rev": 11, "schema_version": 1,
   "visibility": { "scope": "system", "principals": ["idn_01J8Z3K4Z9"] },
   "modify": { "policy": "patchable" }, "retraction": { "policy": "none" },
-  "epoch": 3,
+  "grant_epoch": 3,
   "grantee": { "identity_id": "idn_PARTNER", "instance_id": "ins_01J8Z4B2" },
   "scope": ["relationship.read", "episode.read", "claim.read"],
   "purpose": "伴侣查看共同经历摘要",
@@ -425,7 +429,7 @@
 | --- | --- |
 | `target` | `{kind, id}` |
 | `mode` | `soft`（逻辑撤回，保留可显式取回）/ `seal`（硬封存，销毁密钥） |
-| `state` | `pending` / `revoking` / `withdrawn` / `failed` |
+| `state` | `pending` / `revoking` / `withdrawn` / `destroying` / `destroyed` / `failed` / `superseded` |
 | `key_id` | 要销毁的密钥 |
 | `intent_rev` / `done_rev` | 意图写入与完成时的 revision |
 | `failure` | 失败原因，成功时 `null` |
@@ -552,6 +556,39 @@
 }
 ```
 
+### 3.15 External Action `external_action`
+
+一次对外部世界的动作（发消息、调工具、写别的服务）。**独立记录类型，不是 `task` 的子结构**：
+task 记「谁在做」，external_action 记「做了什么、做到哪一步、能不能收回」。
+
+| 专属字段 | 说明 |
+| --- | --- |
+| `action` | 动作名，如 `send_message`、`shell.exec` |
+| `args_hash` | 参数规范化后的哈希；参数本身不落盘 |
+| `idempotency_key` | 幂等键；同一键只执行一次，重试沿用 |
+| `state` | `proposed` / `sent` / `succeeded` / `failed` / `irreversible` |
+| `sent_at` / `completed_at` | 发出与结束时间 |
+| `irreversible_reason` | 已经可能执行、无法撤销时的原因；非空表示**不许标成已取消** |
+
+```json
+{
+  "kind": "external_action", "id": "xa_01J8Z3M0Q1", "owner": "idn_01J8Z3K4Z9",
+  "creator": { "instance_id": "ins_01J8Z4A1", "actor": "engine:cognition", "model_id": "qwen3.8-max", "client_id": "dsh" },
+  "source": { "type": "derived", "ref": "cl_01J8Z3K4QD" },
+  "created_at": "2026-12-13T21:09:00+08:00", "effective_at": "2026-12-13T21:09:00+08:00",
+  "rev": 44, "schema_version": 1,
+  "visibility": { "scope": "private", "principals": ["idn_01J8Z3K4Z9"] },
+  "modify": { "policy": "patchable" }, "retraction": { "policy": "none" },
+  "action": "send_message",
+  "args_hash": "sha256:9f9f…",
+  "idempotency_key": "xa-key-0001",
+  "state": "sent",
+  "sent_at": "2026-12-13T21:09:05+08:00",
+  "completed_at": null,
+  "irreversible_reason": null
+}
+```
+
 ---
 
 ## 4. 写入权矩阵
@@ -570,6 +607,7 @@
 | `retraction` | M8 | 只由治理发起 |
 | `audit` | M8 | 其他模块提交审计事件 |
 | `task` | M7 协议层（租约/交接） | 业务模块提交进度 |
+| `external_action` | M8 治理（发起与状态） | 业务模块只能提交 `proposed`；M7 提交 `sent`/`succeeded`/`failed` 回执 |
 | `sync_message` | M7 | 无 |
 
 **结论**：任何记录只有一个模块能写；跨模块一律通过命令接口（见 §4 表「命令」列）。这样不存在"两个模块同时拥有最终写入权"。
@@ -589,6 +627,7 @@
 | persona_delta | append_only | 只有 `applied` 不可改，只能追加新 delta | soft |
 | stance | append_only | `valid.to` 走补丁 | soft |
 | task | patchable | 状态机、租约 | none |
+| external_action | patchable | `proposed`→`sent`→`succeeded`/`failed`/`irreversible`；终态不回退 | none |
 | authorization | patchable | 只能 `active`→`revoked`，不可逆 | none |
 | retraction | patchable | 状态机，不可回退 | none |
 | revision | immutable | 无 | none |

@@ -182,7 +182,8 @@ sharedTimeline(relId: string, range: { from: string; to: string }): Result<RawEv
 
 - I6-1：`private` 记录对任何非 owner 不可见，哪怕 relation 是 partner。
 - I6-2：共享读取必须同时满足：记录 `visibility.scope=shared`、`principals` 含请求者、
-  存在 `active` 的 authorization 且 `scope` 覆盖该 kind、`epoch` 不低于请求方所见。
+  存在 `active` 的 authorization 且 `scope` 覆盖该 kind、`grant_epoch` 与 owner 级 `auth_epoch`
+  都不低于请求方所见（请求 epoch 小于本地、或大于本地，一律拒绝）。
 - I6-3：`shared_scope` 只能收窄，不能靠追加记录扩大；扩大必须新授权 + 新 relationship 版本。
 - I6-4：清宁、梦瑶、泠泠三方的私人记忆没有共享路径；任何跨方读取一律走授权申请。
 
@@ -223,7 +224,7 @@ handoff(taskId: string, to: string): Result<Lease>;
 
 **职责**：权限、撤回、密钥销毁、审计、备份、灾难恢复、版本回滚、实例治理。
 
-**拥有的记录**：`authorization`、`retraction`、`audit`。
+**拥有的记录**：`authorization`、`retraction`、`audit`、`external_action`（发起与状态机）。
 
 **接口**
 
@@ -252,7 +253,8 @@ pending ──► revoking ──► withdrawn
 
 **不变量**
 
-- I8-1：授权只能 `active → revoked`，不可逆；`epoch` 单调递增。
+- I8-1：授权只能 `pending → active → revoked/expired`，不可逆；每份 grant 的 `grant_epoch` 与 owner 的
+  `auth_epoch` 各自单调递增，两者都不允许回退。
 - I8-2：每次写操作在**持锁内**校验授权，校验与写入之间无窗口。
 - I8-3：撤回后 `revision` 必须推进，旧缓存因 rev 落后自动失效。
 - I8-4：外部动作无法撤销时记 `audit.result = irreversible`，不伪装成已取消。

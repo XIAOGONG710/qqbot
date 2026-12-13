@@ -34,6 +34,17 @@ function loadAjv() {
   return null;
 }
 
+function loadFormats() {
+  for (const c of ['ajv-formats', path.resolve(here, '../../../../.tmp/proto/client/node_modules/ajv-formats')]) {
+    try {
+      return require(c);
+    } catch {
+      /* next */
+    }
+  }
+  return null;
+}
+
 const found = loadAjv();
 if (!found) {
   console.log('SKIP ajv not found; set AJV_PATH to a directory containing node_modules/ajv');
@@ -42,6 +53,9 @@ if (!found) {
 
 const Ajv = found.mod.default ?? found.mod;
 const ajv = new Ajv({ allErrors: true, strict: false });
+const formats = loadFormats();
+if (formats) (formats.default ?? formats)(ajv);
+else console.log('WARN ajv-formats not found: format 关键字未校验，结论只覆盖 type/enum/required 等');
 const schema = JSON.parse(fs.readFileSync(path.join(here, 'records.schema.json'), 'utf8'));
 const validateSchema = ajv.compile(schema);
 

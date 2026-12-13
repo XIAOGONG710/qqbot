@@ -1,27 +1,25 @@
-// 同步游标参考实现（第七阶段第二轮）
+// 同步游标与授权状态参考实现（第七阶段第三轮）
 //
-// 解决的问题：记录按 kind 过滤后，revision 会出现「洞」（例如 episode 占用了 rev 2、4，
-// 但同步只搬 raw_event / retraction / authorization）。如果拿 revision 当同步游标，
-// 接收方永远等不到 rev 2，会误判为断档并无限重传。
+// 三件事：
+//   1) 游标三层：local_rev（owner 级，允许洞）、sync_seq（流级，严格连续）、ack（ack_seq + applied_rev）
+//   2) 规范哈希：kind/id/rev/target_id/epoch/state 全部纳入，篡改任一字段整条拒绝
+//   3) 授权：owner 级 auth_epoch 与 grant 级 grant_epoch 分开；请求「小于拒绝、等于允许、大于拒绝」，
+//      记录「高的覆盖、低的丢弃、相等但内容不同记冲突」，不静默覆盖
 //
-// 本实现把三个数分开：
-//   local_rev      每个 owner 内单调，覆盖所有 kind，允许有洞（洞由未同步的 kind 解释）
-//   sync_seq       每个发送流（sender → receiver）内连续，从 1 开始，不允许有洞
-//   ack_cursor     接收方已连续应用的 sync_seq + 该批次 watermark + 最后一条消息哈希
-//
-// 断档只按 sync_seq 判断；revision 只用于排序与幂等，不用于连续性。
-//
-// 另含两条权威规则：
-//   - retraction 迟到仍然生效：撤回记录一旦被接收，目标记录立即不可读，与 rev 先后无关
-//   - authorization 按 epoch 单调：低 epoch 的授权/撤销消息一律丢弃，高 epoch 的撤销立即生效
-//
-// 这不是生产实现：没有网络、没有签名、没有持久化，只把游标与幂等规则跑通。
+// 不是生产实现：没有网络、签名、持久化。
 
 export const SYNCED_KINDS = new Set(['raw_event', 'retraction', 'authorization']);
 
+const HASH_FIELDS = ['kind', 'id', 'rev', 'target_id', 'epoch', 'state'];
+
+export function canonical(rec) {
+  const out = {};
+  for (const k of HASH_FIELDS) if (rec[k] !== undefined) out[k] = rec[k];
+  return out;
+}
+
 export function hashRecord(rec) {
-  const s = JSON.stringify(rec, Object.keys(rec).sort());
-  // 简化哈希：真实实现用 sha256；这里只要能比对即可
+  const s = JSON.stringify(canonical(rec), Object.keys(canonical(rec)).sort());
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
@@ -34,16 +32,14 @@ export class Sender {
   constructor(stream) {
     this.stream = stream;
     this.seq = 0;
-    this.log = []; // {kind, id, rev}
+    this.log = [];
   }
 
-  /** 本地写入：所有 kind 都推进 local_rev，但只有 SYNCED_KINDS 进同步日志 */
   write(kind, id, rev, extra = {}) {
     this.log.push({ kind, id, rev, ...extra });
     return rev;
   }
 
-  /** 生成一批消息：只取 rev > fromRev 的可同步记录 */
   makeBatch({ fromRev = 0, limit = 50 } = {}) {
     const pending = this.log
       .filter((r) => SYNCED_KINDS.has(r.kind) && r.rev > fromRev)
@@ -69,7 +65,7 @@ export class Sender {
         target_id: r.target_id,
         epoch: r.epoch,
         state: r.state,
-        hash: hashRecord({ kind: r.kind, id: r.id, rev: r.rev }),
+        hash: hashRecord(r),
       })),
     };
   }
@@ -79,17 +75,17 @@ export class Receiver {
   constructor(stream) {
     this.stream = stream;
     this.ackSeq = 0;
-    this.buffer = new Map(); // seq -> message
-    this.applied = new Map(); // id -> rev
+    this.buffer = new Map();
+    this.applied = new Map(); // id -> {rev, hash}
     this.retracted = new Set();
-    this.authEpoch = 0;
-    this.authRevoked = false;
+    this.ownerAuthEpoch = 0;
+    this.grants = new Map(); // grant_id -> {state, grant_epoch}
     this.gaps = [];
     this.acks = [];
     this.errors = [];
+    this.conflicts = [];
   }
 
-  /** 接收一条消息；幂等，可乱序（先缓存，等前面的序号到了再连续应用） */
   receive(msg) {
     const err = this.checkEnvelope(msg);
     if (err) {
@@ -119,47 +115,90 @@ export class Receiver {
     for (const r of msg.records) {
       if (!SYNCED_KINDS.has(r.kind)) return `kind ${r.kind} not syncable`;
       if (r.rev < msg.rev_range.from || r.rev > msg.rev_range.to) return 'rev outside range';
-      if (hashRecord({ kind: r.kind, id: r.id, rev: r.rev }) !== r.hash) return `hash mismatch ${r.id}`;
+      if (hashRecord(r) !== r.hash) return `hash mismatch ${r.id}`;
     }
     return null;
   }
 
   applyOne(msg) {
     let applied = 0;
+    let conflicts = 0;
     for (const r of msg.records) {
-      if (this.applied.has(r.id)) continue; // 幂等：同 id 只应用一次
-      if (r.kind === 'retraction') {
-        this.retracted.add(r.target_id);
-      }
-      if (r.kind === 'authorization') {
-        const epoch = r.epoch ?? 0;
-        if (epoch < this.authEpoch) continue; // 迟到旧消息，丢弃（不推进 ack 之外的状态）
-        this.authEpoch = epoch;
-        this.authRevoked = r.state === 'revoked';
-      }
-      this.applied.set(r.id, r.rev);
-      applied++;
+      if (!this.applyRecord(r)) conflicts++;
+      else applied++;
     }
     this.ackSeq = msg.seq;
     let appliedRev = 0;
-    for (const [id, rev] of this.applied) {
-      if (rev > appliedRev) appliedRev = rev;
-    }
+    for (const v of this.applied.values()) if (v.rev > appliedRev) appliedRev = v.rev;
     this.acks.push({
       stream: msg.stream,
       ack_seq: msg.seq,
       rev_watermark: msg.rev_watermark,
       applied_rev: appliedRev,
+      conflicts,
       hash: hashRecord(msg),
     });
     return applied;
+  }
+
+  /** 返回 true=应用/幂等跳过；false=冲突（不覆盖） */
+  applyRecord(r) {
+    const prev = this.applied.get(r.id);
+    if (prev) {
+      if (r.rev < prev.rev) {
+        this.conflicts.push({ id: r.id, reason: 'stale-rev' });
+        return false; // 迟到的旧版本
+      }
+      if (r.rev === prev.rev) {
+        if (prev.hash !== r.hash) {
+          this.conflicts.push({ id: r.id, reason: 'same-rev-different-content' });
+          return false; // 同版本不同内容
+        }
+        return true; // 完全重复，幂等
+      }
+      // r.rev > prev.rev：同一条记录的新版本，继续按 kind 规则判断
+    }
+    if (r.kind === 'retraction') {
+      this.retracted.add(r.target_id);
+    }
+    if (r.kind === 'authorization') {
+      const incoming = { state: r.state, grant_epoch: r.epoch ?? 0 };
+      const stored = this.grants.get(r.id);
+      if (!stored) {
+        this.grants.set(r.id, incoming);
+      } else if (incoming.grant_epoch < stored.grant_epoch) {
+        this.conflicts.push({ id: r.id, reason: 'stale-grant-epoch' });
+        return false; // 迟到旧授权，丢弃
+      } else if (incoming.grant_epoch === stored.grant_epoch) {
+        if (incoming.state !== stored.state) {
+          this.conflicts.push({ id: r.id, reason: 'same-epoch-different-state' });
+          return false; // 同 epoch 不同内容：冲突，禁止静默覆盖
+        }
+      } else {
+        this.grants.set(r.id, incoming);
+      }
+    }
+    this.applied.set(r.id, { rev: r.rev, hash: r.hash });
+    return true;
   }
 
   canRead(id) {
     return this.applied.has(id) && !this.retracted.has(id);
   }
 
-  canWrite(epoch) {
-    return !this.authRevoked && epoch >= this.authEpoch;
+  /**
+   * 写权限：presented 必须严格等于本地已知版本。
+   * 小于 → 陈旧；大于 → 伪造；等于 → 再看 grant 状态。
+   */
+  canWrite(grantId, presented) {
+    const { owner_auth_epoch: oe, grant_epoch: ge } = presented;
+    if (oe < this.ownerAuthEpoch) return { ok: false, reason: 'stale-auth-epoch' };
+    if (oe > this.ownerAuthEpoch) return { ok: false, reason: 'forged-auth-epoch' };
+    const g = this.grants.get(grantId);
+    if (!g) return { ok: false, reason: 'no-grant' };
+    if (ge < g.grant_epoch) return { ok: false, reason: 'stale-grant-epoch' };
+    if (ge > g.grant_epoch) return { ok: false, reason: 'forged-grant-epoch' };
+    if (g.state !== 'active') return { ok: false, reason: `grant-${g.state}` };
+    return { ok: true };
   }
 }

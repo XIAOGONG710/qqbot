@@ -86,6 +86,10 @@ function validate(value, s, path, errs) {
     if (s.pattern && !new RegExp(s.pattern).test(value)) {
       errs.push(`${path}: ${JSON.stringify(value)} does not match ${s.pattern}`);
     }
+    if (s.format === 'date-time') {
+      const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+      if (!iso.test(value)) errs.push(`${path}: ${JSON.stringify(value)} is not an RFC 3339 date-time`);
+    }
   }
   if (typeof value === 'number') {
     if (s.minimum !== undefined && value < s.minimum) errs.push(`${path}: below minimum ${s.minimum}`);

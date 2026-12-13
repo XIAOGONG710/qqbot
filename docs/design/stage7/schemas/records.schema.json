@@ -45,6 +45,9 @@
     },
     {
       "$ref": "#/definitions/sync_message"
+    },
+    {
+      "$ref": "#/definitions/external_action"
     }
   ],
   "definitions": {
@@ -480,6 +483,11 @@
             "active",
             "archived"
           ]
+        },
+        "auth_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "owner 级授权水位；任何 grant 增删改撤销都让它 +1"
         }
       },
       "required": [
@@ -498,7 +506,8 @@
         "schema_version",
         "visibility",
         "modify",
-        "retraction"
+        "retraction",
+        "auth_epoch"
       ],
       "type": "object",
       "additionalProperties": false,
@@ -1270,6 +1279,13 @@
         },
         "evidence": {
           "$ref": "#/definitions/evidenceList"
+        },
+        "state": {
+          "enum": [
+            "active",
+            "superseded",
+            "retracted"
+          ]
         }
       },
       "required": [
@@ -1289,7 +1305,8 @@
         "schema_version",
         "visibility",
         "modify",
-        "retraction"
+        "retraction",
+        "state"
       ],
       "type": "object",
       "additionalProperties": false
@@ -1517,6 +1534,7 @@
           "enum": [
             "active",
             "superseded",
+            "disputed",
             "retracted",
             "sealed"
           ]
@@ -2489,9 +2507,9 @@
             "open",
             "leased",
             "running",
-            "done",
-            "failed",
-            "cancelled"
+            "submitted",
+            "accepted",
+            "failed"
           ]
         },
         "lease": {
@@ -2738,10 +2756,6 @@
         "extra": {
           "type": "object"
         },
-        "epoch": {
-          "type": "integer",
-          "minimum": 1
-        },
         "grantee": {
           "type": "object",
           "required": [
@@ -2773,6 +2787,7 @@
         },
         "state": {
           "enum": [
+            "pending",
             "active",
             "revoked",
             "expired"
@@ -2792,10 +2807,14 @@
             "string",
             "null"
           ]
+        },
+        "grant_epoch": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
-        "epoch",
+        "grant_epoch",
         "grantee",
         "scope",
         "purpose",
@@ -3021,7 +3040,10 @@
             "pending",
             "revoking",
             "withdrawn",
-            "failed"
+            "destroying",
+            "destroyed",
+            "failed",
+            "superseded"
           ]
         },
         "key_id": {
@@ -3869,6 +3891,247 @@
           "quote": {
             "type": "string"
           }
+        }
+      }
+    },
+    "external_action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "owner",
+        "creator",
+        "source",
+        "created_at",
+        "effective_at",
+        "rev",
+        "schema_version",
+        "visibility",
+        "modify",
+        "retraction",
+        "action",
+        "args_hash",
+        "idempotency_key",
+        "state",
+        "sent_at",
+        "completed_at",
+        "irreversible_reason"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "external_action"
+          ]
+        },
+        "id": {
+          "$ref": "#/definitions/id"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 4
+        },
+        "creator": {
+          "type": "object",
+          "required": [
+            "instance_id",
+            "actor",
+            "model_id",
+            "client_id"
+          ],
+          "properties": {
+            "instance_id": {
+              "type": "string",
+              "minLength": 4
+            },
+            "actor": {
+              "type": "string",
+              "minLength": 1
+            },
+            "model_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            },
+            "client_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            }
+          }
+        },
+        "source": {
+          "type": "object",
+          "required": [
+            "type",
+            "ref"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "observed",
+                "told",
+                "derived",
+                "imported",
+                "system"
+              ]
+            },
+            "ref": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1
+            }
+          }
+        },
+        "created_at": {
+          "$ref": "#/definitions/iso"
+        },
+        "effective_at": {
+          "$ref": "#/definitions/iso"
+        },
+        "rev": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "visibility": {
+          "type": "object",
+          "required": [
+            "scope",
+            "principals"
+          ],
+          "properties": {
+            "scope": {
+              "enum": [
+                "private",
+                "shared",
+                "system"
+              ]
+            },
+            "principals": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 4
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "shared"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "principals": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        "modify": {
+          "type": "object",
+          "required": [
+            "policy"
+          ],
+          "properties": {
+            "policy": {
+              "enum": [
+                "immutable",
+                "append_only",
+                "patchable"
+              ]
+            }
+          }
+        },
+        "retraction": {
+          "type": "object",
+          "required": [
+            "policy"
+          ],
+          "properties": {
+            "policy": {
+              "enum": [
+                "none",
+                "soft",
+                "seal"
+              ]
+            },
+            "key_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "if": {
+            "properties": {
+              "policy": {
+                "const": "seal"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "key_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "description": "调用的外部动作名"
+        },
+        "args_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 8
+        },
+        "state": {
+          "enum": [
+            "proposed",
+            "sent",
+            "succeeded",
+            "failed",
+            "irreversible"
+          ]
+        },
+        "sent_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "completed_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "irreversible_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     }
