@@ -14,7 +14,7 @@
 
 1. **所有记录共用一个信封。** 十四类记录只在 `kind` 之后的专属字段上不同，信封字段一字不差。
 2. **每条记录只有一个写入者。** 写入权按 `kind` 分配，见 §4；跨模块的修改一律走命令，不直接改别人的记录。
-3. **状态变化不进原记录。** 改状态一律追加 `revision` 补丁，原记录保持写入时的样子，`fold(asOfRev=N)` 得到第 N 次写入时的世界。
+3. **状态变化留痕，正文不被改写。** 改状态一律追加 `revision` 补丁，原记录正文保持写入时的样子，`fold(asOfRev=N)` 得到第 N 次写入时的世界。状态机记录（撤回、授权、任务、外部动作）允许物化副本原地更新 `state`，但每次变化必须同时追加 `op=state` 补丁；日志是权威，物化副本可重建（[`revision-model.md`](revision-model.md)）。
 4. **身份不绑模型。** `identity` 记录里没有任何模型、客户端、会话字段；模型和客户端只出现在 `instance`、`creator`、`derivation` 里。
 5. **可见性默认私有。** 没有显式 `visibility` 的记录按私有处理，读到就算越权。
 6. **撤回不是删除。** 撤回是 `retraction` 记录 + 状态迁移；原始密文删除后只留审计哈希。
@@ -450,13 +450,14 @@
 
 ### 3.12 Revision `revision`
 
-补丁日志。状态迁移只追加，不回写原记录。
+补丁日志。状态变化只追加，不回写记录正文；状态机记录的物化 `state` 可更新，但必须同时有 `op=state` 补丁。
+三类可变性与 fold 规则见 [`revision-model.md`](revision-model.md)。
 
 | 专属字段 | 说明 |
 | --- | --- |
 | `target` | 被修改的记录 |
-| `op` | `create` / `update` / `revoke` |
-| `patch` | 部分字段，支持点路径与 `数组+` 追加 |
+| `op` | `create` / `update` / `state` / `revoke` |
+| `patch` | 部分字段，支持点路径与 `数组+` 追加；`op=state` 时为 `{from,to,at,by}` |
 | `prev_hash` / `hash` | 日志哈希链 |
 
 ```json
@@ -514,11 +515,17 @@
 | --- | --- |
 | `message_id` | 与 `id` 相同，保留双写便于网关路由 |
 | `from_instance` / `to` | 发送方；`to` 为实例 id 或 `"broadcast"` |
-| `epoch` | 发送方所见的授权 epoch |
-| `rev_range` | `{from, to}`，本批覆盖的 revision 区间 |
-| `records` | 记录 id 数组（正文走独立传输，消息只带引用与哈希） |
-| `record_hashes` | `{id: sha256}`，防篡改 |
+| `sync_seq` | 本消息在 `(from_instance → to)` 流内的序号，严格连续，从 1 开始 |
+| `rev_watermark` | 发送方写到的最大 `local_rev`（含未同步 kind），用于判断 revision 洞的来源 |
+| `auth_epoch` | 发送方所见的身份级授权 epoch（不是记录 revision） |
+| `rev_range` | `{from, to}`，本批覆盖的 revision 区间；只用于解释洞，不作断档判据 |
+| `records` | 记录数组（id + kind + rev + hash；正文走独立传输） |
+| `ack` | 回执 `{stream, ack_seq, applied_rev, watermark}` |
 | `conflicts` | 接收方记录的冲突摘要 |
+
+> 三个计数不要混：`rev` 属于 owner 的记录流（允许洞）、`sync_seq` 属于发送流（不允许洞）、
+> `ack_seq` 属于接收方。断档只按 `sync_seq` 判断，续传用 `ack.applied_rev`。详见
+> [`protocols.md`](protocols.md) §3 与 [`protocol-tests/sync-cursor.mjs`](protocol-tests/sync-cursor.mjs)。
 
 ```json
 {
@@ -532,10 +539,15 @@
   "message_id": "sy_01J8Z3KFL1",
   "from_instance": "ins_01J8Z4A1",
   "to": "ins_01J8Z4B2",
-  "epoch": 3,
+  "sync_seq": 41,
+  "rev_watermark": 43,
+  "auth_epoch": 3,
   "rev_range": { "from": 38, "to": 43 },
-  "records": ["ev_01J8Z3K5A1", "rt_01J8Z3KCH8"],
-  "record_hashes": { "ev_01J8Z3K5A1": "sha256:33cc…", "rt_01J8Z3KCH8": "sha256:44dd…" },
+  "records": [
+    { "kind": "raw_event", "id": "ev_01J8Z3K5A1", "rev": 38, "hash": "sha256:33cc…" },
+    { "kind": "retraction", "id": "rt_01J8Z3KCH8", "rev": 43, "target_id": "ev_01J8Z3K5A1", "hash": "sha256:44dd…" }
+  ],
+  "ack": { "stream": "ins_01J8Z4B2", "ack_seq": 40, "applied_rev": 37, "watermark": 40 },
   "conflicts": []
 }
 ```
@@ -570,7 +582,7 @@
 | --- | --- | --- | --- |
 | identity | append_only | 追加版本；`status` 可改 | none |
 | instance | patchable | 心跳、状态、栅栏 | none |
-| raw_event | immutable | `status` 由 `occurred`→`failed` 等须审计；正文不可改 | seal |
+| raw_event | immutable | 正文不可改；可读性由 `retraction` 派生，不写回本记录；`occurred`→`failed` 属例外且必须审计 | seal |
 | episode | append_only | 只有撤回 | soft |
 | claim | append_only | `status` 走补丁；`valid.to` 走补丁 | soft |
 | relationship | append_only | 共享范围收紧可追加 | none |
@@ -584,7 +596,9 @@
 | sync_message | immutable | 无 | none |
 
 **只能追加的**：identity 版本、raw_event、episode、claim 的正文与证据、persona_delta、stance、revision、audit。
-**允许改字段的**：instance、task、authorization、retraction，且都只能沿状态机单向走。
+**允许改字段的**：instance、task、authorization、retraction，且都只能沿状态机单向走；每次改必须同时追加
+`op=state` 的 revision 补丁（[`revision-model.md`](revision-model.md) §2.3），迁移合法性见
+[`state-transitions.md`](state-transitions.md)。
 
 ---
 

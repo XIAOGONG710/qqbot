@@ -21,8 +21,11 @@
 | [`architecture.md`](architecture.md) | 分层、写入权、数据流、部署形态、十个架构问题的回答、接口总表 |
 | [`module-specifications.md`](module-specifications.md) | 八大系统的职责、接口、不变量、失败处理 |
 | [`data-model.md`](data-model.md) | 公共信封、14 类记录、可变性/可见性矩阵、与实验层映射 |
-| [`schemas/`](schemas/) | JSON Schema、零依赖校验器、可执行样例 |
-| [`protocols.md`](protocols.md) | 实例注册、同步消息、断线恢复、任务交接、跨模型行为验收 |
+| [`revision-model.md`](revision-model.md) | revision 权威来源、三类可变性、fold/快照、重建校验（第二轮新增） |
+| [`state-transitions.md`](state-transitions.md) | raw_event/claim/episode/authorization/retraction/task/external_action/sync_ack 的合法迁移与审计（第二轮新增） |
+| [`schemas/`](schemas/) | JSON Schema、零依赖校验器、负例、ajv 交叉检查、可执行样例 |
+| [`protocol-tests/`](protocol-tests/) | 同步游标参考实现与 9 项合成测试（断档/重复/迟到撤回/授权撤销/乱序/篡改/续传） |
+| [`protocols.md`](protocols.md) | 实例注册、三层同步游标、密钥分发与轮换、断线恢复、任务交接、跨模型行为验收 |
 | [`security-and-governance.md`](security-and-governance.md) | 权限、撤回、并发、五项已知限制与修复方案 |
 | [`migration-plan.md`](migration-plan.md) | 旧系统盘点、复用/重构/废弃分类、P0–P4 迁移、回退 |
 | [`implementation-roadmap.md`](implementation-roadmap.md) | R0–R7 建设顺序、依赖、验收门、性能方案 |
@@ -38,25 +41,32 @@
 5. **现有生产系统约 60% 可复用**：世界账本、写入门、owner 隔离、遗忘流程；
    需要重构的是长期记忆主存储与派生状态；应废弃的是补写历史、指令式休眠、时间衰减。
 6. **未验证的边界必须写着**：无真机跨机、无掉电注入、无跨客户端真实接入。
+7. **revision、同步序号、ack 是三个数**：混用会把「未同步 kind 的洞」误判成丢包；断档只看 `sync_seq`，续传看 `ack.applied_rev`。
+8. **所有者与第三方是两套读取判定**：本人不需要授权记录，第三方必须同时满足 visibility 与 grant；epoch 统一为「严格小于即陈旧」。
 
 ## 4. 怎么验
 
 ```bash
-node docs/design/stage7/schemas/validate.mjs
+node docs/design/stage7/schemas/validate.mjs        # 正例 16/16，负例 9/9 被拒
+node docs/design/stage7/schemas/ajv-check.mjs       # 用 ajv 8.20.0 交叉复核；找不到时输出 SKIP
+node --test docs/design/stage7/protocol-tests/sync-cursor.test.mjs   # 同步协议 9/9
 ```
 
-预期输出 `records=16 passed=16 failed=0`。负例：删掉任一记录的 `visibility` 字段，校验必须失败。
+校验器是零依赖实现，ajv 是本机 `.tmp/` 里已有的包，`ajv-check.mjs` 找不到时明确输出 `SKIP`，
+不会假装通过。负例在 [`schemas/negatives/`](schemas/negatives/)，每个文件对应一条「必须被拒」的记录。
 
 ## 5. 完成情况
 
 | 交付物 | 状态 |
 | --- | --- |
 | README / architecture / module-specifications / data-model | 完成 |
-| schemas（Schema + 校验器 + 样例） | 完成，16/16 通过 |
-| protocols / security-and-governance | 完成 |
-| migration-plan / implementation-roadmap | 完成 |
-| test-plan / risk-register / decisions | 完成 |
-| 代码实现 | **不在本阶段范围**，仅契约 |
+| revision-model / state-transitions | 第二轮新增，完成 |
+| schemas（Schema + 校验器 + 9 负例 + ajv 交叉检查 + 样例） | 完成，正例 16/16、负例 9/9 被拒、ajv 结论一致 |
+| protocol-tests（同步游标） | 完成，9/9 通过 |
+| protocols / security-and-governance | 第二轮修订完成 |
+| migration-plan / implementation-roadmap | 完成，第二轮未改动 |
+| test-plan / risk-register / decisions | 完成，第二轮补条目 |
+| 代码实现 | **不在本阶段范围**，仅契约与协议参考实现 |
 | 生产接入 | 阻塞，需用户批准（见 risk-register Q-1…Q-6） |
 
 ## 6. 与实验层的关系

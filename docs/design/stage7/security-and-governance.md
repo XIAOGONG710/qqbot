@@ -33,6 +33,40 @@
 - 撤销写 `revoked_at`，并推进 `epoch`；任何持有旧 epoch 的实例在下次校验时失败。
 - **迟到的旧授权消息**（epoch 小于当前）直接丢弃，不覆盖撤销记录。
 
+### 1.1 所有者读取与第三方授权是两套判定
+
+第一轮把「本人」和「被授权人」混在一个条件里（`grants.some(g => ...)`），会出现三种边界错判：
+本人没 grant 时也要求授权记录、授权被撤销后本人读自己被授权的记录被误拒、第三方凭 grant 读到 `private`。
+第二轮拆成两条入口，任何读调用只走其中一条：
+
+| 入口 | 判定 | 适用 |
+| --- | --- | --- |
+| `readAsOwner(caller, record)` | `caller.identity_id === record.owner`，再叠加撤回层与 `visibility.scope !== 'system-restricted'` | 本人（及本人实例）读自己的记录 |
+| `readAsGrantee(caller, record, grantRef)` | `visibility.scope ∈ {shared, system}`；`principals` 含 caller 或 `scope === 'shared'`；存在 `active` grant，`scope` 覆盖 `kind`，`purpose` 匹配，`expires_at > now`，`grant_epoch === presented.grant_epoch` | 第三方、其他实例、外部客户端 |
+
+**规则**
+
+1. 所有者读取**不需要** authorization 记录；有记录也不额外放宽 `private` 之外的可见性。
+2. `private` 记录对第三方恒不可读，即使有人手工写了 grant；写入端拒绝为 `private` 记录建 grant。
+3. 第三方读取必须同时满足 visibility 与 grant，缺一即拒；拒绝原因写 `audit.result = denied`，不区分「不存在」与「无权」，防探测。
+4. 撤回层在两条入口之后统一执行：被 `seal` 撤回的记录，所有者与第三方都读不到正文，只读到撤回记录本身。
+
+### 1.2 epoch 比较规则（统一）
+
+第一轮存在两种比较：授权检查用 `epoch ≥ caller.epoch`，同步丢弃用 `epoch < stored`，方向相反且都允许「等于」，
+导致同一个 epoch 既能写又能被撤销。第二轮统一为**版本单调 + 严格小于即陈旧**：
+
+| 编号 | 规则 |
+| --- | --- |
+| E1 | 每个 owner 有 `auth_epoch`，任何 grant 的增删改撤销都让它 +1；这是身份级撤销水位。 |
+| E2 | 每条 grant 有 `grant_epoch`，该 grant 自身每次变更 +1；只用于防重放，不参与跨 grant 比较。 |
+| E3 | 调用方必须携带 `presented = {auth_epoch, grant_epoch}`；`presented.auth_epoch < stored.auth_epoch` 一律拒绝（陈旧），`>` 视为伪造，拒绝并审计。 |
+| E4 | 撤销生效后，所有 `presented.auth_epoch === stored.auth_epoch` 的旧请求都失败，因为撤销本身已把水位 +1。 |
+| E5 | 同步层收到 `authorization` 消息：`msg.auth_epoch < local.auth_epoch` 丢弃；`>` 应用并提升本地水位；相等且内容不同视为分叉，不覆盖，记冲突。 |
+| E6 | 任务结果提交、外部动作提交都必须重新读盘取最新 `auth_epoch`，不使用进程内缓存副本（实验层第六阶段已验证锁内重读）。 |
+
+> 未验证：E5 的「相等且内容不同」分支只在合成测试里覆盖（[`protocol-tests/sync-cursor.test.mjs`](protocol-tests/sync-cursor.test.mjs)），没有真实两台机器分叉过。
+
 ## 2. 撤回与密钥销毁
 
 状态机与不变量见 [`module-specifications.md`](module-specifications.md) M8。

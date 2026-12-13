@@ -1,7 +1,8 @@
 // 最小 JSON Schema 校验器：只实现本目录 schema 用到的关键字。
 // 用法：node validate.mjs
 // 目的不是替代 ajv，而是让 schema 与示例在零依赖的情况下可被机器检查。
-import { readFileSync } from 'node:fs';
+// 与 ajv 的交叉检查见 ajv-check.mjs。
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -45,6 +46,25 @@ function validate(value, s, path, errs) {
     });
     if (hits.length !== 1) errs.push(`${path}: oneOf matched ${hits.length} branches`);
   }
+  if (s.anyOf) {
+    const hit = s.anyOf.some((sub) => {
+      const local = [];
+      validate(value, sub, path, local);
+      return local.length === 0;
+    });
+    if (!hit) errs.push(`${path}: anyOf matched 0 branches`);
+  }
+  if (s.not) {
+    const local = [];
+    validate(value, s.not, path, local);
+    if (local.length === 0) errs.push(`${path}: matched forbidden schema (not)`);
+  }
+  if (s.if) {
+    const cond = [];
+    validate(value, s.if, path, cond);
+    if (cond.length === 0 && s.then) validate(value, s.then, path, errs);
+    if (cond.length > 0 && s.else) validate(value, s.else, path, errs);
+  }
   if (s.const !== undefined && value !== s.const) {
     errs.push(`${path}: expected const ${JSON.stringify(s.const)}, got ${JSON.stringify(value)}`);
   }
@@ -84,6 +104,11 @@ function validate(value, s, path, errs) {
     for (const [key, sub] of Object.entries(s.properties ?? {})) {
       if (key in value) validate(value[key], sub, `${path}.${key}`, errs);
     }
+    if (s.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (!(key in (s.properties ?? {}))) errs.push(`${path}: unexpected property ${key}`);
+      }
+    }
     if (s.additionalProperties && typeof s.additionalProperties === 'object') {
       for (const [key, v] of Object.entries(value)) {
         if (!(key in (s.properties ?? {}))) validate(v, s.additionalProperties, `${path}.${key}`, errs);
@@ -107,4 +132,21 @@ lines.forEach((line, i) => {
 });
 
 console.log(`\nrecords=${lines.length} passed=${lines.length - failed} failed=${failed}`);
-process.exit(failed ? 1 : 0);
+
+// 负例：每个都必须在 schema 校验下失败，否则说明 schema 太松。
+const negDir = join(here, 'negatives');
+const negFiles = readdirSync(negDir).filter((f) => f.endsWith('.json')).sort();
+let leaked = 0;
+for (const f of negFiles) {
+  const rec = JSON.parse(readFileSync(join(negDir, f), 'utf8'));
+  const errs = [];
+  validate(rec, schema, `neg:${f}`, errs);
+  if (errs.length === 0) {
+    leaked++;
+    console.log(`NEG-LEAK ${f} 被接受（应拒绝）`);
+  } else {
+    console.log(`NEG-OK   ${f} -> ${errs[0]}`);
+  }
+}
+console.log(`negatives=${negFiles.length} rejected=${negFiles.length - leaked} leaked=${leaked}`);
+process.exit(failed || leaked ? 1 : 0);

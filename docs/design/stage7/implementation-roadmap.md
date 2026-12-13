@@ -25,8 +25,19 @@ M1 身份核心
 
 - 交付：本目录全部文档 + Schema + 校验器（已完成）。
 - 前置：无。
-- 验收：`node schemas/validate.mjs` 16/16 通过；负例失败。
+- 验收：`node schemas/validate.mjs` 16/16、负例 9/9 被拒；`node --test protocol-tests/sync-cursor.test.mjs` 9/9；
+  `ajv-check.mjs` 与本机 ajv 结论一致。
 - 回退：删目录。
+
+**第二轮（2026-12-13）对 R0 的追加**
+
+- 状态机与 revision 的权威关系写进 [`revision-model.md`](revision-model.md)；R1 起「物化副本可重建」是硬验收项，
+  不只是设计说明。
+- 同步游标拆三层（`local_rev` / `sync_seq` / `ack`）；R5 的协议实现必须先跑通 `protocol-tests` 的九项再写网络层。
+- 各记录的状态迁移表在 [`state-transitions.md`](state-transitions.md)；R1–R4 的实现遇到表外迁移必须返回
+  `invalid_transition`，不许自造。
+- Schema 第二轮加了 `additionalProperties:false`、id/时间/附件的强约束与 9 条负例；R0 的回退条件从
+  「样例通过」升级为「样例通过 + 负例被拒 + 标准校验器一致」。
 
 ### R1 存储与身份（M1 + M2 存储部分）
 

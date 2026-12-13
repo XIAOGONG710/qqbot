@@ -1,0 +1,50 @@
+{
+  "kind": "raw_event",
+  "id": "ev_01J8Z3K5A1",
+  "owner": "idn_01J8Z3K4Z9",
+  "creator": {
+    "instance_id": "ins_01J8Z4A1",
+    "actor": "system",
+    "model_id": null,
+    "client_id": "dsh"
+  },
+  "source": {
+    "type": "observed",
+    "ref": null
+  },
+  "created_at": "2026-12-13T21:00:00+08:00",
+  "effective_at": "2026-12-13T21:00:00+08:00",
+  "rev": 0,
+  "schema_version": 1,
+  "visibility": {
+    "scope": "private",
+    "principals": [
+      "idn_01J8Z3K4Z9"
+    ]
+  },
+  "modify": {
+    "policy": "immutable"
+  },
+  "retraction": {
+    "policy": "seal",
+    "key_id": "k_20261213_a"
+  },
+  "actor": {
+    "kind": "user",
+    "id": "p_owner"
+  },
+  "environment": {
+    "channel": "chat",
+    "session_id": "s_8821"
+  },
+  "content": {
+    "text": "今晚把资料包推上去，别拖",
+    "modalities": [
+      "text"
+    ]
+  },
+  "event_time": "2026-12-13T20:54:10+08:00",
+  "causal_parent": [],
+  "status": "occurred",
+  "status_source": "observed"
+}
