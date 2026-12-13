@@ -1,0 +1,20 @@
+﻿// 在项目根运行 node docs/reviews/audit-2026-12-13/review.mjs partial
+import { World, memoryJournal, fileJournal } from "./packages/world/src/index.ts";
+import { fileWriterGate } from "./packages/world/src/store/writer-gate.ts";
+import { testConfig, testWeather, shanghai } from "./packages/world/test/helpers.ts";
+import fs from "node:fs";
+const config = testConfig(), t = shanghai("2026-12-08", "08:00"), h = 36e5, log = console.log;
+const dir = fs.mkdtempSync(".tmp/audit-2026-12-13/w2-"), file = dir + "/one.jsonl", gate = fileWriterGate(file), j = fileJournal(file, gate), r = { type: "tick", at: t };
+fs.writeFileSync(file, JSON.stringify(r));
+log("no LF", (await j.readAll()).length, (await j.readRange(0)).length);
+await gate.exclusive(() => j.append({ type: "tick", at: t + h }));
+log("after append", await fileJournal(file).readAll());
+log("read dir as file", await fileJournal(dir).readAll());
+const j2 = memoryJournal(), w = new World({ config, journal: j2 });
+await w.advance(t);
+const e = (await w.replay(t, t, t))[0];
+for (const at of [t, t + 5 * h]) await w.markSeen([e.id], { at, kind: "offered" });
+log("offered then reoffered", await j2.readAll());
+const j3 = memoryJournal(), w3 = new World({ config, journal: j3, weather: { name: "test", fetch: async (at) => testWeather({ observedAt: at }) } });
+await Promise.all([w3.advance(t), w3.advance(t)]);
+log("same process optional gate", (await j3.readAll()).map((r2) => r2.type));
