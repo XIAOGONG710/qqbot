@@ -1,0 +1,9 @@
+{
+  "name": "@qqbot-lab/continuity",
+  "private": true,
+  "type": "module",
+  "description": "合成实验：多实例共享确认层。不接入运行时，不读真实角色资料。",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
