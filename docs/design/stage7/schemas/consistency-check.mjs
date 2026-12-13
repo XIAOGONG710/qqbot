@@ -1,4 +1,4 @@
-// 跨文档一致性检查（第七阶段第三轮）
+﻿// 跨文档一致性检查（第七阶段第三轮）
 //
 // 对照八份材料：architecture / data-model / module-specifications / revision-model /
 // state-transitions / protocols / security-and-governance / records.schema.json。
@@ -115,9 +115,48 @@ if (sec.includes('全局 revoked') || sec.includes('一个布尔')) {
   fail('security-and-governance.md', '仍把授权写成全局布尔');
 }
 
+
+// —— 10. oneOf 必须覆盖全部带 kind 的定义 ——
+const kindDefs = new Set(
+  Object.entries(schema.definitions)
+    .filter(([, d]) => d.properties?.kind?.const || d.properties?.kind?.enum)
+    .map(([name]) => name),
+);
+const refs = new Set(schema.oneOf.map((b) => b.$ref?.split('/').pop()).filter(Boolean));
+for (const d of kindDefs) if (!refs.has(d)) fail('records.schema.json', `oneOf 缺少分支 ${d}`);
+for (const r of refs) if (!kindDefs.has(r)) fail('records.schema.json', `oneOf 引用了没有 kind 的定义 ${r}`);
+
+// —— 11. authorization.grant_epoch 必须是属性且必填 ——
+const authDef = schema.definitions.authorization;
+if (!authDef?.properties?.grant_epoch) fail('records.schema.json', 'authorization 缺少 grant_epoch');
+if (!(authDef?.required || []).includes('grant_epoch')) fail('records.schema.json', 'authorization 未要求 grant_epoch');
+
+// —— 12. architecture 不能是空壳 ——
+const arch = read('architecture.md');
+if (arch.trim().length < 500) fail('architecture.md', '内容过短');
+if (!arch.includes('M8')) fail('architecture.md', '没有 M8 模块');
+
+// —— 13. external_action 归 M8，不归 M7 ——
+const m8 = moduleSpec.split(/^## M8/m)[1] ?? '';
+const m7 = (moduleSpec.split(/^## M7/m)[1] ?? '').split(/^## M8/m)[0];
+if (!m8.includes('external_action')) fail('module-specifications.md', 'M8 没有拥有 external_action');
+if (m7.includes('external_action')) fail('module-specifications.md', 'M7 越权提及 external_action');
+
+// —— 14. 任务续租迁移行 ——
+const taskSec = sectionOf('task');
+if (!/`leased`\s*\|\s*`leased`/.test(taskSec)) fail('state-transitions.md', '缺少任务续租 leased→leased');
+
+// —— 15. KINDS 中 claim 的状态字段名 ——
+if (!/^\|\s*claim\s*\|\s*是\s*\|\s*`status`/m.test(kindsDoc)) fail('schemas/KINDS.md', 'claim 必须标 status 而不是 state');
+
+// —— 16. 授权迁移必须标 op=state ——
+const authSec = sectionOf('authorization');
+if (!authSec.includes('op=state')) fail('state-transitions.md', 'authorization 迁移没有标 op=state');
+
 if (problems.length) {
   console.log(`FAIL ${problems.length}`);
   for (const p of problems) console.log(' - ' + p);
   process.exit(1);
 }
 console.log(`OK kinds=${schemaKinds.size} stateful=${stateful.length}`);
+
