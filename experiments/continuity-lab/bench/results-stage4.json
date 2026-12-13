@@ -1,0 +1,91 @@
+{
+  "generatedAt": "2026-12-13T11:38:03.874Z",
+  "node": "v26.4.0",
+  "gcAvailable": false,
+  "note": "阶段四：分片账本 + 快照 + 加密正文，全合成数据。firstLoadMs 含新实例构造 + 首次 read。stage3Reference 仅引用旧报告数字，未重跑旧实现；口径不同，字段不可直接相比。",
+  "rows": [
+    {
+      "n": 150,
+      "firstLoadMs": 7.8,
+      "readMedianMs": 1.1,
+      "confirmAvgMs": 4.19,
+      "batchWriteMs": 626.8,
+      "heapDeltaMB": 1.6,
+      "diskMB": 0.21
+    },
+    {
+      "n": 300,
+      "firstLoadMs": 10.2,
+      "readMedianMs": 1.2,
+      "confirmAvgMs": 3.9,
+      "batchWriteMs": 664.2,
+      "heapDeltaMB": 1.82,
+      "diskMB": 0.41
+    },
+    {
+      "n": 600,
+      "firstLoadMs": 11.8,
+      "readMedianMs": 1.2,
+      "confirmAvgMs": 4.09,
+      "batchWriteMs": 597.8,
+      "heapDeltaMB": -0.46,
+      "diskMB": 0.82
+    },
+    {
+      "n": 1000,
+      "firstLoadMs": 13.7,
+      "readMedianMs": 1.4,
+      "confirmAvgMs": 6.4,
+      "batchWriteMs": 606.7,
+      "heapDeltaMB": 0,
+      "diskMB": 1.32
+    },
+    {
+      "n": 3000,
+      "firstLoadMs": 26.9,
+      "readMedianMs": 1.3,
+      "confirmAvgMs": 3.96,
+      "batchWriteMs": 627.1,
+      "heapDeltaMB": 1.7,
+      "diskMB": 3.97
+    },
+    {
+      "n": 10000,
+      "firstLoadMs": 74.3,
+      "readMedianMs": 2.7,
+      "confirmAvgMs": 4.2,
+      "batchWriteMs": 695.8,
+      "heapDeltaMB": 23.8,
+      "diskMB": 13.22
+    }
+  ],
+  "stage3Reference": [
+    {
+      "n": 150,
+      "appendMs": 303,
+      "confirmMs": 1590,
+      "confirmAvgMs": 10.6,
+      "readMedianMs": 381,
+      "restoreFirstReadMs": 360,
+      "journalKB": 104
+    },
+    {
+      "n": 300,
+      "appendMs": 607,
+      "confirmMs": 4136,
+      "confirmAvgMs": 13.8,
+      "readMedianMs": 1088,
+      "restoreFirstReadMs": 1691,
+      "journalKB": 209
+    },
+    {
+      "n": 600,
+      "appendMs": 1197,
+      "confirmMs": 15533,
+      "confirmAvgMs": 25.9,
+      "readMedianMs": 4706,
+      "restoreFirstReadMs": 4874,
+      "journalKB": 418
+    }
+  ]
+}
