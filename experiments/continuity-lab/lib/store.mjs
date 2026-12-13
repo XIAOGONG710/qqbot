@@ -27,8 +27,7 @@ export class Journal {
   acquire() {
     for (let i = 0; i < 4000; i += 1) {
       try {
-        const fd = openSync(this.lockFile, 'wx');
-        return fd;
+        return openSync(this.lockFile, 'wx');
       } catch (err) {
         if (err.code !== 'EEXIST') throw err;
         sleep(2);
@@ -37,17 +36,18 @@ export class Journal {
     throw new Error('journal lock timeout');
   }
 
-  // 写一条事务：先 intent 后 commit。两次 append 之间“崩溃”就是半提交。
-  append(body, { commit = true } = {}) {
+  // 包住一次「读-改-写」，跨实例互斥。fn 拿到不加锁的 append。
+  mutate(fn) {
     const fd = this.acquire();
-    try {
+    const append = (body, { commit = true } = {}) => {
       const txn = body.txn ?? `txn_${Date.now()}_${Math.random().toString(16).slice(2)}`;
       const rec = { ...body, txn };
       appendFileSync(this.file, `${JSON.stringify({ txn, phase: 'intent', body: rec })}\n`);
-      if (commit) {
-        appendFileSync(this.file, `${JSON.stringify({ txn, phase: 'commit' })}\n`);
-      }
+      if (commit) appendFileSync(this.file, `${JSON.stringify({ txn, phase: 'commit' })}\n`);
       return rec;
+    };
+    try {
+      return fn(append);
     } finally {
       closeSync(fd);
       try {
@@ -56,6 +56,10 @@ export class Journal {
         /* 已被别的实例清理 */
       }
     }
+  }
+
+  append(body, opts) {
+    return this.mutate((append) => append(body, opts));
   }
 
   // 读取：只有 commit 过的事务算数；只有 intent 的事务是 abandoned（可重放、不可见）。
