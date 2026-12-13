@@ -1,0 +1,511 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.invalid/stage7/records.schema.json",
+  "title": "Stage 7 unified identity continuity records",
+  "description": "十四类记录共用一个信封；每个分支由 kind 的 const 值区分。字段定义以 docs/design/stage7/data-model.md 为准。",
+  "oneOf": [
+    { "$ref": "#/definitions/identity" },
+    { "$ref": "#/definitions/instance" },
+    { "$ref": "#/definitions/raw_event" },
+    { "$ref": "#/definitions/episode" },
+    { "$ref": "#/definitions/claim" },
+    { "$ref": "#/definitions/relationship" },
+    { "$ref": "#/definitions/persona_delta" },
+    { "$ref": "#/definitions/stance" },
+    { "$ref": "#/definitions/task" },
+    { "$ref": "#/definitions/authorization" },
+    { "$ref": "#/definitions/retraction" },
+    { "$ref": "#/definitions/revision" },
+    { "$ref": "#/definitions/audit" },
+    { "$ref": "#/definitions/sync_message" }
+  ],
+  "definitions": {
+    "iso": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "id": { "type": "string", "minLength": 6 },
+    "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "envelope": {
+      "type": "object",
+      "required": [
+        "kind", "id", "owner", "creator", "source", "created_at", "effective_at",
+        "rev", "schema_version", "visibility", "modify", "retraction"
+      ],
+      "properties": {
+        "kind": { "type": "string" },
+        "id": { "$ref": "#/definitions/id" },
+        "owner": { "type": "string", "minLength": 4 },
+        "creator": {
+          "type": "object",
+          "required": ["instance_id", "actor", "model_id", "client_id"],
+          "properties": {
+            "instance_id": { "type": "string", "minLength": 4 },
+            "actor": { "type": "string", "minLength": 1 },
+            "model_id": { "type": ["string", "null"] },
+            "client_id": { "type": ["string", "null"] }
+          }
+        },
+        "source": {
+          "type": "object",
+          "required": ["type", "ref"],
+          "properties": {
+            "type": { "enum": ["observed", "told", "derived", "imported", "system"] },
+            "ref": { "type": ["string", "null"] }
+          }
+        },
+        "created_at": { "$ref": "#/definitions/iso" },
+        "effective_at": { "$ref": "#/definitions/iso" },
+        "rev": { "type": "integer", "minimum": 1 },
+        "schema_version": { "type": "integer", "minimum": 1 },
+        "visibility": {
+          "type": "object",
+          "required": ["scope", "principals"],
+          "properties": {
+            "scope": { "enum": ["private", "shared", "system"] },
+            "principals": { "type": "array", "items": { "type": "string", "minLength": 4 } }
+          }
+        },
+        "modify": {
+          "type": "object",
+          "required": ["policy"],
+          "properties": { "policy": { "enum": ["immutable", "append_only", "patchable"] } }
+        },
+        "retraction": {
+          "type": "object",
+          "required": ["policy"],
+          "properties": {
+            "policy": { "enum": ["none", "soft", "seal"] },
+            "key_id": { "type": ["string", "null"] }
+          }
+        },
+        "extra": { "type": "object" }
+      }
+    },
+    "identity": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "identity" },
+            "display_name": { "type": "string", "minLength": 1 },
+            "persona_anchors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["anchor_id", "statement", "weight"],
+                "properties": {
+                  "anchor_id": { "type": "string", "minLength": 3 },
+                  "statement": { "type": "string", "minLength": 1 },
+                  "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+                }
+              }
+            },
+            "lineage": {
+              "type": "object",
+              "required": ["parent_identity_id", "reason"],
+              "properties": {
+                "parent_identity_id": { "type": ["string", "null"] },
+                "reason": { "type": "string" }
+              }
+            },
+            "status": { "enum": ["active", "archived"] }
+          },
+          "required": ["display_name", "persona_anchors", "lineage", "status"]
+        }
+      ]
+    },
+    "instance": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "instance" },
+            "identity_id": { "type": "string", "minLength": 4 },
+            "client": { "type": "string", "minLength": 1 },
+            "model_id": { "type": ["string", "null"] },
+            "capabilities": { "type": "array", "items": { "type": "string" } },
+            "state": { "enum": ["active", "suspended", "retired"] },
+            "fence_epoch": { "type": "integer", "minimum": 0 },
+            "last_seen_at": { "$ref": "#/definitions/iso" }
+          },
+          "required": ["identity_id", "client", "capabilities", "state", "fence_epoch", "last_seen_at"]
+        }
+      ]
+    },
+    "raw_event": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "raw_event" },
+            "actor": {
+              "type": "object",
+              "required": ["kind", "id"],
+              "properties": {
+                "kind": { "enum": ["user", "ai", "third_party", "system"] },
+                "id": { "type": "string", "minLength": 1 }
+              }
+            },
+            "environment": {
+              "type": "object",
+              "required": ["channel"],
+              "properties": {
+                "channel": { "enum": ["chat", "shell", "desktop", "phone"] },
+                "session_id": { "type": ["string", "null"] }
+              }
+            },
+            "content": {
+              "type": "object",
+              "required": ["text", "modalities"],
+              "properties": {
+                "text": { "type": ["string", "null"] },
+                "modalities": { "type": "array", "items": { "type": "string" } }
+              }
+            },
+            "event_time": { "$ref": "#/definitions/iso" },
+            "causal_parent": { "type": "array", "items": { "type": "string" } },
+            "status": { "enum": ["occurred", "planned", "attempted", "failed"] },
+            "status_source": { "enum": ["user", "observed", "model"] }
+          },
+          "required": ["actor", "environment", "content", "event_time", "causal_parent", "status", "status_source"]
+        }
+      ]
+    },
+    "episode": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "episode" },
+            "events": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+            "summary": { "type": "string", "minLength": 1 },
+            "time": {
+              "type": "object",
+              "required": ["start", "end"],
+              "properties": {
+                "start": { "type": ["string", "null"] },
+                "end": { "type": ["string", "null"] }
+              }
+            },
+            "derivation": { "$ref": "#/definitions/derivation" },
+            "evidence": { "$ref": "#/definitions/evidenceList" }
+          },
+          "required": ["events", "summary", "time", "derivation", "evidence"]
+        }
+      ]
+    },
+    "claim": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "claim" },
+            "subject": { "type": "string", "minLength": 1 },
+            "predicate": { "type": "string", "minLength": 1 },
+            "object": { "type": ["string", "object"] },
+            "epistemic": { "enum": ["fact", "inference", "felt"] },
+            "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+            "valid": {
+              "type": "object",
+              "required": ["from", "to"],
+              "properties": {
+                "from": { "type": "string" },
+                "to": { "type": ["string", "null"] }
+              }
+            },
+            "status": { "enum": ["active", "superseded", "retracted", "sealed"] },
+            "derivation": { "$ref": "#/definitions/derivation" },
+            "evidence": { "$ref": "#/definitions/evidenceList" }
+          },
+          "required": ["subject", "predicate", "object", "epistemic", "confidence", "valid", "status", "derivation", "evidence"]
+        }
+      ]
+    },
+    "relationship": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "relationship" },
+            "parties": {
+              "type": "array",
+              "minItems": 2,
+              "items": {
+                "type": "object",
+                "required": ["identity_id", "role"],
+                "properties": {
+                  "identity_id": { "type": "string", "minLength": 4 },
+                  "role": { "type": "string", "minLength": 1 }
+                }
+              }
+            },
+            "relation": { "enum": ["partner", "friend", "family", "colleague", "self"] },
+            "shared_scope": { "type": "array", "items": { "type": "string" } },
+            "grant_ids": { "type": "array", "items": { "type": "string" } },
+            "since": { "type": "string" }
+          },
+          "required": ["parties", "relation", "shared_scope", "grant_ids", "since"]
+        }
+      ]
+    },
+    "persona_delta": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "persona_delta" },
+            "version": { "type": "integer", "minimum": 1 },
+            "parent_hash": { "type": ["string", "null"] },
+            "applied": { "type": "boolean" },
+            "changes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["op", "path", "value", "reason", "evidence", "since_version"],
+                "properties": {
+                  "op": { "enum": ["add", "replace", "remove"] },
+                  "path": { "type": "string", "minLength": 1 },
+                  "value": {},
+                  "reason": { "type": "string", "minLength": 1 },
+                  "evidence": { "type": "array", "items": { "type": "string" } },
+                  "since_version": { "type": "integer", "minimum": 1 }
+                }
+              }
+            },
+            "promotion": {
+              "type": ["object", "null"],
+              "properties": {
+                "from": { "enum": ["feeling"] },
+                "episodes": { "type": "integer", "minimum": 1 },
+                "span_days": { "type": "integer", "minimum": 1 }
+              }
+            }
+          },
+          "required": ["version", "parent_hash", "applied", "changes"]
+        }
+      ]
+    },
+    "stance": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "stance" },
+            "topic": { "type": "string", "minLength": 1 },
+            "position": { "type": "string", "minLength": 1 },
+            "rationale": { "type": "string", "minLength": 1 },
+            "evidence": { "type": "array", "items": { "type": "string" } },
+            "valid": {
+              "type": "object",
+              "required": ["from", "to"],
+              "properties": {
+                "from": { "type": "string" },
+                "to": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "required": ["topic", "position", "rationale", "evidence", "valid"]
+        }
+      ]
+    },
+    "task": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "task" },
+            "goal": { "type": "string", "minLength": 1 },
+            "state": { "enum": ["open", "leased", "running", "done", "failed", "cancelled"] },
+            "lease": {
+              "type": ["object", "null"],
+              "required": ["holder", "fence", "expires_at"],
+              "properties": {
+                "holder": { "type": "string", "minLength": 4 },
+                "fence": { "type": "integer", "minimum": 1 },
+                "expires_at": { "$ref": "#/definitions/iso" }
+              }
+            },
+            "progress": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["at", "note"],
+                "properties": {
+                  "at": { "$ref": "#/definitions/iso" },
+                  "note": { "type": "string" }
+                }
+              }
+            },
+            "origin_event": { "type": "string", "minLength": 4 }
+          },
+          "required": ["goal", "state", "lease", "progress", "origin_event"]
+        }
+      ]
+    },
+    "authorization": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "authorization" },
+            "epoch": { "type": "integer", "minimum": 1 },
+            "grantee": {
+              "type": "object",
+              "required": ["identity_id"],
+              "properties": {
+                "identity_id": { "type": "string", "minLength": 4 },
+                "instance_id": { "type": ["string", "null"] }
+              }
+            },
+            "scope": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+            "purpose": { "type": "string", "minLength": 1 },
+            "state": { "enum": ["active", "revoked", "expired"] },
+            "issued_at": { "$ref": "#/definitions/iso" },
+            "revoked_at": { "type": ["string", "null"] },
+            "revoked_by": { "type": ["string", "null"] }
+          },
+          "required": ["epoch", "grantee", "scope", "purpose", "state", "issued_at", "revoked_at", "revoked_by"]
+        }
+      ]
+    },
+    "retraction": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "retraction" },
+            "target": {
+              "type": "object",
+              "required": ["kind", "id"],
+              "properties": {
+                "kind": { "type": "string" },
+                "id": { "type": "string", "minLength": 4 }
+              }
+            },
+            "mode": { "enum": ["soft", "seal"] },
+            "state": { "enum": ["pending", "revoking", "withdrawn", "failed"] },
+            "key_id": { "type": ["string", "null"] },
+            "intent_rev": { "type": ["integer", "null"] },
+            "done_rev": { "type": ["integer", "null"] },
+            "failure": { "type": ["string", "null"] }
+          },
+          "required": ["target", "mode", "state", "key_id", "intent_rev", "done_rev", "failure"]
+        }
+      ]
+    },
+    "revision": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "revision" },
+            "target": {
+              "type": "object",
+              "required": ["kind", "id"],
+              "properties": {
+                "kind": { "type": "string" },
+                "id": { "type": "string", "minLength": 4 }
+              }
+            },
+            "op": { "enum": ["create", "update", "revoke"] },
+            "patch": { "type": "object" },
+            "prev_hash": { "type": ["string", "null"] },
+            "hash": { "$ref": "#/definitions/sha256" }
+          },
+          "required": ["target", "op", "patch", "prev_hash", "hash"]
+        }
+      ]
+    },
+    "audit": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "audit" },
+            "action": {
+              "enum": ["authorize", "revoke", "retract", "judge", "invoke_external", "restore"]
+            },
+            "subject": {
+              "type": "object",
+              "required": ["kind", "id"],
+              "properties": {
+                "kind": { "type": "string" },
+                "id": { "type": "string", "minLength": 4 }
+              }
+            },
+            "result": { "enum": ["ok", "denied", "irreversible", "failed"] },
+            "evidence": { "type": "array", "items": { "type": "string" } },
+            "decided_by": {
+              "type": "object",
+              "required": ["actor", "instance_id"],
+              "properties": {
+                "actor": { "type": "string" },
+                "instance_id": { "type": "string" }
+              }
+            }
+          },
+          "required": ["action", "subject", "result", "evidence", "decided_by"]
+        }
+      ]
+    },
+    "sync_message": {
+      "allOf": [
+        { "$ref": "#/definitions/envelope" },
+        {
+          "properties": {
+            "kind": { "const": "sync_message" },
+            "message_id": { "type": "string", "minLength": 4 },
+            "from_instance": { "type": "string", "minLength": 4 },
+            "to": { "type": "string", "minLength": 4 },
+            "epoch": { "type": "integer", "minimum": 1 },
+            "rev_range": {
+              "type": "object",
+              "required": ["from", "to"],
+              "properties": {
+                "from": { "type": "integer", "minimum": 0 },
+                "to": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "records": { "type": "array", "items": { "type": "string" } },
+            "record_hashes": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/definitions/sha256" }
+            },
+            "conflicts": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["message_id", "from_instance", "to", "epoch", "rev_range", "records", "record_hashes", "conflicts"]
+        }
+      ]
+    },
+    "derivation": {
+      "type": "object",
+      "required": ["producer", "model_id", "prompt_version", "source_set_hash", "depth"],
+      "properties": {
+        "producer": { "type": "string", "minLength": 1 },
+        "model_id": { "type": ["string", "null"] },
+        "prompt_version": { "type": "string", "minLength": 1 },
+        "source_set_hash": { "$ref": "#/definitions/sha256" },
+        "depth": { "const": 1 }
+      }
+    },
+    "evidenceList": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["event_id", "span", "quote"],
+        "properties": {
+          "event_id": { "type": "string", "minLength": 4 },
+          "span": {
+            "type": "array",
+            "minItems": 2,
+            "items": { "type": "integer", "minimum": 0 }
+          },
+          "quote": { "type": "string" }
+        }
+      }
+    }
+  }
+}

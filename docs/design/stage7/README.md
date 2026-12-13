@@ -1,0 +1,67 @@
+# 第七阶段：统一身份连续性架构
+
+- 日期：2026-12-13
+- 范围：**研究、设计、审查**。未改生产代码、`life/understanding.ts`、角色资料、长期记忆、
+  原始聊天档案、生产配置
+- 性质：设计文档 + 可执行 Schema 契约。**没有新实现**，实验层代码仍是 `experiments/continuity-lab/`
+
+## 1. 这个阶段在解决什么
+
+前面六个阶段做的是"一份记忆库怎么存、怎么删、怎么恢复"。这一阶段回答的是另一个问题：
+
+> 当同一份身份同时跑在 ChatGPT、Codex、DSH 和别的客户端上，谁拥有哪份数据、谁能写、
+> 怎么保证它们解释的是同一段经历、又不会把彼此的偏见当成事实？
+
+答案不是八个模块各自存一份，而是八份职责 + 一套记录协议 + 一条写入权链。
+
+## 2. 文件
+
+| 文件 | 内容 |
+| --- | --- |
+| [`architecture.md`](architecture.md) | 分层、写入权、数据流、部署形态、十个架构问题的回答、接口总表 |
+| [`module-specifications.md`](module-specifications.md) | 八大系统的职责、接口、不变量、失败处理 |
+| [`data-model.md`](data-model.md) | 公共信封、14 类记录、可变性/可见性矩阵、与实验层映射 |
+| [`schemas/`](schemas/) | JSON Schema、零依赖校验器、可执行样例 |
+| [`protocols.md`](protocols.md) | 实例注册、同步消息、断线恢复、任务交接、跨模型行为验收 |
+| [`security-and-governance.md`](security-and-governance.md) | 权限、撤回、并发、五项已知限制与修复方案 |
+| [`migration-plan.md`](migration-plan.md) | 旧系统盘点、复用/重构/废弃分类、P0–P4 迁移、回退 |
+| [`implementation-roadmap.md`](implementation-roadmap.md) | R0–R7 建设顺序、依赖、验收门、性能方案 |
+| [`test-plan.md`](test-plan.md) | 15 项验收矩阵（输入/预期/失败条件/是否真实执行/环境） |
+| [`risk-register.md`](risk-register.md) | 20 条风险、6 个待决定事项、4 个设计争议 |
+
+## 3. 核心结论
+
+1. **八模块划分可用，但需要一条写入权链**：每个 kind 只有一个写入模块，否则跨模块覆盖不可审计。
+2. **同步只搬原始事件**：摘要与人格本地重算，避免偏见在实例间扩散。
+3. **身份与实例分离**：身份记录里禁含模型/客户端字段，换模型不改身份。
+4. **撤回是状态机而非删除**：这是第四至第六阶段实验最硬的结论，已由崩溃注入验证。
+5. **现有生产系统约 60% 可复用**：世界账本、写入门、owner 隔离、遗忘流程；
+   需要重构的是长期记忆主存储与派生状态；应废弃的是补写历史、指令式休眠、时间衰减。
+6. **未验证的边界必须写着**：无真机跨机、无掉电注入、无跨客户端真实接入。
+
+## 4. 怎么验
+
+```bash
+node docs/design/stage7/schemas/validate.mjs
+```
+
+预期输出 `records=16 passed=16 failed=0`。负例：删掉任一记录的 `visibility` 字段，校验必须失败。
+
+## 5. 完成情况
+
+| 交付物 | 状态 |
+| --- | --- |
+| README / architecture / module-specifications / data-model | 完成 |
+| schemas（Schema + 校验器 + 样例） | 完成，16/16 通过 |
+| protocols / security-and-governance | 完成 |
+| migration-plan / implementation-roadmap | 完成 |
+| test-plan / risk-register / decisions | 完成 |
+| 代码实现 | **不在本阶段范围**，仅契约 |
+| 生产接入 | 阻塞，需用户批准（见 risk-register Q-1…Q-6） |
+
+## 6. 与实验层的关系
+
+`experiments/continuity-lab/`（93 项测试）提供的证据被引用在
+[`security-and-governance.md`](security-and-governance.md) §8；
+设计里凡是实验层验证过的都标了「已验证」，其余标「未验证」。
+两边的记录名不完全相同，映射见 [`data-model.md`](data-model.md) §8。
