@@ -7,6 +7,7 @@
 // 进程间通道：真实 TCP（127.0.0.1，换行分隔 JSON，每条消息 ed25519 签名）。
 // 测试进程通过 stdin/stdout 的 NDJSON 指令控制子进程（不属于协议通道）。
 // 故障注入：子进程在指定点用 process.kill(pid, 'SIGKILL') 真实终止自己，由测试进程重启它。
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -79,8 +80,7 @@ if (role === 'authority') {
     });
     socket.on('close', () => { sockets.delete(socket); if (peerSocket === socket) { peerSocket = null; auth.socket = null; } });
     socket.on('error', () => {});
-    // 连接建立即送识别消息（明文 devices 作为首次信任根）
-    socket.write(`${JSON.stringify({ type: 'identified', devices: auth.devices, auth_epoch: auth.authEpoch, instance: auth.instance })}\n`);
+    // 不再连接即发明文 identified：收到对端自签 hello 后，才回签名 identified（见 Authority.#onHello）
   });
 
   server.listen(Number(args.port ?? 0), '127.0.0.1', () => {
@@ -173,9 +173,12 @@ if (role === 'authority') {
         reply(id, r);
       } else if (cmd.cmd === 'tool_state') {
         reply(id, { ok: true, tool: tool.readState() });
-      } else if (cmd.cmd === 'identify') {
-        auth.peers.set(cmd.key_id ?? 'kB-1', { key_id: cmd.key_id ?? 'kB-1', public_key: cmd.public_key });
-        reply(id, { ok: true });
+      } else if (cmd.cmd === 'trust_anchor') {
+        reply(id, { ok: true, anchor: auth.trustAnchor() });
+      } else if (cmd.cmd === 'pair_peer') {
+        reply(id, { ok: true, peer: auth.approvePeer({ key_id: cmd.key_id, public_key: cmd.public_key, instance: cmd.instance ?? null }) });
+      } else if (cmd.cmd === 'revoke_peer') {
+        reply(id, { ok: true, peer: auth.revokePeer(cmd.key_id) });
       } else if (cmd.cmd === 'shutdown') {
         reply(id, { ok: true });
         server.close(); process.exit(0);
@@ -187,7 +190,16 @@ if (role === 'authority') {
     }
   });
 } else if (role === 'replica') {
-  const rep = new Replica({ dir, instance, peerInstance: args['peer-instance'] ?? 'ins_A' });
+  let trustAnchor = null;
+  if (typeof args['trust-file'] === 'string') {
+    try {
+      trustAnchor = JSON.parse(fs.readFileSync(path.resolve(args['trust-file']), 'utf8'));
+    } catch (e) {
+      process.stderr.write(`trust_file_unreadable:${String(e.message)}\n`);
+      process.exit(2);
+    }
+  }
+  const rep = new Replica({ dir, instance, peerInstance: args['peer-instance'] ?? 'ins_A', trustAnchor });
   const host = args['peer-host'] ?? '127.0.0.1';
   const port = Number(args['peer-port']);
   let socket = null;
@@ -199,7 +211,11 @@ if (role === 'authority') {
   function handlePeerMessage(msg) {
     if (msg.type === 'identified') {
       const r = rep.handleMessage(msg);
-      if (connectWaiter) { const w = connectWaiter; connectWaiter = null; w.resolve({ ok: true, devices: rep.peerDevices.length }); }
+      if (connectWaiter) {
+        const w = connectWaiter; connectWaiter = null;
+        if (r?.type === 'error') w.resolve({ ok: false, code: r.code ?? 'identified_rejected' });
+        else w.resolve({ ok: true, devices: rep.peerDevices.length });
+      }
       return r;
     }
     if (msg.type === 'key_update') {
@@ -236,7 +252,9 @@ if (role === 'authority') {
       return null;
     }
     if (msg.type === 'error') {
+      if (connectWaiter) { const w = connectWaiter; connectWaiter = null; w.resolve({ ok: false, code: msg.code ?? 'peer_rejected' }); }
       if (pullWaiter) { const w = pullWaiter; pullWaiter = null; w.resolve({ ok: false, error: msg.code }); }
+      if (proposeWaiter) { const w = proposeWaiter; proposeWaiter = null; w.resolve({ ok: false, code: msg.code }); }
       return null;
     }
     return null;

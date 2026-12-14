@@ -7,17 +7,20 @@
 //   - 遇到未知密钥/旧钥过期：拒绝该批并请求密钥更新，不静默接受。
 //
 // 只用于实验，不接生产。
+import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalValue } from '../../protocol-tests/v4/hash.mjs';
 import { Receiver, keyOf } from '../../protocol-tests/v4/cursor.mjs';
 import { verifyBatch, makeAck } from '../../protocol-tests/v4/wire.mjs';
-import { generateSigningKeyPair, sealMessage, openMessage } from './keys.mjs';
+import {
+  generateSigningKeyPair, sealMessage, openMessage, verifyKeyPairMatch, verifyDeviceChain, devicesRegressed,
+} from './keys.mjs';
 import {
   ensureDir, writeJsonSnapshot, readJsonSnapshot, appendLog, readChainLog, makeLogEntry,
 } from './durable.mjs';
 
 export class Replica {
-  constructor({ dir, instance = 'ins_B', peerInstance = 'ins_A' }) {
+  constructor({ dir, instance = 'ins_B', peerInstance = 'ins_A', trustAnchor = null }) {
     this.dir = dir;
     this.instance = instance;
     this.peerInstance = peerInstance;
@@ -25,6 +28,9 @@ export class Replica {
     this.keysFile = path.join(dir, 'keys.json');
     this.stateFile = path.join(dir, 'state.json');
     this.inboxFile = path.join(dir, 'inbox.jsonl');
+    this.trustFile = path.join(dir, 'trust.json');
+    this.trustAnchor = null;
+    this.peerAuthEpoch = 0;
 
     this.receiver = new Receiver({ instance });
     this.inboxEntries = []; // chain log entries，data = batch
@@ -35,17 +41,59 @@ export class Replica {
     this.cache = new Map();
     this.lastError = null;
     this.recovered = { state: null, inbox: null };
+    this.#loadTrust(trustAnchor);
     this.load();
+  }
+
+  // 信任锚必须带外固定（首次配对时给），之后持久化在 trust.json；
+  // 已固定过的副本再被塞进另一个锚，直接启动失败，不允许静默重新绑定。
+  #loadTrust(explicitAnchor) {
+    const saved = readJsonSnapshot(this.trustFile);
+    let existing = null;
+    if (saved.ok) existing = saved.value;
+    else if (!saved.missing) throw new Error(`trust_store_corrupt:${saved.error}`);
+    if (explicitAnchor) {
+      const norm = {
+        key_id: explicitAnchor.key_id,
+        public_key: explicitAnchor.public_key,
+        instance: explicitAnchor.instance ?? this.peerInstance,
+      };
+      if (typeof norm.key_id !== 'string' || typeof norm.public_key !== 'string' || !norm.key_id || !norm.public_key) {
+        throw new Error('trust_anchor_invalid');
+      }
+      if (norm.instance !== this.peerInstance) throw new Error('trust_instance_mismatch');
+      if (existing && (existing.key_id !== norm.key_id || existing.public_key !== norm.public_key || existing.instance !== norm.instance)) {
+        throw new Error('trust_anchor_mismatch');
+      }
+      if (!existing) writeJsonSnapshot(this.trustFile, norm);
+      this.trustAnchor = norm;
+    } else if (existing) {
+      this.trustAnchor = existing;
+    } else {
+      throw new Error('trust_anchor_required');
+    }
+    if (this.trustAnchor.instance !== this.peerInstance) throw new Error('trust_instance_mismatch');
   }
 
   load() {
     const keys = readJsonSnapshot(this.keysFile);
     if (keys.ok) {
-      this.sig = keys.value.sig;
-    } else {
+      const sig = keys.value?.sig;
+      if (!sig || typeof sig.key_id !== 'string' || typeof sig.public_key !== 'string' || !verifyKeyPairMatch(sig)) {
+        throw new Error('key_store_invalid: sig');
+      }
+      this.sig = sig;
+    } else if (keys.missing) {
+      // 已有状态但没有密钥文件 = 密钥丢失，必须 fail closed；只有全新目录才生成首个设备密钥
+      // （trust.json 只是锚，不算“已有状态”）
+      if (fs.existsSync(this.inboxFile) || fs.existsSync(this.stateFile)) {
+        throw new Error('key_store_missing: existing replica state without key store');
+      }
       const pair = generateSigningKeyPair('kB-1');
       this.sig = { key_id: pair.key_id, public_key: pair.public_key, private_key: pair.private_key };
       writeJsonSnapshot(this.keysFile, { sig: this.sig });
+    } else {
+      throw new Error(`key_store_corrupt:${keys.error}`);
     }
 
     const log = readChainLog(this.inboxFile);
@@ -71,6 +119,10 @@ export class Replica {
       for (const e of this.inboxEntries) r.receive(e.data);
       this.receiver = r;
     }
+    try {
+      const s = this.receiver.snapshot();
+      if (Number.isSafeInteger(s.authEpoch) && s.authEpoch > this.peerAuthEpoch) this.peerAuthEpoch = s.authEpoch;
+    } catch { /* ignore */ }
   }
 
   persist() {
@@ -85,19 +137,72 @@ export class Replica {
     };
   }
 
-  handleMessage(msg) {
-    if (!msg || typeof msg !== 'object') return null;
+  #rejectPeer(code) {
+    this.lastError = { code, at: Date.now() };
+    return { type: 'error', code };
+  }
+
+  // 验设备表：必须能由固定信任锚回溯（公钥链签名），instance 对得上，epoch 不回退，已见设备不回滚。
+  #acceptPeerTable({ body, signKeyId, msgType }) {
+    if (!Array.isArray(body.devices)) return 'bad_devices';
+    if (typeof signKeyId !== 'string') return 'unauthenticated';
+    const cand = body.devices.find((d) => d && d.key_id === signKeyId);
+    if (cand && (typeof cand.public_key !== 'string')) return 'bad_devices';
+    const chain = verifyDeviceChain(body.devices, this.trustAnchor);
+    if (!chain.ok) return chain.code ?? 'bad_devices';
+    const signed = this.peerDevices.find((d) => d.key_id === signKeyId);
+    if (signed && signed.public_key !== cand.public_key) return 'peer_key_mismatch';
+    // identified 必须带 instance；key_update 可不带，带了就必须一致
+    if (msgType === 'identified') {
+      if (body.instance !== this.peerInstance) return 'instance_mismatch';
+    } else if (body.instance !== undefined && body.instance !== this.peerInstance) {
+      return 'instance_mismatch';
+    }
+    const epoch = body.auth_epoch;
+    if (!Number.isSafeInteger(epoch) || epoch < 0) return 'bad_auth_epoch';
+    if (epoch < this.peerAuthEpoch) return 'auth_epoch_regression';
+    const regressed = devicesRegressed(this.peerDevices, body.devices);
+    if (regressed) return 'devices_rollback';
+    this.peerDevices = structuredClone(body.devices);
+    this.peerAuthEpoch = epoch;
+    return null;
+  }
+
+  handleMessage(rawMsg) {
+    if (!rawMsg || typeof rawMsg !== 'object') return null;
+    const msg = rawMsg;
     if (msg.type === 'identified') {
-      // 首次绑定：明文信任 A 的初始设备表（实验内信任根）
-      this.peerDevices = structuredClone(msg.devices ?? []);
-      this.peerAuthEpoch = msg.auth_epoch ?? 0;
+      // identified 必须是 A 的某个签名钥自签的，且设备表能回溯到带外固定的信任锚；
+      // 失败的 identified 不会覆盖 peerDevices/peerAuthEpoch。
+      if (typeof msg.key_id !== 'string' || typeof msg.sig !== 'string' || !Array.isArray(msg.devices)) {
+        return this.#rejectPeer('unauthenticated_identified');
+      }
+      const devices = structuredClone(msg.devices);
+      const candInList = devices.find((d) => d && d.key_id === msg.key_id);
+      if (!candInList || typeof candInList.public_key !== 'string') return this.#rejectPeer('unknown_key');
+      if (msg.public_key !== undefined && msg.public_key !== candInList.public_key) return this.#rejectPeer('peer_key_mismatch');
+      const open = openMessage(msg, (kid) => (kid === msg.key_id ? {
+        public_key: candInList.public_key,
+        status: candInList.status ?? 'active',
+        valid_until: candInList.valid_until ?? null,
+        valid_from: candInList.valid_from ?? null,
+      } : null));
+      if (!open.ok) return this.#rejectPeer(open.code ?? 'bad_signature');
+      if (open.body.type !== 'identified') return this.#rejectPeer('bad_identified');
+      if (open.body.key_id !== undefined && open.body.key_id !== msg.key_id) return this.#rejectPeer('peer_key_mismatch');
+      const code = this.#acceptPeerTable({ body: open.body, signKeyId: msg.key_id, msgType: 'identified' });
+      if (code) return this.#rejectPeer(code);
       return { type: 'identified_ack' };
     }
     if (msg.type === 'key_update') {
       const open = openMessage(msg, this.resolverForPeer());
-      if (!open.ok) { this.lastError = { code: open.code, at: Date.now() }; return { type: 'error', code: open.code, need_keys: open.code === 'unknown_key' || open.code === 'key_expired' }; }
-      this.peerDevices = structuredClone(open.body.devices ?? []);
-      this.peerAuthEpoch = open.body.auth_epoch ?? this.peerAuthEpoch;
+      if (!open.ok) {
+        const need = open.code === 'unknown_key' || open.code === 'key_expired';
+        return { ...this.#rejectPeer(open.code), need_keys: need };
+      }
+      if (open.body.type !== 'key_update') return this.#rejectPeer('bad_key_update');
+      const code = this.#acceptPeerTable({ body: open.body, signKeyId: msg.key_id, msgType: 'key_update' });
+      if (code) return this.#rejectPeer(code);
       return { type: 'key_update_ack' };
     }
     if (msg.type === 'batch') {
@@ -193,7 +298,7 @@ export class Replica {
       role: 'replica', instance: this.instance, lastAppliedSeq: s.lastAppliedSeq, records: s.records.length,
       authEpoch: s.authEpoch, conflicts: s.conflicts.length, stopped: s.stopped,
       inboxEntries: this.inboxEntries.length, recovered: this.recovered, faultPoint: this.faultPoint, lastError: this.lastError,
-      key_id: this.sig.key_id, peerDevices: this.peerDevices.map((d) => ({ key_id: d.key_id, status: d.status, valid_until: d.valid_until })),
+      key_id: this.sig.key_id, peerDevices: this.peerDevices.map((d) => ({ key_id: d.key_id, status: d.status, valid_until: d.valid_until, ...(d.certificate ? { certificate: d.certificate } : {}) })),
     };
   }
 }

@@ -82,19 +82,33 @@ export class WorkerProc {
   }
 }
 
+export const anchors = new Map(); // port -> A 的带外信任锚（测试里模拟“配对时拿到的那一份”）
+
 export async function startAuthority(dir, opts = {}) {
   const a = new WorkerProc({ role: 'authority', dir, instance: 'ins_A', owner: 'idn_owner_A', ...opts });
   const ready = await a.ready;
   a.port = ready.port;
   a.pid = ready.pid;
+  const t = await a.send({ cmd: 'trust_anchor' });
+  if (!t.ok) throw new Error(`trust_anchor failed: ${JSON.stringify(t)}`);
+  a.anchor = t.anchor;
+  anchors.set(a.port, a.anchor);
   return a;
 }
 
 export async function startReplica(dir, port, opts = {}) {
-  const b = new WorkerProc({ role: 'replica', dir, peerPort: port, instance: 'ins_B', ...opts });
+  const anchor = opts.anchor ?? anchors.get(port);
+  let extra = [...(opts.extra ?? [])];
+  if (anchor) {
+    fs.mkdirSync(dir, { recursive: true });
+    const trustInput = path.join(dir, 'trust-input.json');
+    fs.writeFileSync(trustInput, JSON.stringify(anchor));
+    extra.push('--trust-file', trustInput);
+  }
+  const b = new WorkerProc({ role: 'replica', dir, peerPort: port, instance: 'ins_B', ...opts, extra });
   await b.ready;
-  // 等识别完成（连接后 A 立即发 identified）
-  await new Promise((r) => setTimeout(r, 60));
+  // 等识别完成（连接后 B 发 hello，A 回签名 identified）
+  await new Promise((r) => setTimeout(r, 80));
   return b;
 }
 
@@ -106,8 +120,13 @@ export async function startPair(prefix = 'g3-') {
   const bDir = path.join(base, 'b');
   const a = await startAuthority(aDir);
   const b = await startReplica(bDir, a.port);
+  // 带外配对：owner 把 B 的公钥登记进 A（B 的 hello 在配对前已经拿到 A 的签名设备表，但 A 还不接受 B 的写操作）
+  const bKeys = JSON.parse(fs.readFileSync(path.join(bDir, 'keys.json'), 'utf8'));
+  const paired = await a.send({ cmd: 'pair_peer', key_id: bKeys.sig.key_id, public_key: bKeys.sig.public_key, instance: 'ins_B' });
+  if (!paired.ok) throw new Error(`pair_peer failed: ${JSON.stringify(paired)}`);
+  b.paired = paired.peer;
   const pair = {
-    base, aDir, bDir, a, b, port: a.port,
+    base, aDir, bDir, a, b, port: a.port, trustAnchor: a.anchor,
     async cleanup() { await pair.b?.stop(); await pair.a?.stop(); },
   };
   return pair;

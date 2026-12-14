@@ -16,7 +16,17 @@ export class FakeTool {
     ensureDir(dir);
     this.file = path.join(dir, 'tool-state.json');
     const loaded = readJsonSnapshot(this.file);
-    this.state = loaded.ok ? loaded.value : { calls: [], effects: 0, byKey: {} };
+    if (loaded.ok) {
+      if (!loaded.value || !Array.isArray(loaded.value.calls) || typeof loaded.value.byKey !== 'object' || loaded.value.byKey === null) {
+        throw new Error('fake_tool_state_invalid');
+      }
+      this.state = loaded.value;
+    } else if (loaded.missing) {
+      this.state = { calls: [], effects: 0, byKey: {} };
+    } else {
+      // 已有工具状态损坏：fail closed，不许静默清空幂等缓存导致副作用重复执行
+      throw new Error(`fake_tool_state_corrupt:${loaded.error}`);
+    }
     if (!this.state.failOnceDone) this.state.failOnceDone = {};
   }
 
@@ -47,6 +57,8 @@ export class FakeTool {
 
   readState() {
     const loaded = readJsonSnapshot(this.file);
-    return loaded.ok ? loaded.value : this.state;
+    if (loaded.ok) return loaded.value;
+    if (loaded.missing) return this.state;
+    throw new Error(`fake_tool_state_corrupt:${loaded.error}`);
   }
 }

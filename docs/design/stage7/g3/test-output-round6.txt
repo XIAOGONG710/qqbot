@@ -1,0 +1,140 @@
+﻿# G3 独立进程实验测试输出（2026-12-14 第六轮）
+
+环境：Microsoft Windows NT 10.0.26100.0（Windows）
+Node：v26.4.0；npm：11.17.0
+分支：stage7-g3-review-fixes；基线：38a13296（stage7-g3 第五轮）
+
+汇总：pass=42 fail=0（原有 29 项 + 新增 13 项）
+
+== node --test --test-force-exit docs/design/stage7/g3/test/auth.test.mjs
+✔ C09 跨进程授权：签名授权可提交；撤销后不重启的 B 被拒；重启后仍拒；迟到旧 epoch 被拒 (773.283ms)
+✔ C09 过期授权与签名被改的授权：跨进程提案均被拒，不落账 (365.5861ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1240.1385
+
+== node --test --test-force-exit docs/design/stage7/g3/test/external.test.mjs
+✔ C10 外部动作幂等与重启：成功只执行一次；重复调用返回缓存；重启后仍不重复 (525.104ms)
+✔ C10 失败重试与超时：失败可重试最终成功；超时记 irreversible，不伪装成已取消 (830.2715ms)
+✔ C10 并发重复提交与执行期间撤权：并发调用只生效一次；撤权后结果记 irreversible (1047.3376ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2505.0187
+
+== node --test --test-force-exit docs/design/stage7/g3/test/faults.test.mjs
+✔ G3-F1 发送前崩溃：批还没写出，A 就死了；重启重发后 B 只应用一次 (1261.4239ms)
+✔ G3-F2 副本接收后、确认前崩溃：未落盘未应用；重启重连后只应用一次 (1679.5345ms)
+✔ G3-F3 副本已应用、ack 未送达前崩溃：A 仍持 pending；重启后重发得到 duplicate 不重复应用 (1657.0565ms)
+✔ G3-F4 轮换期间断线：B 断线时 A 轮换签名钥；B 重连后从新钥拿批并继续 (1020.0435ms)
+✔ G3-F5 重放旧签名消息：已应用批被原样重放只回 duplicate，不产生第二次业务效果 (672.9491ms)
+✔ G3-F6 两端版本不一致：协议版本不同的批被 B 拒收、进度不动；随后正确版本的批正常应用 (687.7339ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 7095.3548
+
+== node --test --test-force-exit docs/design/stage7/g3/test/identity.binding.test.mjs
+✔ P2 未配对设备：能收到公开的签名设备表，但 pull/propose 一律被拒，A 不把它记为可信 peer (398.3799ms)
+✔ P2 冒充设备：自签 identified 或篡改真实 identified 都被固定锚拒绝 (794.2243ms)
+✔ P2 重放旧 identified：B 已见过轮换后的设备表，再收到旧表必须按回滚拒绝 (847.7543ms)
+✔ P2 撤销对端：撤销后 B 不能提交；再登记同一公钥仍保持 revoked；A 重启后撤销仍有效 (708.2412ms)
+✔ P2 轮换后新副本：只持旧锚也能沿证书链验证新钥，配对后正常同步 (492.7346ms)
+✔ P2 重新绑定：已有 trust.json 的副本被换锚启动 → trust_anchor_mismatch，原锚不变 (794.1242ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4165.2328
+
+== node --test --test-force-exit docs/design/stage7/g3/test/keys.multiprocess.test.mjs
+✔ C08 签名钥轮换跨进程：新钥同步被接受；旧钥窗口内仍可验，过期后拒收并补钥 (2176.2962ms)
+✔ C08 数据密钥轮换/销毁跨进程：旧密文不可读、重启后仍不可读、新钥可用，副本只报不可解 (521.7645ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2812.1318
+
+== node --test --test-force-exit docs/design/stage7/g3/test/keys.test.mjs
+✔ C08：数据密钥轮换后新写入用新钥，旧密文仍按 key_id 用旧钥可读 (1.841ms)
+✔ C08：销毁旧钥后旧密文不可读（报 key_destroyed，不报不存在） (0.6712ms)
+✔ C08：改密文一个字节，GCM 认证失败 (0.2699ms)
+✔ C09：ed25519 真实签名/验签，改消息或换钥都失败 (6.2241ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 140.6472
+
+== node --test --test-force-exit docs/design/stage7/g3/test/keystore.failclosed.test.mjs
+✔ P1 A：keys.json JSON 损坏 → 拒绝启动、不重置身份；恢复备份后可起且仍是 kA-1 (380.9656ms)
+✔ P1 A：keys.json 校验和不符（公钥被换）→ 拒绝启动且不覆盖 (223.3522ms)
+✔ P1 A：keys.json 缺失但账本还在 → key_store_missing，不生成新 keys.json (228.663ms)
+✔ P1 B：副本 keys.json 损坏 → 拒绝启动；恢复备份后重启仍能读已同步记录 (688.068ms)
+✔ P1 B：副本 keys.json 校验和不符 → 拒绝启动；缺失但已有状态 → key_store_missing (824.4363ms)
+✔ P1 假工具状态损坏 → Authority 拒绝启动，不清空幂等缓存；恢复后工具状态还在 (387.4307ms)
+✔ P1 全新目录仍可首次启动（不受 fail closed 影响） (477.9263ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3335.4686
+
+== node --test --test-force-exit docs/design/stage7/g3/test/multiprocess.test.mjs
+✔ G3-1 基本同步：提交→TCP 同步→B 应用；B 重启后内容还在；A 重启后可继续同步 (872.2838ms)
+✔ G3-2 重复批：同 seq 同内容重发只回 duplicate，不产生第二次业务效果 (367.1761ms)
+✔ G3-3 乱序与缺口：先到 seq3 回 gap 不应用，补来 seq2 后连续应用 2、3 (814.7347ms)
+✔ G3-4 同 seq 不同内容：B 回 conflict 并记录冲突，旧内容不被覆盖 (591.7085ms)
+✔ G3-5 发送后崩溃：A 批已发出后被杀，重启后重发；B 已应用则只回 duplicate，不重复应用 (1027.7143ms)
+✔ G3-6 半帧崩溃：A 写一半批杀死自己，B 不得把半帧当消息；重启重发完整批后 B 应用 (1020.1539ms)
+✔ G3-7 消息篡改：签名后被改内容的批被 B 拒收，进度不动；重发真批后应用 (785.2972ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5606.1681
+
+== node --test --test-force-exit docs/design/stage7/g3/test/robustness.test.mjs
+✔ G3-R1 副本快照损坏：不当作空状态，从 inbox 链式日志重建后内容仍在 (605.3503ms)
+✔ G3-R2 旧副本快照恢复：快照落后于 inbox 时不直接用旧快照，从 inbox 重放追平 (685.7603ms)
+✔ G3-R3 副本快照被篡改（校验和不符）：隔离后从 inbox 重放，读到原值 (582.7466ms)
+✔ G3-R4 副本 inbox 尾部截断：截到最后有效记录，进度与内容保留，损坏副本另存 (579.3784ms)
+✔ G3-R5 权威账本尾部损坏：重启截回最后有效记录，已提交内容不丢，seq 不倒退 (280.6104ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2841.1181
+

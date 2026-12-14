@@ -1,10 +1,10 @@
 # 第七阶段：统一身份连续性架构
 
-- 日期：2026-12-13（第五轮 G3 实验于 2026-12-14 在独立分支 `stage7-g3` 完成）
+- 日期：2026-12-13（第五轮 G3 实验于 2026-12-14 在独立分支 `stage7-g3` 完成；第六轮审查加固在同日分支 `stage7-g3-review-fixes` 完成，`main` 保持 `38a13296`）
 - 范围：**研究、设计、审查与实验层验证**。未改生产代码、`life/understanding.ts`、角色资料、长期记忆、
   原始聊天档案、生产配置
 - 性质：设计文档 + 可执行 Schema 契约 + 实验层实现。G1–G2 在 `schemas/`、`protocol-tests/v4/`，
-  G3 独立进程实验在 [`g3/`](g3/)（分支 `stage7-g3`，不合并 `main`，待清宁独立审查）。生产系统仍只有 `experiments/continuity-lab/` 一路实验证据
+  G3 独立进程实验在 [`g3/`](g3/)（分支 `stage7-g3` 与 `stage7-g3-review-fixes`，不合并 `main`，待清宁独立审查）。生产系统仍只有 `experiments/continuity-lab/` 一路实验证据
 
 ## 1. 这个阶段在解决什么
 
@@ -33,7 +33,7 @@
 | [`test-plan.md`](test-plan.md) | 15 项验收矩阵（输入/预期/失败条件/是否真实执行/环境） |
 | [`risk-register.md`](risk-register.md) | 31 条风险、6 个待决定事项、4 个设计争议 |
 | [`g3/`](g3/) | G3 独立进程实验（authority / replica / worker、链式持久化、密钥、假外部工具、7 个测试文件 29 项），见 [`g3/README.md`](g3/README.md) |
-| [`report-round2.md`](report-round2.md) · [`report-round3.md`](report-round3.md) · [`report-round4.md`](report-round4.md) · [`report-round5.md`](report-round5.md) | 第二至五轮修订报告；第五轮含 G3、C08/C09/C10 验证与故障注入记录 |
+| [`report-round2.md`](report-round2.md) · [`report-round3.md`](report-round3.md) · [`report-round4.md`](report-round4.md) · [`report-round5.md`](report-round5.md) · [`report-round6.md`](report-round6.md) | 第二至六轮修订报告；第五轮含 G3、C08/C09/C10 验证与故障注入记录，第六轮为 G3 独立审查与加固 |
 
 ## 3. 核心结论
 
@@ -75,9 +75,9 @@ G3 独立进程测试逐文件运行命令见 [`g3/README.md`](g3/README.md)（7
 | protocol-tests/v4 协议测试（ledger / wire / cursor） | 完成，38 项通过 |
 | protocols / security-and-governance | 第三、四轮修订完成（哈希覆盖安全字段、epoch 三分支、revision/同步序号/ack 三分） |
 | migration-plan / implementation-roadmap | 完成，第二轮未改动 |
-| test-plan / risk-register / decisions | 第四轮更新；第五轮补 R-26…R-31 |
+| test-plan / risk-register / decisions | 第四轮更新；第五轮补 R-26…R-31；第六轮补 R-32…R-42 并更新 R-31 |
 | G2 单进程验收（C01–C07） | 完成（v4 38 项） |
-| G3 独立进程验收（C08/C09/C10） | **实验层完成**（分支 `stage7-g3`，29 项通过，待清宁独立审查，未合并 `main`） |
+| G3 独立进程验收（C08/C09/C10） | **实验层完成**（分支 `stage7-g3`，29 项通过；第六轮审查加固在 `stage7-g3-review-fixes`，42 项通过，见 `report-round6.md`，未合并 `main`） |
 | G4 生产环境验证 | 未开始 |
 | 生产接入 | 阻塞，需用户批准（见 risk-register Q-1…Q-6） |
 

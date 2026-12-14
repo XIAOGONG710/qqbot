@@ -32,9 +32,86 @@ export function verifyText(publicKeyPem, text, sigB64) {
   }
 }
 
-// 签名覆盖去掉 sig 之后的整个消息（规范化字节）。
+// 磁盘密钥记录自检：私钥能签、公钥能验，防止半截/错配密钥被当成有效身份。
+export function verifyKeyPairMatch(sk) {
+  if (!sk || typeof sk.public_key !== 'string' || typeof sk.private_key !== 'string') return false;
+  try {
+    const probe = 'g3-keypair-probe';
+    return verifyText(sk.public_key, probe, signText(sk.private_key, probe));
+  } catch {
+    return false;
+  }
+}
+
+// 密钥轮换证书：旧钥对「旧→新」绑定签名，副本从固定的信任根沿证书链验证轮换后的新钥。
+export function keyRotationText({ from_key_id, to_key_id, public_key, valid_from }) {
+  return canonicalValue({ kind: 'key_rotation', from_key_id, to_key_id, public_key, valid_from });
+}
+
+export function makeKeyRotationCertificate(oldKey, newKey) {
+  const text = keyRotationText({
+    from_key_id: oldKey.key_id, to_key_id: newKey.key_id, public_key: newKey.public_key, valid_from: newKey.valid_from,
+  });
+  return { from_key_id: oldKey.key_id, sig: signText(oldKey.private_key, text) };
+}
+
+// 从固定信任根验证一整套设备表：根必须与 out-of-band 固定的锚一致，其余每个设备都要有一条
+// 由表中父钥签名、链能一路回溯到根的轮换证书。任何自签新钥、缺失证书、断链、成环、重复 key_id 都拒绝。
+export function verifyDeviceChain(devices, anchor) {
+  if (!anchor || typeof anchor.key_id !== 'string' || typeof anchor.public_key !== 'string') return { ok: false, code: 'trust_anchor_required' };
+  if (!Array.isArray(devices)) return { ok: false, code: 'bad_devices' };
+  const byId = new Map();
+  for (const d of devices) {
+    if (!d || typeof d.key_id !== 'string' || typeof d.public_key !== 'string') return { ok: false, code: 'bad_device' };
+    if (byId.has(d.key_id)) return { ok: false, code: 'duplicate_device' };
+    byId.set(d.key_id, d);
+  }
+  const root = byId.get(anchor.key_id);
+  if (!root) return { ok: false, code: 'trust_anchor_mismatch' };
+  if (root.public_key !== anchor.public_key) return { ok: false, code: 'trust_anchor_mismatch' };
+  for (const d of byId.values()) {
+    if (d.key_id === anchor.key_id) continue;
+    const c = d.certificate;
+    if (!c || typeof c.from_key_id !== 'string' || typeof c.sig !== 'string') return { ok: false, code: 'untrusted_device' };
+    const parent = byId.get(c.from_key_id);
+    if (!parent) return { ok: false, code: 'untrusted_device' };
+    const text = keyRotationText({
+      from_key_id: c.from_key_id, to_key_id: d.key_id, public_key: d.public_key, valid_from: d.valid_from,
+    });
+    if (!verifyText(parent.public_key, text, c.sig)) return { ok: false, code: 'bad_certificate' };
+  }
+  for (const d of byId.values()) {
+    let cur = d;
+    let steps = 0;
+    while (cur.key_id !== anchor.key_id) {
+      if (!cur.certificate) return { ok: false, code: 'untrusted_device' };
+      cur = byId.get(cur.certificate.from_key_id);
+      steps += 1;
+      if (!cur || steps > byId.size) return { ok: false, code: 'certificate_cycle' };
+    }
+  }
+  return { ok: true };
+}
+
+// 设备表只允许前进：已见过的 key_id 不得消失、公钥不得改变、状态不得从 retired/revoked 回到 active。
+// 用于拒绝「重放一份旧的已签名设备表」把副本拉回旧钥集合。
+export function devicesRegressed(prev, next) {
+  if (!Array.isArray(prev) || prev.length === 0) return false;
+  const nextById = new Map((Array.isArray(next) ? next : []).map((d) => [d.key_id, d]));
+  const rank = (s) => (s === 'revoked' ? 2 : s === 'retired' ? 1 : 0);
+  for (const p of prev) {
+    const n = nextById.get(p.key_id);
+    if (!n) return true;
+    if (n.public_key !== p.public_key) return true;
+    if (rank(n.status ?? 'active') < rank(p.status ?? 'active')) return true;
+  }
+  return false;
+}
+
+// 签名覆盖去掉 sig 与 key_id 之后的整个消息（规范化字节）。
+// key_id 由外层决定用哪把钥验签，不参与被签内容；这样调用方即使传了 key_id 也不会签验不一致。
 export function sealMessage(obj, keyPair) {
-  const { sig: _drop, ...rest } = obj;
+  const { sig: _drop, key_id: _kid, ...rest } = obj;
   const text = canonicalValue(rest);
   return { ...rest, key_id: keyPair.key_id, sig: signText(keyPair.private_key, text) };
 }

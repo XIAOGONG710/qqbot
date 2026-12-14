@@ -1,7 +1,7 @@
 # G3 独立进程实验环境
 
-本轮（第七阶段第五轮）在 `stage7-g3` 分支新增的实验层实现与测试；只用于实验，不接生产。
-成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)。
+第七阶段第五轮在 `stage7-g3` 分支新增了实验层实现与测试；第六轮（G3 独立审查与加固）在分支 `stage7-g3-review-fixes` 上继续修复密钥损坏恢复与首次身份绑定问题。只用于实验，不接生产。
+第五轮成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)，第六轮见 [`../report-round6.md`](../report-round6.md)。
 
 ## 结构
 
@@ -9,8 +9,14 @@
 - `lib/replica.mjs`：副本实例 B（验签、批次校验、持久化、ack、快照/日志重建）
 - `lib/worker.mjs`：子进程入口，`--role authority|replica --dir <数据目录>`，跨进程走本机 TCP
 - `lib/durable.mjs`：链式日志（fsync 追加、尾部截断）与带校验和快照（损坏隔离）
-- `lib/keys.mjs`：ed25519 签名/验签、AES-256-GCM 数据密钥环
-- `lib/fake-tool.mjs`：本地假外部工具（独立状态文件，不触网）
+- `lib/keys.mjs`：ed25519 签名/验签、AES-256-GCM 数据密钥环、轮换证书链与设备表回滚判定
+- `lib/fake-tool.mjs`：本地假外部工具（独立状态文件，不触网；状态损坏 fail closed）
+
+## 第六轮改动要点
+
+- `keys.json` 损坏、校验和不符、已有状态但文件缺失都拒绝启动（fail closed）；只有全新目录才生成新身份；恢复时校验密钥对匹配。
+- 首次身份绑定改为 owner 带外信任锚 + 设备证书链验证；A 只接受显式配对的对端，B 拒绝自签/篡改/回滚的 identified 与 key_update；轮换证书沿旧钥链验证；撤销对端持久化。
+- `sealMessage` 签验都不含 `key_id`；`FakeTool` 状态损坏时抛错不回落初始值。
 
 ## 运行测试
 
@@ -20,14 +26,16 @@ Windows 上 `node --test` 传目录会报 `MODULE_NOT_FOUND`，需逐文件运�
 node --test --test-force-exit docs/design/stage7/g3/test/auth.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/external.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/faults.test.mjs
+node --test --test-force-exit docs/design/stage7/g3/test/identity.binding.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/keys.multiprocess.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/keys.test.mjs
+node --test --test-force-exit docs/design/stage7/g3/test/keystore.failclosed.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/multiprocess.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/robustness.test.mjs
 ```
 
-实测环境 Node v26.4.0：7 个文件 29 项，29 pass / 0 fail；完整原始输出见 [`test-output-round5.txt`](test-output-round5.txt)。
+实测环境 Node v26.4.0：第六轮 9 个文件 42 项（原有 29 项 + 新增 13 项），42 pass / 0 fail；完整原始输出见 [`test-output-round6.txt`](test-output-round6.txt)，第五轮原始输出 [`test-output-round5.txt`](test-output-round5.txt) 未改动。
 
 ## 边界
 
-本机 loopback 两进程、进程级 SIGKILL 故障注入、假外部工具，均不等于跨机/掉电/真实外部服务验证。
+本机 loopback 两进程、进程级 SIGKILL 故障注入、假外部工具，均不等于跨机/掉电/真实外部服务验证；信任锚在测试里由 helper 带外写入，未实现真实设备注册的人工核对流程。

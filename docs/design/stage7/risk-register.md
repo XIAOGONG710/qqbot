@@ -52,7 +52,23 @@
 | R-28 | 单机 loopback 两进程被当成跨机验证 | 中 | 中 | 开放 | G3 全在本机 127.0.0.1，无第二台机器、无网络分区/丢包/乱序模拟；R-03 仍开放 |
 | R-29 | 协议版本不一致只验了拒收，没有协商 | 低 | 中 | 开放 | `faults.test.mjs` F6 用真实密钥签 `stage7.wire/2` 的批被 B 拒收；无真实旧版本客户端与降级协商 |
 | R-30 | G3 测试控制通道（stdin/stdout NDJSON）无鉴权 | 中 | 低 | 开放 | 仅是测试控制面，不属于协议通道；误暴露即风险，不可作为产品接口 |
-| R-31 | 假工具状态文件与账本跨文件非原子，且工具状态文件损坏回落初始值 | 中 | 低 | 开放 | 同进程顺序写入未验证跨文件原子性；`FakeTool` 读损坏文件回落初始状态的风险未测试未修 |
+| R-31 | 假工具状态文件与账本跨文件非原子，且工具状态文件损坏回落初始值 | 中 | 低 | 部分缓解 | 第六轮已修：`FakeTool` 状态损坏/结构不合法时 fail closed（`fake_tool_state_corrupt` / `fake_tool_state_invalid`），不回落初始值；跨文件原子性仍未解决（R-36） |
+
+## 五、第六轮 G3 独立审查新增（2026-12-14，`stage7-g3-review-fixes`）
+
+| ID | 风险 | 影响 | 可能性 | 状态 | 缓解 / 依据 |
+| --- | --- | --- | --- | --- | --- |
+| R-32 | 任何 TCP 连接都会覆盖 A 的活动 socket 槽：未认证连接可顶掉 A 与 B 的活动发送槽，key_update/ack/resend 丢失（签名不能伪造，但可 DoS/错乱时序） | 中 | 中 | 开放 | `worker.mjs` 对每个新连接执行 `peerSocket = socket; auth.socket = socket;`（约 60-63 行）；未修，需按连接身份绑定活动槽 |
+| R-33 | `rotateSigningKey` 先写 keys.json 再提交账本 identity update，两步之间崩溃会跨文件不一致 | 中 | 中 | 开放 | `authority.mjs` 约 369-393 行；未修，需原子轮换事务 |
+| R-34 | `executeExternal` 的 auth 可选：不传 auth 时 `#checkAuth(null)` 返回 ok；本地控制通道 `commit_external` 执行外部动作不校验授权 | 中 | 低 | 开放 | `authority.mjs` 约 668-731 行；跨进程 propose 强制 grant；本地控制面视为可信实验边界，未扩协议 |
+| R-35 | 外部动作 `sent` 后、结果提交前崩溃：重启后停在 `sent`，无自动对账/收尾；`tool.invoke` 在账本事务外执行 | 中 | 中 | 开放 | `authority.mjs` 约 686-730 行；未修，需对账协议 |
+| R-36 | 假工具同一幂等键并发 in-flight 调用会重复产生副作用（两个调用都在 `byKey[key].status==='ok'` 前进入） | 中 | 低 | 开放 | `fake-tool.mjs` 约 37-56 行；未修（顺序调用由账本状态挡住） |
+| R-37 | 授权撤销派生提交 identity 水位更新失败被 try/catch 吞掉；撤销落账但副本水位仍旧，后续同步会 `stale-auth-epoch` | 低 | 低 | 开放 | `authority.mjs` 约 300-310 行；由下次轮换/同步补 |
+| R-38 | `#applyLogRecord` 重放时也累加 `authEpoch`；本地账本与 keys.json 不一致时水位/peer 状态可能分叉 | 低 | 低 | 开放 | `authority.mjs` 约 204-216 行；记录 |
+| R-39 | 副本 `gapBuffer` 只在内存不持久化，乱序批到达后崩溃需重发；同 seq 冲突批入缓冲前只按 seq 覆盖不比 hash | 低 | 低 | 开放 | `replica.mjs`；记录 |
+| R-40 | 测试控制通道（stdin/stdout NDJSON）无鉴权，暴露即等于本地命令执行 | 中 | 低 | 已接受 | 仅实验测试面；与 R-30 同；不可作为产品接口 |
+| R-41 | 快照写入 tmp+rename，无目录 fsync；掉电持久性未验证 | 中 | 中 | 开放 | `durable.mjs`；与 R-10/R-27 同 |
+| R-42 | 副本 `peerDevices` 不入快照/信任文件，只在内存；B 重启后首次 identified/key_update 前旧表不能用于回滚判断 | 低 | 低 | 开放 | `replica.mjs` 约 140-169 行；首次信任靠 trust 锚 |
 
 ## 需要旭涛决定的事项
 

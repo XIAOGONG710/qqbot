@@ -15,6 +15,7 @@ import { toWire, makeBatch, verifyBatch, makeAck, verifyAck } from '../../protoc
 import { canTransition } from '../../protocol-tests/v4/lifecycle.mjs';
 import {
   generateSigningKeyPair, generateDataKey, sealMessage, openMessage, DataKeyRing,
+  verifyKeyPairMatch, makeKeyRotationCertificate,
 } from './keys.mjs';
 import {
   ensureDir, writeJsonSnapshot, readJsonSnapshot, appendLog, readChainLog, makeLogEntry, sha256Hex,
@@ -84,13 +85,13 @@ export class Authority {
   #load() {
     const keys = readJsonSnapshot(this.keysFile);
     if (keys.ok) {
-      for (const sk of keys.value.signing ?? []) this.signing.set(sk.key_id, { ...sk });
-      this.activeKeyId = keys.value.activeKeyId ?? null;
-      this.devices = keys.value.devices ?? this.#devicesFromKeys();
-      this.peers = new Map((keys.value.peers ?? []).map((p) => [p.key_id, p]));
-      this.dataRing = DataKeyRing.fromJSON(keys.value.data ?? null);
-    } else {
-      // 首次启动：生成身份签名钥与数据密钥
+      this.#restoreKeys(keys.value);
+    } else if (keys.missing) {
+      // 只有真正首次启动（没有任何已有状态文件）才允许生成新身份；
+      // 曾经初始化过但 keys.json 被删，必须 fail closed，不得静默换一套身份。
+      if (fs.existsSync(this.ledgerFile) || fs.existsSync(this.streamFile)) {
+        throw new Error('key_store_missing: existing ledger/stream without key store');
+      }
       const sk = generateSigningKeyPair('kA-1', { createdAt: nowMs() });
       sk.status = 'active';
       sk.valid_from = sk.created_at;
@@ -100,6 +101,9 @@ export class Authority {
       this.devices = this.#devicesFromKeys();
       this.dataRing.add(generateDataKey('dk-1', { createdAt: nowMs() }));
       this.#persistKeys();
+    } else {
+      // 已有 keys.json 但 JSON 损坏/校验和不符：隔离副本由 readJsonSnapshot 处理，这里拒绝启动
+      throw new Error(`key_store_corrupt:${keys.error}`);
     }
     const log = readChainLog(this.ledgerFile);
     this.recoveredLog = log.recovered;
@@ -112,6 +116,66 @@ export class Authority {
     if (st.ok) this.stream = { ...this.stream, ...st.value };
   }
 
+  #restoreKeys(value) {
+    if (!value || typeof value !== 'object') throw new Error('key_store_invalid: not-object');
+    const signing = value.signing;
+    if (!Array.isArray(signing) || signing.length === 0) throw new Error('key_store_invalid: signing');
+    for (const sk of signing) {
+      if (!sk || typeof sk.key_id !== 'string' || !verifyKeyPairMatch(sk)) {
+        throw new Error(`key_store_invalid: signing ${sk?.key_id ?? '?'}`);
+      }
+      this.signing.set(sk.key_id, { ...sk });
+    }
+    this.activeKeyId = value.activeKeyId ?? null;
+    const active = this.signing.get(this.activeKeyId);
+    if (!active || active.status !== 'active') throw new Error('key_store_invalid: activeKeyId');
+    this.devices = Array.isArray(value.devices) ? value.devices : this.#devicesFromKeys();
+    this.peers = new Map((value.peers ?? []).map((p) => [p.key_id, p]));
+    const data = value.data;
+    if (!data || !Array.isArray(data.keys) || data.keys.length === 0) throw new Error('key_store_invalid: data');
+    for (const dk of data.keys) {
+      if (!dk || typeof dk.key_id !== 'string') throw new Error('key_store_invalid: data-key');
+      if (dk.status !== 'destroyed') {
+        if (typeof dk.key !== 'string' || Buffer.from(dk.key, 'base64').length !== 32) {
+          throw new Error(`key_store_invalid: data-key-material ${dk.key_id}`);
+        }
+      }
+    }
+    if (data.activeId && !data.keys.some((x) => x.key_id === data.activeId && x.status === 'active')) {
+      throw new Error('key_store_invalid: activeDataKey');
+    }
+    this.dataRing = DataKeyRing.fromJSON(data);
+  }
+
+  trustAnchor() {
+    const list = [...this.signing.values()].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
+    const root = list[0];
+    return { key_id: root.key_id, public_key: root.public_key, instance: this.instance };
+  }
+
+  // 配对是 owner 的带外动作：只有显式登记过的对端公钥才被当作可信（防止 hello 自带公钥替换）
+  approvePeer({ key_id, public_key, instance = null } = {}) {
+    if (typeof key_id !== 'string' || typeof public_key !== 'string' || !key_id || !public_key) {
+      throw new Conflict('bad-peer', { key_id });
+    }
+    const existing = this.peers.get(key_id);
+    if (existing && (existing.public_key !== public_key || (existing.instance && instance && existing.instance !== instance))) {
+      throw new Conflict('peer_key_mismatch', { key_id });
+    }
+    const status = existing?.status === 'revoked' ? 'revoked' : 'active';
+    this.peers.set(key_id, { key_id, public_key, instance: instance ?? existing?.instance ?? null, status });
+    this.#persistKeys();
+    return { ok: true, key_id, status, instance: instance ?? existing?.instance ?? null };
+  }
+
+  revokePeer(key_id) {
+    const p = this.peers.get(key_id);
+    if (!p) throw new Conflict('unknown_peer', { key_id });
+    this.peers.set(key_id, { ...p, status: 'revoked', revoked_at: new Date().toISOString() });
+    this.#persistKeys();
+    return { ok: true, key_id, status: 'revoked', revoked_at: new Date().toISOString() };
+  }
+
   #devicesFromKeys() {
     return [...this.signing.values()].map((sk) => ({
       key_id: sk.key_id,
@@ -119,6 +183,7 @@ export class Authority {
       status: sk.status,
       valid_from: sk.valid_from ?? sk.created_at,
       valid_until: sk.valid_until ?? null,
+      ...(sk.certificate ? { certificate: sk.certificate } : {}),
     }));
   }
 
@@ -311,6 +376,7 @@ export class Authority {
     nk.status = 'active';
     nk.valid_from = t;
     nk.valid_until = null;
+    nk.certificate = makeKeyRotationCertificate(old, nk);
     this.signing.set(nk.key_id, nk);
     this.activeKeyId = nk.key_id;
     this.devices = this.#devicesFromKeys();
@@ -518,18 +584,34 @@ export class Authority {
   }
 
   #onHello(msg) {
-    // 首次绑定：对方的 public_key 直接信任并保存（实验内信任根；生产要用户确认）
-    if (msg.public_key && msg.key_id) {
-      this.peers.set(msg.key_id, { key_id: msg.key_id, public_key: msg.public_key, instance: msg.instance });
-      this.#persistKeys();
+    // hello 必须由声称的公钥自签；A 只把先前由 owner 配对登记过的公钥当作可写对端。
+    // 陌生设备的 hello 可以收到一份签名的 identified（公开信息），但不会被记录为可信，后续 pull/propose/ack 一律 unknown_key。
+    if (typeof msg.key_id !== 'string' || typeof msg.public_key !== 'string' || typeof msg.sig !== 'string') {
+      return sealMessage({ type: 'error', code: 'unauthenticated_hello' }, this.currentSigningKey());
     }
-    return { type: 'identified', devices: this.devices, auth_epoch: this.authEpoch, instance: this.instance };
+    const open = openMessage(msg, (kid) => (kid === msg.key_id ? { public_key: msg.public_key, status: 'active' } : null));
+    if (!open.ok) return sealMessage({ type: 'error', code: open.code ?? 'bad_hello' }, this.currentSigningKey());
+    const instance = open.body.instance ?? null;
+    const known = this.peers.get(msg.key_id);
+    if (known) {
+      if (known.public_key !== msg.public_key || (known.instance && instance && known.instance !== instance)) {
+        this.received.push({ kind: 'hello', ok: false, code: 'peer_key_mismatch', key_id: msg.key_id });
+        return sealMessage({ type: 'error', code: 'peer_key_mismatch' }, this.currentSigningKey());
+      }
+      if (known.status === 'revoked') {
+        this.received.push({ kind: 'hello', ok: false, code: 'peer_revoked', key_id: msg.key_id });
+        return sealMessage({ type: 'error', code: 'peer_revoked' }, this.currentSigningKey());
+      }
+    } else {
+      this.received.push({ kind: 'hello', ok: false, code: 'peer_not_paired', key_id: msg.key_id });
+    }
+    return sealMessage({ type: 'identified', devices: this.devices, auth_epoch: this.authEpoch, instance: this.instance }, this.currentSigningKey());
   }
 
   #peerResolver() {
     return (keyId) => {
       const p = this.peers.get(keyId);
-      return p ? { public_key: p.public_key, status: 'active' } : null;
+      return p ? { public_key: p.public_key, status: p.status ?? 'active' } : null;
     };
   }
 
@@ -655,6 +737,8 @@ export class Authority {
       stream: { nextSeq: this.stream.nextSeq, builtUpTo: this.stream.builtUpTo, ackedSeq: this.stream.ackedSeq, pending: this.stream.pending.map((p) => p.seq) },
       peer: this.socket && !this.socket.destroyed ? 'connected' : 'none',
       keys: [...this.signing.values()].map((s) => ({ key_id: s.key_id, status: s.status, valid_until: s.valid_until })),
+      peers: [...this.peers.values()].map((p) => ({ key_id: p.key_id, instance: p.instance ?? null, status: p.status ?? 'active' })),
+      trust_anchor: this.trustAnchor(),
       data_keys: this.dataRing.toJSON(),
       recovered_log: this.recoveredLog, recovered_stream: this.recoveredStream,
     };
