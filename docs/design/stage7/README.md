@@ -1,9 +1,10 @@
 # 第七阶段：统一身份连续性架构
 
-- 日期：2026-12-13
-- 范围：**研究、设计、审查**。未改生产代码、`life/understanding.ts`、角色资料、长期记忆、
+- 日期：2026-12-13（第五轮 G3 实验于 2026-12-14 在独立分支 `stage7-g3` 完成）
+- 范围：**研究、设计、审查与实验层验证**。未改生产代码、`life/understanding.ts`、角色资料、长期记忆、
   原始聊天档案、生产配置
-- 性质：设计文档 + 可执行 Schema 契约。**没有新实现**，实验层代码仍是 `experiments/continuity-lab/`
+- 性质：设计文档 + 可执行 Schema 契约 + 实验层实现。G1–G2 在 `schemas/`、`protocol-tests/v4/`，
+  G3 独立进程实验在 [`g3/`](g3/)（分支 `stage7-g3`，不合并 `main`，待清宁独立审查）。生产系统仍只有 `experiments/continuity-lab/` 一路实验证据
 
 ## 1. 这个阶段在解决什么
 
@@ -30,7 +31,9 @@
 | [`migration-plan.md`](migration-plan.md) | 旧系统盘点、复用/重构/废弃分类、P0–P4 迁移、回退 |
 | [`implementation-roadmap.md`](implementation-roadmap.md) | R0–R7 建设顺序、依赖、验收门、性能方案 |
 | [`test-plan.md`](test-plan.md) | 15 项验收矩阵（输入/预期/失败条件/是否真实执行/环境） |
-| [`risk-register.md`](risk-register.md) | 20 条风险、6 个待决定事项、4 个设计争议 |
+| [`risk-register.md`](risk-register.md) | 31 条风险、6 个待决定事项、4 个设计争议 |
+| [`g3/`](g3/) | G3 独立进程实验（authority / replica / worker、链式持久化、密钥、假外部工具、7 个测试文件 29 项），见 [`g3/README.md`](g3/README.md) |
+| [`report-round2.md`](report-round2.md) · [`report-round3.md`](report-round3.md) · [`report-round4.md`](report-round4.md) · [`report-round5.md`](report-round5.md) | 第二至五轮修订报告；第五轮含 G3、C08/C09/C10 验证与故障注入记录 |
 
 ## 3. 核心结论
 
@@ -47,10 +50,17 @@
 ## 4. 怎么验
 
 ```bash
-node docs/design/stage7/schemas/validate.mjs        # 正例 16/16，负例 9/9 被拒
+node docs/design/stage7/schemas/validate.mjs        # 正例 17/17，负例 21/21 被拒
 node docs/design/stage7/schemas/ajv-check.mjs       # 用 ajv 8.20.0 交叉复核；找不到时输出 SKIP
-node --test docs/design/stage7/protocol-tests/sync-cursor.test.mjs   # 同步协议 9/9
+node docs/design/stage7/schemas/consistency-check.mjs  # 跨文档一致性检查
+node --test docs/design/stage7/schemas/checker-mutations.test.mjs  # 检查器变异自测 9 项
+node --test docs/design/stage7/protocol-tests/sync-cursor.test.mjs # 同步游标 18 项
+node --test docs/design/stage7/protocol-tests/transitions.test.mjs # 状态迁移白名单 4 项
 ```
+
+v4 协议测试按文件跑（Windows 上 `node --test` 传目录会报 `MODULE_NOT_FOUND`）：
+`docs/design/stage7/protocol-tests/v4/` 下 `cursor.test.mjs`、`ledger.test.mjs`、`wire.test.mjs` 共 38 项。
+G3 独立进程测试逐文件运行命令见 [`g3/README.md`](g3/README.md)（7 个文件 29 项）。
 
 校验器是零依赖实现，ajv 是本机 `.tmp/` 里已有的包，`ajv-check.mjs` 找不到时明确输出 `SKIP`，
 不会假装通过。负例在 [`schemas/negatives/`](schemas/negatives/)，每个文件对应一条「必须被拒」的记录。
@@ -59,14 +69,16 @@ node --test docs/design/stage7/protocol-tests/sync-cursor.test.mjs   # 同步协
 
 | 交付物 | 状态 |
 | --- | --- |
-| README / architecture / module-specifications / data-model | 完成 |
-| revision-model / state-transitions | 第二轮新增，完成 |
-| schemas（Schema + 校验器 + 9 负例 + ajv 交叉检查 + 样例） | 完成，正例 16/16、负例 9/9 被拒、ajv 结论一致 |
-| protocol-tests（同步游标） | 完成，9/9 通过 |
-| protocols / security-and-governance | 第二轮修订完成 |
+| README / architecture / module-specifications / data-model | 完成（第三、四轮随 Schema 修订） |
+| revision-model / state-transitions | 第二轮新增，第三轮与 Schema 对齐，完成 |
+| schemas（Schema + 校验器 + 21 负例 + ajv 交叉检查 + 变异自测 + 一致性检查 + 样例） | 完成；正例 17/17、负例 21/21 被拒、ajv 8.20.0 结论一致、检查器变异 9 项通过、一致性检查 OK |
+| protocol-tests/v4 协议测试（ledger / wire / cursor） | 完成，38 项通过 |
+| protocols / security-and-governance | 第三、四轮修订完成（哈希覆盖安全字段、epoch 三分支、revision/同步序号/ack 三分） |
 | migration-plan / implementation-roadmap | 完成，第二轮未改动 |
-| test-plan / risk-register / decisions | 完成，第二轮补条目 |
-| 代码实现 | **不在本阶段范围**，仅契约与协议参考实现 |
+| test-plan / risk-register / decisions | 第四轮更新；第五轮补 R-26…R-31 |
+| G2 单进程验收（C01–C07） | 完成（v4 38 项） |
+| G3 独立进程验收（C08/C09/C10） | **实验层完成**（分支 `stage7-g3`，29 项通过，待清宁独立审查，未合并 `main`） |
+| G4 生产环境验证 | 未开始 |
 | 生产接入 | 阻塞，需用户批准（见 risk-register Q-1…Q-6） |
 
 ## 6. 与实验层的关系

@@ -1,0 +1,134 @@
+// G3 测试辅助：启动/控制/终止真实 Node 子进程，收集其实际输出作为执行记录。
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+export const workerPath = path.resolve(here, '../lib/worker.mjs');
+
+export function makeTempDir(prefix = 'g3-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+export class WorkerProc {
+  constructor({ role, dir, instance, owner, peerPort, extra = [] }) {
+    this.role = role;
+    this.dir = dir;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.readyResolve = null;
+    this.ready = new Promise((res) => { this.readyResolve = res; });
+    this.exited = false;
+    this.exitInfo = null;
+    this.stderr = '';
+    const args = [workerPath, '--role', role, '--dir', dir];
+    if (instance) args.push('--instance', instance);
+    if (owner) args.push('--owner', owner);
+    if (peerPort !== undefined) args.push('--peer-port', String(peerPort));
+    args.push(...extra);
+    this.child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.pid = this.child.pid;
+    const rl = readline.createInterface({ input: this.child.stdout });
+    rl.on('line', (line) => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if (msg.event === 'ready') { this.readyResolve(msg); return; }
+      if (msg.id !== undefined && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id); this.pending.delete(msg.id); p.resolve(msg);
+      }
+    });
+    this.child.stderr.on('data', (d) => { this.stderr += d.toString('utf8'); });
+    this.child.on('exit', (code, signal) => {
+      this.exited = true;
+      this.exitInfo = { code, signal };
+      for (const [, p] of this.pending) p.resolve({ ok: false, exited: true, code, signal });
+      this.pending.clear();
+    });
+  }
+
+  send(cmd, { timeoutMs = 8000 } = {}) {
+    if (this.exited) return Promise.resolve({ ok: false, exited: true });
+    const id = this.nextId++;
+    const payload = { ...cmd, cid: id };
+    return new Promise((resolve) => {
+      const t = setTimeout(() => {
+        if (this.pending.has(id)) { this.pending.delete(id); resolve({ ok: false, timeout: true, cmd }); }
+      }, timeoutMs);
+      this.pending.set(id, { resolve: (v) => { clearTimeout(t); resolve(v); } });
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    });
+  }
+
+  kill() {
+    if (!this.exited) this.child.kill('SIGKILL');
+  }
+
+  waitExit(timeoutMs = 5000) {
+    if (this.exited) return Promise.resolve(this.exitInfo);
+    return new Promise((resolve) => {
+      const t = setTimeout(() => resolve({ timeout: true }), timeoutMs);
+      this.child.once('exit', (code, signal) => { clearTimeout(t); resolve({ code, signal }); });
+    });
+  }
+
+  async stop() {
+    if (this.exited) return;
+    try { await this.send({ cmd: 'shutdown' }, { timeoutMs: 1500 }); } catch { /* ignore */ }
+    if (!this.exited) this.kill();
+    await this.waitExit(3000);
+  }
+}
+
+export async function startAuthority(dir, opts = {}) {
+  const a = new WorkerProc({ role: 'authority', dir, instance: 'ins_A', owner: 'idn_owner_A', ...opts });
+  const ready = await a.ready;
+  a.port = ready.port;
+  a.pid = ready.pid;
+  return a;
+}
+
+export async function startReplica(dir, port, opts = {}) {
+  const b = new WorkerProc({ role: 'replica', dir, peerPort: port, instance: 'ins_B', ...opts });
+  await b.ready;
+  // 等识别完成（连接后 A 立即发 identified）
+  await new Promise((r) => setTimeout(r, 60));
+  return b;
+}
+
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function startPair(prefix = 'g3-') {
+  const base = makeTempDir(prefix);
+  const aDir = path.join(base, 'a');
+  const bDir = path.join(base, 'b');
+  const a = await startAuthority(aDir);
+  const b = await startReplica(bDir, a.port);
+  const pair = {
+    base, aDir, bDir, a, b, port: a.port,
+    async cleanup() { await pair.b?.stop(); await pair.a?.stop(); },
+  };
+  return pair;
+}
+
+export async function commitRaw(a, id, text = 'hello') {
+  const r = await a.send({
+    cmd: 'commit',
+    op: {
+      op_id: `op-${id}`, kind: 'raw_event', id, op: 'create',
+      payload: { content: { text }, actor: { kind: 'user', id: 'p_owner' }, event_time: '2026-12-14T10:00:00+08:00' },
+    },
+  });
+  if (!r.ok) throw new Error(`commit failed: ${JSON.stringify(r)}`);
+  return r.result;
+}
+
+export async function restartAuthority(aDir, port) {
+  return startAuthority(aDir, { extra: ['--port', String(port)] });
+}
+
+export async function restartReplica(bDir, port) {
+  return startReplica(bDir, port);
+}
