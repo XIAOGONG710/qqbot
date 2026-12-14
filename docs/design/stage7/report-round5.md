@@ -176,7 +176,7 @@ node --test --test-force-exit docs/design/stage7/g3/test/robustness.test.mjs
 
 - 全部改动在分支 `stage7-g3`，`main` 未动（基线 `38a13296`）。
 - 实验目录完全独立：删 `docs/design/stage7/g3/` 即移除本轮新增实现与测试；文档更新用 `git revert <本轮提交>` 恢复。
-- 本轮提交 SHA 见文末/提交记录（推送后补记）；回退命令：`git revert <commit>` 或直接删除分支 `stage7-g3`（不保留提交时）。
+- 本轮提交：`aa89c507`（`docs(stage7): G3 独立进程实验、C08/C09/C10 验证与第五轮报告`），已推送 `origin/stage7-g3`；回退命令：`git revert aa89c507` 或直接删除分支 `stage7-g3`（不保留提交时）。
 - 未执行任何生产代码修改、数据迁移或不可逆操作。
 
 ## 11. 四个最终回答
