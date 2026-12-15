@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalValue } from '../../protocol-tests/v4/hash.mjs';
-import { Receiver, keyOf } from '../../protocol-tests/v4/cursor.mjs';
+import { Receiver, keyOf, retractionDigest } from '../../protocol-tests/v4/cursor.mjs';
 import { verifyBatch, makeAck } from '../../protocol-tests/v4/wire.mjs';
 import {
   generateSigningKeyPair, sealMessage, openMessage, verifyKeyPairMatch, verifyDeviceChain, devicesRegressed,
@@ -20,7 +20,8 @@ import {
 } from './durable.mjs';
 
 export class Replica {
-  constructor({ dir, instance = 'ins_B', peerInstance = 'ins_A', trustAnchor = null }) {
+  constructor({ dir, instance = 'ins_B', peerInstance = 'ins_A', trustAnchor = null, owner = null }) {
+    this.owner = owner;
     this.dir = dir;
     this.instance = instance;
     this.peerInstance = peerInstance;
@@ -188,6 +189,7 @@ export class Replica {
     // identified 必须带 instance；key_update 可不带，带了就必须一致
     if (msgType === 'identified') {
       if (body.instance !== this.peerInstance) return 'instance_mismatch';
+      if (this.owner && body.owner !== this.owner) return 'owner_mismatch';
     } else if (body.instance !== undefined && body.instance !== this.peerInstance) {
       return 'instance_mismatch';
     }
@@ -248,7 +250,15 @@ export class Replica {
     if (msg.type === 'propose_result' || msg.type === 'noop' || msg.type === 'error') {
       const open = openMessage(msg, this.resolverForPeer());
       if (!open.ok) { this.lastError = { code: open.code, at: Date.now() }; return { type: 'error', code: open.code }; }
-      return { type: 'peer_notice', notice: open.body };
+      const n = open.body;
+      if (n.type === 'noop' && n.reason === 'caught-up'
+          && ((this.owner && n.owner !== this.owner)
+            || n.after_seq !== this.receiver.lastAppliedSeq || n.built_seq !== n.after_seq
+            || n.auth_epoch !== this.receiver.authEpoch
+            || n.retraction_digest !== retractionDigest(this.receiver.records.values()))) {
+        return this.#rejectPeer('governance_mismatch');
+      }
+      return { type: 'peer_notice', notice: n };
     }
     return null;
   }

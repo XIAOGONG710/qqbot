@@ -9,14 +9,13 @@
 // 只用于实验，不接生产。所有状态落在各自数据目录，重启从日志/快照恢复。
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { canonicalValue } from '../../protocol-tests/v4/hash.mjs';
 import { toWire, makeBatch, verifyBatch, makeAck, verifyAck } from '../../protocol-tests/v4/wire.mjs';
 import { canTransition } from '../../protocol-tests/v4/lifecycle.mjs';
-import { retractionBlocks } from '../../protocol-tests/v4/cursor.mjs';
+import { retractionBlocks, retractionDigest } from '../../protocol-tests/v4/cursor.mjs';
 import {
   generateSigningKeyPair, generateDataKey, sealMessage, openMessage, DataKeyRing,
-  verifyKeyPairMatch, makeKeyRotationCertificate,
+  verifyKeyPairMatch, makeKeyRotationCertificate, grantText, signText, verifyGrant,
 } from './keys.mjs';
 import {
   ensureDir, writeJsonSnapshot, readJsonSnapshot, appendLog, readChainLog, makeLogEntry, sha256Hex,
@@ -485,24 +484,17 @@ export class Authority {
   // ---------- 授权（C09）----------
   // 授权记录签名：用 owner 的当前身份私钥对授权内容规范化后签名。
   grantSignedPayload(payload, grantId = payload?.grant_id ?? '') {
-    const { grantee, scope, purpose, state, grant_epoch, expires_at } = payload ?? {};
-    return canonicalValue({ grant_id: grantId, grantee, scope, purpose, state, grant_epoch, expires_at });
+    return grantText(payload, grantId);
   }
 
   signGrantPayload(payload, grantId = payload?.grant_id ?? '') {
     const text = this.grantSignedPayload(payload, grantId);
     const sk = this.currentSigningKey();
-    return { grant_sig: crypto.sign(null, Buffer.from(text, 'utf8'), crypto.createPrivateKey(sk.private_key)).toString('base64'), grant_key_id: sk.key_id };
+    return { grant_sig: signText(sk.private_key, text), grant_key_id: sk.key_id };
   }
 
   verifyGrantSignature(payload, { now = nowMs(), grantId = payload?.grant_id ?? '' } = {}) {
-    if (!payload.grant_sig || !payload.grant_key_id) return { ok: false, code: 'grant_unsigned' };
-    const d = this.devices.find((x) => x.key_id === payload.grant_key_id);
-    if (!d) return { ok: false, code: 'grant_unknown_key' };
-    if (d.status === 'retired' && d.valid_until !== null && now > d.valid_until) return { ok: false, code: 'grant_key_expired' };
-    const text = this.grantSignedPayload(payload, grantId);
-    const ok = crypto.verify(null, Buffer.from(text, 'utf8'), crypto.createPublicKey(d.public_key), Buffer.from(payload.grant_sig, 'base64'));
-    return ok ? { ok: true } : { ok: false, code: 'grant_bad_signature' };
+    return verifyGrant(payload, grantId, this.devices, now);
   }
 
   #checkAuth(auth) {
@@ -688,7 +680,11 @@ export class Authority {
         return sealMessage({ type: 'noop', reason: r.reason ?? 'not-sent' }, this.currentSigningKey());
       }
       if (after !== this.stream.ackedSeq) return this.#pullError('progress_not_acked', String(this.stream.ackedSeq));
-      return sealMessage({ type: 'noop', reason: 'caught-up', after_seq: after, built_seq: maxBuilt, authority_seq: this.seq }, this.currentSigningKey());
+      return sealMessage({
+        type: 'noop', reason: 'caught-up', after_seq: after, built_seq: maxBuilt, authority_seq: this.seq,
+        owner: this.owner, request_id: b.request_id ?? null,
+        auth_epoch: this.authEpoch, retraction_digest: retractionDigest(this.objects.values()),
+      }, this.currentSigningKey());
     }
     const target = after + 1;
     const pendingTarget = this.stream.pending.find((p) => p.seq === target);
@@ -783,7 +779,10 @@ export class Authority {
     } else {
       this.received.push({ kind: 'hello', ok: false, code: 'peer_not_paired', key_id: msg.key_id });
     }
-    return sealMessage({ type: 'identified', devices: this.devices, auth_epoch: this.authEpoch, instance: this.instance }, this.currentSigningKey());
+    return sealMessage({
+      type: 'identified', devices: this.devices, auth_epoch: this.authEpoch, instance: this.instance,
+      owner: this.owner,
+    }, this.currentSigningKey());
   }
 
   #peerResolver() {
@@ -800,9 +799,14 @@ export class Authority {
     try {
       this.#checkAuth({ grant_id: b.grant_id, grant_epoch: b.grant_epoch, auth_epoch: b.auth_epoch });
       const grant = this.get('authorization', b.grant_id);
-      const scope = grant?.payload.scope ?? [];
+      const paired = this.peers.get(msg.key_id)?.instance;
+      if (!paired || b.sender !== paired || grant.payload.grantee !== paired) {
+        throw new Conflict('grantee-mismatch');
+      }
+      if (!this.readable('authorization', grant.id)) throw new Conflict('grant-retracted');
+      const { scope, purpose } = grant.payload;
       const needKind = b.op?.kind;
-      if (Array.isArray(scope) && !scope.includes(needKind) && !scope.includes('*')) {
+      if (purpose === 'memory:read' || !Array.isArray(scope) || (!scope.includes(needKind) && !scope.includes('*'))) {
         throw new Conflict('scope-denied', { needKind, scope });
       }
       const result = this.commit(b.op);
@@ -822,7 +826,7 @@ export class Authority {
     }
     if (msg.type === 'propose') {
       const res = this.#onPropose(msg);
-      return sealMessage({ type: 'propose_result', propose: res }, this.currentSigningKey());
+      return sealMessage({ type: 'propose_result', request_id: msg.request_id ?? null, propose: res }, this.currentSigningKey());
     }
     if (msg.type === 'fetch_keys') {
       const open = openMessage(msg, this.#peerResolver());

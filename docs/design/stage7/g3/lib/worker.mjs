@@ -8,6 +8,7 @@
 // 测试进程通过 stdin/stdout 的 NDJSON 指令控制子进程（不属于协议通道）。
 // 故障注入：子进程在指定点用 process.kill(pid, 'SIGKILL') 真实终止自己，由测试进程重启它。
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -16,6 +17,7 @@ import { Replica } from './replica.mjs';
 import { FakeTool } from './fake-tool.mjs';
 import { sealMessage } from './keys.mjs';
 import { ensureDir } from './durable.mjs';
+import { memoryView } from './memory.mjs';
 
 function parseArgs(argv) {
   const out = {};
@@ -80,8 +82,10 @@ if (role === 'authority') {
     peerSocket = socket;
     auth.socket = socket;
     let buf = '';
+    // TCP 分段可能落在一个 UTF-8 字符中间。两端都使用流式解码，避免改变已签正文。
+    socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += chunk;
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, idx);
@@ -136,6 +140,10 @@ if (role === 'authority') {
         reply(id, { ok: true, holdAck: auth.holdAck });
       } else if (cmd.cmd === 'status') {
         reply(id, { ok: true, status: auth.status() });
+      } else if (cmd.cmd === 'memory') {
+        reply(id, memoryView({
+          records: auth.objects.values(), readable: (kind, id) => auth.readable(kind, id), localOwner: auth.owner,
+        }, cmd));
       } else if (cmd.cmd === 'get') {
         const rec = auth.get(cmd.kind, cmd.id);
         reply(id, { ok: true, record: rec ? structuredClone(rec) : null, readable: auth.readable(cmd.kind, cmd.id) });
@@ -216,13 +224,15 @@ if (role === 'authority') {
       process.exit(2);
     }
   }
-  const rep = new Replica({ dir, instance, peerInstance: args['peer-instance'] ?? 'ins_A', trustAnchor });
+  // 不带 --owner 的旧 G3 进程只用于本地诊断，不能向模型提供上下文。
+  const owner = args.owner ?? null;
+  const rep = new Replica({ dir, instance, peerInstance: args['peer-instance'] ?? 'ins_A', trustAnchor, owner });
   const host = args['peer-host'] ?? '127.0.0.1';
   const port = Number(args['peer-port']);
   let socket = null;
   let connectWaiter = null;
   let pullWaiter = null;
-  let proposeWaiter = null;
+  const proposals = new Map();
   let recvBuffer = '';
 
   function handlePeerMessage(msg) {
@@ -261,20 +271,27 @@ if (role === 'authority') {
     }
     if (msg.type === 'propose_result') {
       const r = rep.handleMessage(msg);
-      if (proposeWaiter) { const w = proposeWaiter; proposeWaiter = null; w.resolve(r?.notice ?? { ok: false }); }
+      const notice = r?.notice;
+      if (notice) proposals.get(notice.request_id)?.(notice);
       return null;
     }
     if (msg.type === 'noop') {
       if (pullWaiter) {
         const w = pullWaiter; pullWaiter = null;
-        w.resolve({ ok: true, noop: true, reason: msg.reason ?? null, after_seq: msg.after_seq ?? null, built_seq: msg.built_seq ?? null });
+        const checked = rep.handleMessage(msg);
+        if (checked?.type !== 'peer_notice') w.resolve({ ok: false, error: checked?.code ?? 'bad_notice' });
+        else if (checked.notice.reason === 'caught-up' && checked.notice.request_id !== w.requestId) {
+          w.resolve({ ok: false, error: 'pull_mismatch' });
+        } else {
+          const { reason, after_seq, built_seq } = checked.notice;
+          w.resolve({ ok: true, noop: true, reason, after_seq, built_seq });
+        }
       }
       return null;
     }
     if (msg.type === 'error') {
       if (connectWaiter) { const w = connectWaiter; connectWaiter = null; w.resolve({ ok: false, code: msg.code ?? 'peer_rejected' }); }
       if (pullWaiter) { const w = pullWaiter; pullWaiter = null; w.resolve({ ok: false, error: msg.code }); }
-      if (proposeWaiter) { const w = proposeWaiter; proposeWaiter = null; w.resolve({ ok: false, code: msg.code }); }
       return null;
     }
     return null;
@@ -290,7 +307,7 @@ if (role === 'authority') {
     const info = rep.lastBatchInfo();
     const stream = info.stream ?? `${rep.peerInstance}->${instance}`;
     const body = {
-      type: 'pull',
+      type: 'pull', request_id: randomUUID(),
       after_seq: rep.receiver.lastAppliedSeq,
       auth_epoch: rep.receiver.authEpoch,
       sender: instance,
@@ -304,13 +321,25 @@ if (role === 'authority') {
     }
     return new Promise((resolve) => {
       const t = setTimeout(() => { if (pullWaiter) pullWaiter = null; resolve({ ok: false, timeout: true }); }, 5000);
-      pullWaiter = { resolve: (v) => { clearTimeout(t); resolve(v); } };
+      pullWaiter = { requestId: body.request_id, resolve: (v) => { clearTimeout(t); resolve(v); } };
     });
   }
 
   // 连续拉取到对方明确回 caught-up 为止；任何报错/不一致立即停下并阻塞读取与新动作，
   // 只有重新追平才解除。不看「对方发了个 noop」就当成追平。
-  async function pullLoop(timeoutMs = 15000) {
+  // 套接字只有一个 pullWaiter。每次检索排队后发起自己的追平，避免复用上次确认。
+  let pullQueue = Promise.resolve();
+  function enqueuePull(run) {
+    const result = pullQueue.then(run);
+    pullQueue = result.catch(() => {});
+    return result;
+  }
+
+  function pullLoop(timeoutMs) {
+    return enqueuePull(() => pullUntilCurrent(timeoutMs));
+  }
+
+  async function pullUntilCurrent(timeoutMs = 15000) {
     const started = Date.now();
     let last = null;
     for (let round = 0; round < 500; round++) {
@@ -344,6 +373,7 @@ if (role === 'authority') {
 
   function connect() {
     return new Promise((resolve) => {
+      if (owner) rep.markSyncBlocked('needs_pull');
       socket = net.connect(port, host);
       socket.on('connect', () => {
         recvBuffer = '';
@@ -351,8 +381,9 @@ if (role === 'authority') {
         sendSigned({ type: 'hello', instance, key_id: rep.sig.key_id, public_key: rep.sig.public_key });
         connectWaiter = { resolve };
       });
+      socket.setEncoding('utf8');
       socket.on('data', (chunk) => {
-        recvBuffer += chunk.toString('utf8');
+        recvBuffer += chunk;
         let idx;
         while ((idx = recvBuffer.indexOf('\n')) >= 0) {
           const line = recvBuffer.slice(0, idx);
@@ -380,6 +411,22 @@ if (role === 'authority') {
     try {
       if (cmd.cmd === 'status') reply(id, { ok: true, status: rep.status() });
       else if (cmd.cmd === 'read') reply(id, { ok: true, ...rep.read(cmd.kind, cmd.id) });
+      else if (cmd.cmd === 'memory') {
+        if (!owner) { reply(id, { ok: false, code: 'memory_owner_required' }); return; }
+        if (cmd.owner !== owner) { reply(id, { ok: false, code: 'invalid_memory_scope' }); return; }
+        const sync = await pullLoop();
+        if (!sync.caughtUp || rep.syncBlocked || !socket || socket.destroyed) {
+          reply(id, { ok: false, code: 'sync_blocked' });
+          return;
+        }
+        reply(id, {
+          caughtUp: true, after_seq: sync.after_seq,
+          ...memoryView({
+            records: rep.receiver.records.values(), readable: (kind, id) => rep.receiver.readable(kind, id),
+            devices: rep.peerDevices,
+          }, cmd),
+        });
+      }
       else if (cmd.cmd === 'list') {
         if (rep.syncBlocked) { reply(id, { ok: false, code: 'sync_blocked', detail: rep.syncBlocked }); }
         else {
@@ -395,7 +442,7 @@ if (role === 'authority') {
       else if (cmd.cmd === 'pull') { reply(id, await pullLoop(Number(cmd.timeoutMs ?? 15000))); }
       else if (cmd.cmd === 'pull_custom') {
         // 测试钩子：带覆盖字段发一次 pull（验证 A 侧校验与 B 侧追不平暂停），不循环
-        const r = await sendPull(cmd.overrides ?? {});
+        const r = await enqueuePull(() => sendPull(cmd.overrides ?? {}));
         if (!r.ok) { rep.markSyncBlocked(r.error ?? 'peer_rejected', r); reply(id, r); }
         else if (r.noop && r.reason === 'caught-up') { rep.clearSyncBlocked({ after_seq: r.after_seq }); reply(id, r); }
         else if (r.noop) { rep.markSyncBlocked(`sync_${r.reason ?? 'not_caught_up'}`, r); reply(id, { ok: false, error: `sync_${r.reason ?? 'not_caught_up'}` }); }
@@ -407,17 +454,36 @@ if (role === 'authority') {
         // 第七轮 P0-2：同步历史对不上/未追平时暂停新动作，直到重新追平；
         // 未配对（unknown_key）等身份类拒绝不算「未追平」，仍交给 A 回 propose_result。
         const syncHistoryCodes = new Set(['history_mismatch', 'progress_ahead', 'progress_not_acked', 'incarnation_mismatch',
+          'needs_pull', 'governance_mismatch', 'pull_mismatch',
           'stream_mismatch', 'gap', 'conflict', 'batch_hash_mismatch', 'record_hashes_mismatch', 'sync_timeout', 'sync_rounds_exceeded']);
-        if (rep.syncBlocked && syncHistoryCodes.has(rep.syncBlocked)) { reply(id, { ok: false, error: 'sync_blocked', detail: rep.syncBlocked }); return; }
-        const p = new Promise((resolve) => {
-          const t = setTimeout(() => { if (proposeWaiter) proposeWaiter = null; resolve({ ok: false, timeout: true }); }, 5000);
-          proposeWaiter = { resolve: (v) => { clearTimeout(t); resolve(v); } };
-        });
+        // 旧测试可显式提交历史版本。工作窗口从刚追平的 B 取实际版本，不补默认值。
+        let grantEpoch = cmd.grant_epoch, authEpoch = cmd.auth_epoch;
+        if (cmd.current_task === true) {
+          if (!owner || cmd.op?.kind !== 'task' || !['create', 'update', 'state'].includes(cmd.op.op)) {
+            reply(id, { ok: false, code: 'invalid_task' }); return;
+          }
+          const sync = await pullLoop();
+          if (!sync.caughtUp || rep.syncBlocked) { reply(id, { ok: false, code: 'sync_blocked' }); return; }
+          const g = rep.read('authorization', cmd.grant_id).record;
+          if (g?.payload.purpose !== 'task:write') { reply(id, { ok: false, code: 'task_grant_required' }); return; }
+          grantEpoch = g.payload.grant_epoch;
+          authEpoch = rep.receiver.authEpoch;
+        }
+        if (rep.syncBlocked && (owner || syncHistoryCodes.has(rep.syncBlocked))) {
+          reply(id, { ok: false, error: 'sync_blocked', detail: rep.syncBlocked }); return;
+        }
+        const requestId = randomUUID();
         const sent = sendSigned({
-          type: 'propose', sender: instance, op: cmd.op,
-          grant_id: cmd.grant_id, grant_epoch: cmd.grant_epoch, auth_epoch: cmd.auth_epoch,
+          type: 'propose', request_id: requestId, sender: instance, op: cmd.op,
+          grant_id: cmd.grant_id, grant_epoch: grantEpoch, auth_epoch: authEpoch,
         });
-        reply(id, sent ? await p : { ok: false, error: 'not-connected' });
+        if (!sent) { reply(id, { ok: false, error: 'not-connected' }); return; }
+        const result = await new Promise(resolve => {
+          const finish = value => { clearTimeout(timer); proposals.delete(requestId); resolve(value); };
+          const timer = setTimeout(() => finish({ ok: false, timeout: true }), 5000);
+          proposals.set(requestId, finish);
+        });
+        reply(id, result);
       } else if (cmd.cmd === 'shutdown') { reply(id, { ok: true }); if (socket) socket.destroy(); process.exit(0); }
       else reply(id, { ok: false, code: 'unknown-command' });
     } catch (e) {

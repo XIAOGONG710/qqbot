@@ -7,6 +7,7 @@
 //   ACK —— 连续且已持久处理的最高 seq，只认这个前缀。
 // 第三轮把“见过的最大 rev”当 ACK 用，于是冲突被跳过也报 3；本轮禁止。
 import { verifyBatch, verifyWireRecord, makeAck, WireError } from './wire.mjs';
+import { canonicalValue, sha256Hex } from './hash.mjs';
 
 export const SYNC_KINDS = new Set([
   'raw_event', 'claim', 'episode', 'authorization', 'retraction', 'task',
@@ -62,6 +63,17 @@ export function retractionBlocks(records, kind, id) {
     if (target && target.kind === kind && target.id === id) return true;
   }
   return false;
+}
+
+// 授权代次不随撤回正文而变化。另比对禁读目标集合，避免清理进度影响结果。
+export function retractionDigest(records) {
+  const targets = new Set();
+  for (const rec of records) {
+    if (rec.kind !== 'retraction') continue;
+    const t = rec.payload.target;
+    targets.add(canonicalValue([t.kind, t.id]));
+  }
+  return sha256Hex(canonicalValue([...targets].sort()));
 }
 
 // ---------- 接收端 ----------

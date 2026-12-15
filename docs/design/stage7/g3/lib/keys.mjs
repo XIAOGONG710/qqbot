@@ -32,6 +32,23 @@ export function verifyText(publicKeyPem, text, sigB64) {
   }
 }
 
+// A 与 B 使用相同的规范化和验签。能否用于本次读取还要核对用途、范围与期限。
+export function grantText(payload, grantId) {
+  const { grantee, scope, purpose, state, grant_epoch, expires_at } = payload;
+  return canonicalValue({ grant_id: grantId, grantee, scope, purpose, state, grant_epoch, expires_at });
+}
+
+export function verifyGrant(payload, grantId, devices, now = Date.now()) {
+  if (!payload.grant_sig || !payload.grant_key_id) return { ok: false, code: 'grant_unsigned' };
+  const d = devices.find(x => x.key_id === payload.grant_key_id);
+  if (!d || !['active', 'retired'].includes(d.status)) return { ok: false, code: 'grant_unknown_key' };
+  if (d.status === 'retired' && d.valid_until !== null && now > d.valid_until) {
+    return { ok: false, code: 'grant_key_expired' };
+  }
+  return verifyText(d.public_key, grantText(payload, grantId), payload.grant_sig)
+    ? { ok: true } : { ok: false, code: 'grant_bad_signature' };
+}
+
 // 磁盘密钥记录自检：私钥能签、公钥能验，防止半截/错配密钥被当成有效身份。
 export function verifyKeyPairMatch(sk) {
   if (!sk || typeof sk.public_key !== 'string' || typeof sk.private_key !== 'string') return false;

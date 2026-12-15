@@ -9,8 +9,22 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const workerPath = path.resolve(here, '../lib/worker.mjs');
 
+const ownedLabs = new Set();
 export function makeTempDir(prefix = 'g3-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (prefix.startsWith('g3-r8-')) ownedLabs.add(dir);
+  return dir;
+}
+
+// 只允许清理本进程创建且仍在临时目录下的独立第八轮夹具。
+export function disposeLab(dir) {
+  if (!ownedLabs.has(dir) || fs.lstatSync(dir).isSymbolicLink()) throw new Error('not_lab_dir');
+  const actual = fs.realpathSync(dir);
+  if (path.dirname(actual) !== fs.realpathSync(os.tmpdir()) || !path.basename(actual).startsWith('g3-r8-')) {
+    throw new Error('not_lab_dir');
+  }
+  fs.rmSync(actual, { recursive: true, maxRetries: 3 });
+  ownedLabs.delete(dir);
 }
 
 export class WorkerProc {
@@ -29,7 +43,10 @@ export class WorkerProc {
     if (owner) args.push('--owner', owner);
     if (peerPort !== undefined) args.push('--peer-port', String(peerPort));
     args.push(...extra);
-    this.child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    // 子进程只需本机临时目录和基础系统路径，不传模型凭据与用户配置。
+    const env = Object.fromEntries(Object.entries(process.env)
+      .filter(([name]) => /^(SystemRoot|WINDIR|PATH|TMP|TEMP|TMPDIR|LANG|TZ)$/i.test(name)));
+    this.child = spawn(process.execPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.pid = this.child.pid;
     const rl = readline.createInterface({ input: this.child.stdout });
     rl.on('line', (line) => {
@@ -114,12 +131,13 @@ export async function startReplica(dir, port, opts = {}) {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function startPair(prefix = 'g3-') {
+export async function startPair(prefix = 'g3-', { owner, disposable = false } = {}) {
   const base = makeTempDir(prefix);
   const aDir = path.join(base, 'a');
   const bDir = path.join(base, 'b');
-  const a = await startAuthority(aDir);
-  const b = await startReplica(bDir, a.port);
+  const opts = owner ? { owner } : {};
+  const a = await startAuthority(aDir, opts);
+  const b = await startReplica(bDir, a.port, opts);
   // 带外配对：owner 把 B 的公钥登记进 A（B 的 hello 在配对前已经拿到 A 的签名设备表，但 A 还不接受 B 的写操作）
   const bKeys = JSON.parse(fs.readFileSync(path.join(bDir, 'keys.json'), 'utf8'));
   const paired = await a.send({ cmd: 'pair_peer', key_id: bKeys.sig.key_id, public_key: bKeys.sig.public_key, instance: 'ins_B' });
@@ -127,7 +145,14 @@ export async function startPair(prefix = 'g3-') {
   b.paired = paired.peer;
   const pair = {
     base, aDir, bDir, a, b, port: a.port, trustAnchor: a.anchor,
-    async cleanup() { await pair.b?.stop(); await pair.a?.stop(); },
+    async cleanup() {
+      await pair.b?.stop();
+      await pair.a?.stop();
+      if (disposable) {
+        anchors.delete(pair.port);
+        disposeLab(base);
+      }
+    },
   };
   return pair;
 }
@@ -144,10 +169,10 @@ export async function commitRaw(a, id, text = 'hello') {
   return r.result;
 }
 
-export async function restartAuthority(aDir, port) {
-  return startAuthority(aDir, { extra: ['--port', String(port)] });
+export async function restartAuthority(aDir, port, opts = {}) {
+  return startAuthority(aDir, { ...opts, extra: ['--port', String(port)] });
 }
 
-export async function restartReplica(bDir, port) {
-  return startReplica(bDir, port);
+export async function restartReplica(bDir, port, opts = {}) {
+  return startReplica(bDir, port, opts);
 }
