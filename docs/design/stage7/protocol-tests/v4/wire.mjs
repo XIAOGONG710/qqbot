@@ -125,10 +125,12 @@ function requireFields(wire) {
     const [field, allowed] = STATES[wire.kind];
     if (!allowed.includes(p[field])) throw new WireError('bad_state', `${wire.kind}.${field}=${p[field]}`);
   }
+  if (wire.kind === 'claim' && Object.hasOwn(p, 'state')) {
+    throw new WireError('claim_state_field_forbidden', `${wire.id}: claim 只以 status 为业务状态`);
+  }
   // 规范化字段必须与 payload 一致，否则说明有人分别改了信封与正文。
   const proj = projectionOf(wire);
   for (const k of Object.keys(proj)) {
-    if (k === 'state' && wire.kind === 'claim') continue;
     if ((wire[k] ?? null) !== (proj[k] ?? null)) {
       throw new WireError('projection_mismatch', `${k}: 信封 ${wire[k]} != payload ${proj[k]}`);
     }

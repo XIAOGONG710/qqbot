@@ -52,6 +52,18 @@ export class Sender {
   }
 }
 
+// 撤回意图提交即禁读，且禁读只增不减：撤回记录无论处于 pending/revoking/failed/withdrawn/
+// destroying/destroyed/superseded 任何一种状态，都不得让目标重新可读。重复撤回、重试、完成
+// 或旧版本重放（目标 rev 向后）都命中同一条规则。
+export function retractionBlocks(records, kind, id) {
+  for (const rec of records) {
+    if (!rec || rec.kind !== 'retraction') continue;
+    const target = rec.payload?.target;
+    if (target && target.kind === kind && target.id === id) return true;
+  }
+  return false;
+}
+
 // ---------- 接收端 ----------
 export class Receiver {
   constructor({ instance }) {
@@ -190,14 +202,8 @@ export class Receiver {
     const w = this.records.get(`${kind}\u0000${id}`);
     if (!w || w.deleted) return false;
     if (w.kind === 'retraction') return false; // 撤回意图本身不能当正文读
-    // 撤回意图提交即禁读（不是等密钥清理完成）。
-    for (const rec of this.records.values()) {
-      if (rec.kind !== 'retraction') continue;
-      const target = rec.payload?.target;
-      if (target && target.kind === kind && target.id === id) {
-        if (['pending', 'revoking', 'destroying', 'destroyed'].includes(rec.payload.state)) return false;
-      }
-    }
+    // 撤回意图提交即禁读（不是等密钥清理完成）；状态只增不减，任何状态都不解除禁读。
+    if (retractionBlocks(this.records.values(), kind, id)) return false;
     return true;
   }
 

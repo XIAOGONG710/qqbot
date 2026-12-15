@@ -1,0 +1,327 @@
+### docs/design/stage7/g3/test/auth.test.mjs
+✔ C09 跨进程授权：签名授权可提交；撤销后不重启的 B 被拒；重启后仍拒；迟到旧 epoch 被拒 (844.488ms)
+✔ C09 过期授权与签名被改的授权：跨进程提案均被拒，不落账 (385.071ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1321.3826
+EXIT=0
+### docs/design/stage7/g3/test/external.test.mjs
+✔ C10 外部动作幂等与重启：成功只执行一次；重复调用返回缓存；重启后仍不重复 (524.1176ms)
+✔ C10 失败重试与超时：失败可重试最终成功；超时记 irreversible，不伪装成已取消 (796.2056ms)
+✔ C10 并发重复提交与执行期间撤权：并发调用只生效一次；撤权后结果记 irreversible (983.2497ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2404.6071
+EXIT=0
+### docs/design/stage7/g3/test/faults.test.mjs
+✔ G3-F1 发送前崩溃：批还没写出，A 就死了；重启重发后 B 只应用一次 (1258.7458ms)
+✔ G3-F2 副本接收后、确认前崩溃：未落盘未应用；重启重连后只应用一次 (1712.5702ms)
+✔ G3-F3 副本已应用、ack 未送达前崩溃：A 仍持 pending；重启后重发得到 duplicate 不重复应用 (1654.6903ms)
+✔ G3-F4 轮换期间断线：B 断线时 A 轮换签名钥；B 重连后从新钥拿批并继续 (1046.5611ms)
+✔ G3-F5 重放旧签名消息：已应用批被原样重放只回 duplicate，不产生第二次业务效果 (681.7362ms)
+✔ G3-F6 两端版本不一致：协议版本不同的批被 B 拒收、进度不动；随后正确版本的批正常应用 (697.9676ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 7146.0345
+EXIT=0
+### docs/design/stage7/g3/test/identity.binding.test.mjs
+✔ P2 未配对设备：能收到公开的签名设备表，但 pull/propose 一律被拒，A 不把它记为可信 peer (386.3629ms)
+✔ P2 冒充设备：自签 identified 或篡改真实 identified 都被固定锚拒绝 (789.0834ms)
+✔ P2 重放旧 identified：B 已见过轮换后的设备表，再收到旧表必须按回滚拒绝 (865.9281ms)
+✔ P2 撤销对端：撤销后 B 不能提交；再登记同一公钥仍保持 revoked；A 重启后撤销仍有效 (702.3245ms)
+✔ P2 轮换后新副本：只持旧锚也能沿证书链验证新钥，配对后正常同步 (508.3935ms)
+✔ P2 重新绑定：已有 trust.json 的副本被换锚启动 → trust_anchor_mismatch，原锚不变 (765.19ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4130.1758
+EXIT=0
+### docs/design/stage7/g3/test/keys.multiprocess.test.mjs
+✔ C08 签名钥轮换跨进程：新钥同步被接受；旧钥窗口内仍可验，过期后拒收并补钥 (2180.9505ms)
+✔ C08 数据密钥轮换/销毁跨进程：旧密文不可读、重启后仍不可读、新钥可用，副本只报不可解 (532.6075ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2809.1614
+EXIT=0
+### docs/design/stage7/g3/test/keys.test.mjs
+✔ C08：数据密钥轮换后新写入用新钥，旧密文仍按 key_id 用旧钥可读 (1.9982ms)
+✔ C08：销毁旧钥后旧密文不可读（报 key_destroyed，不报不存在） (0.7089ms)
+✔ C08：改密文一个字节，GCM 认证失败 (0.9697ms)
+✔ C09：ed25519 真实签名/验签，改消息或换钥都失败 (5.8375ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 116.5314
+EXIT=0
+### docs/design/stage7/g3/test/keystore.failclosed.test.mjs
+✔ P1 A：keys.json JSON 损坏 → 拒绝启动、不重置身份；恢复备份后可起且仍是 kA-1 (362.0248ms)
+✔ P1 A：keys.json 校验和不符（公钥被换）→ 拒绝启动且不覆盖 (232.0923ms)
+✔ P1 A：keys.json 缺失但账本还在 → key_store_missing，不生成新 keys.json (218.6008ms)
+✔ P1 B：副本 keys.json 损坏 → 拒绝启动；恢复备份后重启仍能读已同步记录 (670.1489ms)
+✔ P1 B：副本 keys.json 校验和不符 → 拒绝启动；缺失但已有状态 → key_store_missing (813.6266ms)
+✔ P1 假工具状态损坏 → Authority 拒绝启动，不清空幂等缓存；恢复后工具状态还在 (395.7059ms)
+✔ P1 全新目录仍可首次启动（不受 fail closed 影响） (481.1399ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3289.5053
+EXIT=0
+### docs/design/stage7/g3/test/multiprocess.test.mjs
+✔ G3-1 基本同步：提交→TCP 同步→B 应用；B 重启后内容还在；A 重启后可继续同步 (888.0726ms)
+✔ G3-2 重复批：同 seq 同内容重发只回 duplicate，不产生第二次业务效果 (414.917ms)
+✔ G3-3 乱序与缺口：先到 seq3 回 gap 不应用，补来 seq2 后连续应用 2、3 (839.658ms)
+✔ G3-4 同 seq 不同内容：B 回 conflict 并记录冲突，旧内容不被覆盖 (615.609ms)
+✔ G3-5 发送后崩溃：A 批已发出后被杀，重启后重发；B 已应用则只回 duplicate，不重复应用 (1052.5185ms)
+✔ G3-6 半帧崩溃：A 写一半批杀死自己，B 不得把半帧当消息；重启重发完整批后 B 应用 (1034.8857ms)
+✔ G3-7 消息篡改：签名后被改内容的批被 B 拒收，进度不动；重发真批后应用 (797.3405ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5749.8794
+EXIT=0
+### docs/design/stage7/g3/test/robustness.test.mjs
+✔ G3-R1 副本快照损坏：不当作空状态，从 inbox 链式日志重建后内容仍在 (588.496ms)
+✔ G3-R2 旧副本快照恢复：快照落后于 inbox 时不直接用旧快照，从 inbox 重放追平 (626.8824ms)
+✔ G3-R3 副本快照被篡改（校验和不符）：隔离后从 inbox 重放，读到原值 (613.0225ms)
+✔ G3-R4 副本 inbox 尾部截断：截到最后有效记录，进度与内容保留，损坏副本另存 (617.2061ms)
+✔ G3-R5 权威账本尾部损坏：重启截回最后有效记录，已提交内容不丢，seq 不倒退 (282.2807ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2824.0204
+EXIT=0
+### docs/design/stage7/g3/test/round7.test.mjs
+✔ P0-1 撤回各状态 A/B 都禁读；密封正文 failed/销毁后仍拒绝；重复撤回拒绝；重启不复活 (2164.575ms)
+✔ P1-1 raw_event 原话不可改写；密封/轮换/销毁正常；写入用户可见错误 (565.92ms)
+✔ P1-2 claim 只以 status 为状态；状态迁移 A/B 一致；wire 拒 claim 带 state 或投影不一致 (571.8821ms)
+✔ P1-3 授权 pending→active→sign 生命周期、epoch 推进、撤销后旧 G 拒绝 H 仍可用、过期与签名绑定 (837.7312ms)
+✔ P1-4 ack 语义：gap 不推进；缺口补上后连续应用；超时未 ack 保持 pending；重发 duplicate 才算成功 (1342.2386ms)
+✔ P0-2 旧副本追平：归档截断→checkpoint 带最新撤回与授权水位；历史不匹配→阻断读取→恢复；重启后仍一致 (1591.3952ms)
+✔ P0-2b 追平途中进程被真正终止，重启后继续追平；停着的旧副本续拉也能拿到 checkpoint (1361.0244ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 8538.0866
+EXIT=0
+### docs/design/stage7/protocol-tests/sync-cursor.test.mjs
+✔ revision 断档只由未同步 kind 解释，ack 照常推进 (2.2466ms)
+✔ 重复消息只应用一次 (0.2324ms)
+✔ 迟到撤回：先收到撤回、后收到目标，目标仍不可读 (0.2013ms)
+✔ 授权撤销生效：高的 grant_epoch 覆盖，旧 epoch 的写入被拒 (0.2734ms)
+✔ 撤销之前已通过检查的旧任务：同一版本再提交被拒 (0.2792ms)
+✔ 乱序：后到先缓存，前序到达后连续应用 (0.1835ms)
+✔ 哈希不符：整条消息拒绝，游标不动 (0.2858ms)
+✔ 篡改撤回目标：target_id 改掉后整条拒绝 (0.1821ms)
+✔ 篡改授权 epoch：拒绝 (0.162ms)
+✔ 篡改授权状态：拒绝 (0.194ms)
+✔ 同 id 新版本：允许按 rev 递增更新 (0.8223ms)
+✔ 同 id 同 rev 但内容不同：冲突，不覆盖 (0.2271ms)
+✔ 同 epoch 不同状态：记冲突，不静默覆盖 (0.135ms)
+✔ 迟到的旧 grant_epoch：丢弃 (0.0924ms)
+✔ 请求 epoch：小于拒绝、等于允许、大于拒绝 (0.1985ms)
+✔ 断点续传：从 ack 的 applied_rev 继续拉，不重不漏 (0.1411ms)
+✔ 缺序号：只报缺口，不推进 ack (0.1251ms)
+✔ 规范哈希包含安全字段：只改 rev 也拒绝 (0.1541ms)
+ℹ tests 18
+ℹ suites 0
+ℹ pass 18
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 109.8295
+EXIT=0
+### docs/design/stage7/protocol-tests/transitions.test.mjs
+✔ 每条非法迁移都被拒绝，理由是 invalid_transition (0.8985ms)
+✔ 每条合法迁移都通过 (0.921ms)
+✔ 终态没有再出发的边 (0.2022ms)
+✔ 白名单里没有指向未知状态的边 (0.2937ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 102.6425
+EXIT=0
+### docs/design/stage7/protocol-tests/v4/cursor.test.mjs
+✔ C01：授权正例经正式编码到达接收端，grant_epoch 仍是 3，撤回目标正确 (2.4155ms)
+✔ C01：先撤 G 再改 H，迟到的旧 G 不得复活 (1.0151ms)
+✔ C01：同一 grant 版本、内容不同的撤销记为冲突，不覆盖 (0.4113ms)
+✔ C04：缺 seq 1 时收到 2 只回 gap，不推进确认 (0.4607ms)
+✔ C04：重投同批只回 duplicate，不产生第二次业务效果 (0.332ms)
+✔ C04：同一 seq 不同内容回 conflict，不覆盖原确认 (0.2861ms)
+✔ C04：发送端重启必须换代次，旧代次重发 1 视为重复 (0.6745ms)
+✔ C07：rev1 授权、rev2 冲突、rev3 正常，停在冲突批之前，重启后冲突还在 (0.9984ms)
+✔ C07：未同步的私有派生不触发补拉，也不占确认位 (0.369ms)
+✔ 撤销后读路径立即拒绝，未撤回的 F 仍可读 (0.4725ms)
+✔ 身份水位只能由 identity 记录推进，批次自报水位不算 (0.3077ms)
+✔ 授权检查在读写入口，不在别处：过期与未来版本都拒 (0.9508ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 109.1845
+EXIT=0
+### docs/design/stage7/protocol-tests/v4/ledger.test.mjs
+✔ C02：同内容重投幂等，不同内容同一 op_id 拒绝 (1.9308ms)
+✔ C02：两个实例同读 v1，各交一份提案，只有一份条件提交成功 (0.5911ms)
+✔ C03：撤回意图提交后立即禁读，无关记录仍可读 (0.4356ms)
+✔ C03：撤回事务可重复执行到 destroyed，重复撤回拒绝 (0.6404ms)
+✔ C05：op=state 走迁移表，create 与 update 各自的版本语义 (0.3617ms)
+✔ C09（单进程部分）：授权撤销推进 owner 水位，旧 epoch 与伪造 epoch 都拒 (0.4471ms)
+✔ C06：每个快照切点重放结果一致 (1.5012ms)
+✔ C06：从空库重放与当前状态一致，承诺逐条可校验 (0.3762ms)
+✔ C06：篡改日志正文，承诺校验会报错 (0.2244ms)
+✔ C09：日志缺序号或版本回退都能识别 (0.3162ms)
+✔ C05：Schema 枚举与生命周期表逐类一致 (1.9985ms)
+✔ C05：穷举每个 kind 的状态对，合法边通过、其余拒绝 (6.0345ms)
+✔ A08：旧快照恢复后重放剩余日志，撤销权限不会复活 (0.5063ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 131.1518
+EXIT=0
+### docs/design/stage7/protocol-tests/v4/wire.test.mjs
+✔ 合法授权正例往返后 grant_epoch 仍是 3，不会被补成 0 (1.6902ms)
+✔ 撤回正例往返后 target.id 完整，target_id 指向同一个对象 (0.2828ms)
+✔ 每条合法样例都能往返且承诺一致 (2.8099ms)
+✔ 缺 grant_epoch 的授权被拒收，错误码是 missing_field，不是填 0 (0.6309ms)
+✔ 缺 target.id 的撤回被拒收 (0.7349ms)
+✔ 信封字段与 payload 不一致时拒收（投影篡改） (0.3068ms)
+✔ 正文只改一个字，记录承诺就变（第三轮曾完全相同） (0.3491ms)
+✔ 独立 SHA-256 向量固定，换实现必须重算并解释 (0.1204ms)
+✔ 同 seq 原批可取回，重打包不会改变摘要 (0.9685ms)
+✔ 同批同 ID 两版不递增时发送前拒绝 (0.5667ms)
+✔ 同 ID 合法新版本可以同批 (0.3432ms)
+✔ 回执摘要绑定原批摘要与确认位置 (0.3674ms)
+✔ 批次里改动任一记录的 payload，批次摘要随之改变 (0.5559ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 124.4052
+EXIT=0
+### docs/design/stage7/schemas/checker-mutations.test.mjs
+✔ 基线：未变异时退出 0 (270.5335ms)
+✔ 阳性对照：删掉 Claim 章节标题 (255.1832ms)
+✔ 变异 1：只移除一条 oneOf 分支，定义保留 (259.1246ms)
+✔ 变异 2：删除授权定义的 grant_epoch 及必填项 (227.8482ms)
+✔ 变异 3：清空架构文件 (231.3333ms)
+✔ 变异 4：external_action 从 M8 移到 M7 (244.796ms)
+✔ 变异 5：删除任务续租迁移行 (230.7789ms)
+✔ 变异 6：KINDS 中 Claim 的 status 改成 state (237.6686ms)
+✔ 变异 7：授权节的 op=state 改成 op=update (238.9837ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2294.2961
+EXIT=0
+### validate 
+PASS identity idn_01J8Z3K4Z9
+PASS instance ins_01J8Z4A1
+PASS raw_event ev_01J8Z3K5A1
+PASS episode ep_01J8Z3K6B2
+PASS claim cl_01J8Z3K4QD
+PASS relationship rel_01J8Z3K7C3
+PASS persona_delta pd_01J8Z3K8D4
+PASS stance st_01J8Z3K9E5
+PASS task tk_01J8Z3KAF6
+PASS authorization au_01J8Z3KBG7
+PASS retraction rt_01J8Z3KCH8
+PASS revision rv_01J8Z3KDJ9
+PASS audit aud_01J8Z3KEK0
+PASS sync_message sy_01J8Z3KFL1
+PASS raw_event ev_01J8Z3M011
+PASS claim cl_01J8Z3M022
+PASS external_action xa_01J8Z3M0Q1
+
+records=17 passed=17 failed=0
+NEG-OK   authorization-missing-grant-epoch.json -> neg:authorization-missing-grant-epoch.json: oneOf matched 0 branches
+NEG-OK   authorization-old-epoch-field.json -> neg:authorization-old-epoch-field.json: oneOf matched 0 branches
+NEG-OK   authorization-state-cancelled.json -> neg:authorization-state-cancelled.json: oneOf matched 0 branches
+NEG-OK   bad-timestamp.json -> neg:bad-timestamp.json: oneOf matched 0 branches
+NEG-OK   claim-state-destroyed.json -> neg:claim-state-destroyed.json: oneOf matched 0 branches
+NEG-OK   episode-state-draft.json -> neg:episode-state-draft.json: oneOf matched 0 branches
+NEG-OK   external-action-bad-sent-at.json -> neg:external-action-bad-sent-at.json: oneOf matched 0 branches
+NEG-OK   external-action-missing-idempotency-key.json -> neg:external-action-missing-idempotency-key.json: oneOf matched 0 branches
+NEG-OK   external-action-state-cancelled.json -> neg:external-action-state-cancelled.json: oneOf matched 0 branches
+NEG-OK   identity-model-field.json -> neg:identity-model-field.json: oneOf matched 0 branches
+NEG-OK   identity-session-field.json -> neg:identity-session-field.json: oneOf matched 0 branches
+NEG-OK   kind-mismatch.json -> neg:kind-mismatch.json: oneOf matched 0 branches
+NEG-OK   missing-visibility.json -> neg:missing-visibility.json: oneOf matched 0 branches
+NEG-OK   retraction-state-active.json -> neg:retraction-state-active.json: oneOf matched 0 branches
+NEG-OK   retraction-state-cancelled.json -> neg:retraction-state-cancelled.json: oneOf matched 0 branches
+NEG-OK   rev-zero.json -> neg:rev-zero.json: oneOf matched 0 branches
+NEG-OK   seal-without-key.json -> neg:seal-without-key.json: oneOf matched 0 branches
+NEG-OK   shared-no-principal.json -> neg:shared-no-principal.json: oneOf matched 0 branches
+NEG-OK   task-state-cancelled.json -> neg:task-state-cancelled.json: oneOf matched 0 branches
+NEG-OK   task-state-done.json -> neg:task-state-done.json: oneOf matched 0 branches
+NEG-OK   unknown-top-level-field.json -> neg:unknown-top-level-field.json: oneOf matched 0 branches
+negatives=21 rejected=21 leaked=0
+EXIT=0
+ajv=8.20.0 from=E:\qqbot-dsh-control\.tmp\proto\client\node_modules\ajv
+examples=17 rejected=0
+negatives=21 leaked=0
+EXIT=0
+OK kinds=15 stateful=6
+EXIT=0

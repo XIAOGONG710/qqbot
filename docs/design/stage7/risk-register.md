@@ -70,6 +70,16 @@
 | R-41 | 快照写入 tmp+rename，无目录 fsync；掉电持久性未验证 | 中 | 中 | 开放 | `durable.mjs`；与 R-10/R-27 同 |
 | R-42 | 副本 `peerDevices` 不入快照/信任文件，只在内存；B 重启后首次 identified/key_update 前旧表不能用于回滚判断 | 低 | 低 | 开放 | `replica.mjs` 约 140-169 行；首次信任靠 trust 锚 |
 
+## 六、第七轮独立复核（2026-12-15，`stage7-g3-review-fixes`）
+
+已修复并在 `round7.test.mjs` 验证：撤回禁读在 failed/销毁后仍拒绝且重复撤回被拒（P0-1）；旧副本追平（归档截断→checkpoint、`syncBlocked` 暂停读取与新动作、追平途中 SIGKILL 后继续，P0-2）；`raw_event` 只追加 `body_enc`/`body_cipher`（P1-1）；claim 只以 `status` 为状态、wire 拒绝携带 `state`（P1-2）；授权 pending→active→签名、`grant_epoch` 随状态推进且签名绑定 `grant_id`（P1-3）；ack 缺口不推进、重发 duplicate 才算成功（P1-4）。
+
+| ID | 风险 | 影响 | 可能性 | 状态 | 缓解 / 依据 |
+| --- | --- | --- | --- | --- | --- |
+| R-43 | checkpoint 追平只在归档被截断的合成场景验证，未覆盖真实长时断网与多次归档截断 | 中 | 中 | 开放 | `round7.test.mjs` P0-2/P0-2b；演示层 `SharedRetrieval` 权限判定不经过 A→B 批次传输 |
+| R-44 | 演示层 `SharedRetrieval` 的缓存令牌失效仅在演示脚本验证，未纳入协议测试 | 低 | 低 | 开放 | `demo/shared-retrieval.mjs`；检索缓存命中 2 次、撤销后失效 |
+| R-45 | 原生客户端与真实模型接入未实现，演示只用确定性模板 | 中 | 高 | 已接受（实验范围） | `demo/run.mjs`；不等同真实理解或主观连续 |
+
 ## 需要旭涛决定的事项
 
 | 编号 | 事项 | 选项 |

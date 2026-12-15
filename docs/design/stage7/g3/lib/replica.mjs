@@ -27,6 +27,7 @@ export class Replica {
     ensureDir(dir);
     this.keysFile = path.join(dir, 'keys.json');
     this.stateFile = path.join(dir, 'state.json');
+    this.syncFile = path.join(dir, 'sync.json');
     this.inboxFile = path.join(dir, 'inbox.jsonl');
     this.trustFile = path.join(dir, 'trust.json');
     this.trustAnchor = null;
@@ -40,6 +41,8 @@ export class Replica {
     this.gapBuffer = new Map(); // seq -> batch（乱序到达、等待缺口补上）
     this.cache = new Map();
     this.lastError = null;
+    this.syncBlocked = null; // 追不平的原因；非空时拒绝读取与新动作，直到重新追平
+    this.lastPull = null;
     this.recovered = { state: null, inbox: null };
     this.#loadTrust(trustAnchor);
     this.load();
@@ -123,6 +126,36 @@ export class Replica {
       const s = this.receiver.snapshot();
       if (Number.isSafeInteger(s.authEpoch) && s.authEpoch > this.peerAuthEpoch) this.peerAuthEpoch = s.authEpoch;
     } catch { /* ignore */ }
+    const sync = readJsonSnapshot(this.syncFile);
+    if (sync.ok && sync.value && typeof sync.value.syncBlocked === 'string') this.syncBlocked = sync.value.syncBlocked;
+  }
+
+  #persistSync() {
+    writeJsonSnapshot(this.syncFile, { syncBlocked: this.syncBlocked, lastPull: this.lastPull });
+  }
+
+  markSyncBlocked(code, detail = null) {
+    this.syncBlocked = code;
+    this.lastPull = { ok: false, error: code, detail };
+    this.#persistSync();
+  }
+
+  clearSyncBlocked(info = null) {
+    this.syncBlocked = null;
+    this.lastPull = { ok: true, ...(info ?? {}) };
+    this.#persistSync();
+  }
+
+  // 副本自己已连续应用到的批：身份（流）、代次、哈希；无已应用批时为 null 字段。
+  lastBatchInfo() {
+    const seq = this.receiver.lastAppliedSeq;
+    if (seq > 0) {
+      const e = this.inboxEntries.find((x) => x && x.data && x.data.seq === seq);
+      if (e && e.data) {
+        return { stream: e.data.stream ?? null, incarnation: e.data.incarnation ?? null, last_batch_hash: e.data.batch_hash ?? null };
+      }
+    }
+    return { stream: null, incarnation: null, last_batch_hash: null };
   }
 
   persist() {
@@ -165,6 +198,10 @@ export class Replica {
     if (regressed) return 'devices_rollback';
     this.peerDevices = structuredClone(body.devices);
     this.peerAuthEpoch = epoch;
+    // P0-2：对端治理水位领先而本地还停在旧快照时，先暂停读取与新动作，追平后才解除
+    if (this.peerAuthEpoch > this.receiver.authEpoch) {
+      this.markSyncBlocked('governance_ahead', { peer: this.peerAuthEpoch, local: this.receiver.authEpoch });
+    }
     return null;
   }
 
@@ -280,6 +317,7 @@ export class Replica {
 
   // 只读判定：记录存在、未撤回；正文密文不可解时返回 unrecoverable（不报成不存在）
   read(kind, id) {
+    if (this.syncBlocked) return { ok: false, code: 'sync_blocked', detail: this.syncBlocked };
     const r = this.receiver.readable(kind, id);
     const w = this.receiver.records.get(`${kind}\u0000${id}`);
     if (!w) return { ok: false, code: 'not_found' };
@@ -298,6 +336,7 @@ export class Replica {
       role: 'replica', instance: this.instance, lastAppliedSeq: s.lastAppliedSeq, records: s.records.length,
       authEpoch: s.authEpoch, conflicts: s.conflicts.length, stopped: s.stopped,
       inboxEntries: this.inboxEntries.length, recovered: this.recovered, faultPoint: this.faultPoint, lastError: this.lastError,
+      syncBlocked: this.syncBlocked, lastPull: this.lastPull, lastBatch: this.lastBatchInfo(),
       key_id: this.sig.key_id, peerDevices: this.peerDevices.map((d) => ({ key_id: d.key_id, status: d.status, valid_until: d.valid_until, ...(d.certificate ? { certificate: d.certificate } : {}) })),
     };
   }

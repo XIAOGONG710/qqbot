@@ -103,16 +103,21 @@ test('C10 并发重复提交与执行期间撤权：并发调用只生效一次�
   // 授权有效 → 执行中撤权 → 结果必须记 irreversible
   const payload = {
     grantee: 'ins_B', scope: ['external_action'], purpose: '外发', grant_epoch: 1,
-    state: 'active', expires_at: '2030-01-01T00:00:00Z',
+    state: 'pending', expires_at: '2030-01-01T00:00:00Z',
   };
-  await p.a.send({ cmd: 'commit', op: { op_id: 'grant-GX', kind: 'authorization', id: 'GX', op: 'create', state: 'active', payload } });
+  const gxCreate = await p.a.send({ cmd: 'commit', op: { op_id: 'grant-GX', kind: 'authorization', id: 'GX', op: 'create', payload } });
+  assert.equal(gxCreate.ok, true, JSON.stringify(gxCreate));
+  const gxPending = await p.a.send({ cmd: 'get', kind: 'authorization', id: 'GX' });
+  const gxActivate = await p.a.send({ cmd: 'commit', op: { op_id: 'activate-GX', kind: 'authorization', id: 'GX', op: 'state', expected_rev: gxPending.record.rev, state: 'active' } });
+  assert.equal(gxActivate.ok, true, JSON.stringify(gxActivate));
   await p.a.send({ cmd: 'sign_grant', grant_id: 'GX', op_id: 'sign-GX' });
   const g = await p.a.send({ cmd: 'get', kind: 'authorization', id: 'GX' });
+  const gxEpoch = g.record.payload.grant_epoch;
   await p.a.send({ cmd: 'commit_external', id: 'xa-5', idempotency_key: 'key-5', action: 'send_message' });
 
   const execPromise = p.a.send({
     cmd: 'execute_external', id: 'xa-5', delayMs: 400, timeoutMs: 3000,
-    auth: { grant_id: 'GX', grant_epoch: 1, auth_epoch: 0 },
+    auth: { grant_id: 'GX', grant_epoch: gxEpoch, auth_epoch: 0 },
   });
   await sleep(80);
   const rev = await p.a.send({

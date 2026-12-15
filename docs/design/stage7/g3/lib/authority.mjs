@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { canonicalValue } from '../../protocol-tests/v4/hash.mjs';
 import { toWire, makeBatch, verifyBatch, makeAck, verifyAck } from '../../protocol-tests/v4/wire.mjs';
 import { canTransition } from '../../protocol-tests/v4/lifecycle.mjs';
+import { retractionBlocks } from '../../protocol-tests/v4/cursor.mjs';
 import {
   generateSigningKeyPair, generateDataKey, sealMessage, openMessage, DataKeyRing,
   verifyKeyPairMatch, makeKeyRotationCertificate,
@@ -77,6 +78,10 @@ export class Authority {
     this.armedCrash = null;
     this.socket = null;
     this.holdAck = false; // 测试钩子：暂不处理 ack
+    this.lastAckResult = null;
+    this.lastConflict = null;
+    this.lastPullError = null;
+    this.pendingResend = null; // 显式 resend 时只接受该批哈希对应的 duplicate/applied ack
 
     this.#load();
   }
@@ -114,6 +119,7 @@ export class Authority {
     const st = readJsonSnapshot(this.streamFile);
     this.recoveredStream = st.ok ? null : st.error ?? null;
     if (st.ok) this.stream = { ...this.stream, ...st.value };
+    this.#loadArchive();
   }
 
   #restoreKeys(value) {
@@ -201,6 +207,20 @@ export class Authority {
     writeJsonSnapshot(this.streamFile, this.stream);
   }
 
+  // 归档批单独落盘：state 快照外再留一份，供副本落后时补发；缺失/损坏时按 checkpoint 重建。
+  #persistArchive() {
+    writeJsonSnapshot(path.join(this.dir, 'archive.json'), [...this.batchArchive.values()]);
+  }
+
+  #loadArchive() {
+    const r = readJsonSnapshot(path.join(this.dir, 'archive.json'));
+    if (r.ok && Array.isArray(r.value)) {
+      for (const b of r.value) {
+        if (b && Number.isSafeInteger(b.seq)) this.batchArchive.set(b.seq, b);
+      }
+    }
+  }
+
   #applyLogRecord(rec) {
     const prev = this.objects.get(k(rec.kind, rec.id));
     this.objects.set(k(rec.kind, rec.id), structuredClone(rec));
@@ -228,12 +248,7 @@ export class Authority {
     const rec = this.get(kind, id);
     if (!rec) return false;
     if (kind === 'retraction') return false;
-    for (const r of this.objects.values()) {
-      if (r.kind !== 'retraction') continue;
-      const t = r.payload.target;
-      if (t && t.kind === kind && t.id === id && ['pending', 'revoking', 'destroying', 'destroyed'].includes(r.state)) return false;
-    }
-    return true;
+    return !retractionBlocks(this.objects.values(), kind, id);
   }
 
   #validateShape(op) {
@@ -270,10 +285,28 @@ export class Authority {
       if (existing) throw new Conflict('already-exists', { kind: op.kind, id: op.id });
       nextRev = 1;
       nextState = op.state ?? INITIAL_STATE[op.kind] ?? null;
+      if (op.kind === 'authorization' && nextState !== 'pending') {
+        throw new Conflict('authorization-must-start-pending', { from: 'create', to: nextState });
+      }
       nextPayload = structuredClone(op.payload);
     } else if (op.op === 'update') {
       if (!existing) throw new Conflict('not-found', { kind: op.kind, id: op.id });
       if (existing.rev !== op.expected_rev) throw new Conflict('stale-rev', { expected: op.expected_rev, actual: existing.rev });
+      if (op.kind === 'raw_event') {
+        // 原始事件正文只追加：存储保护字段（密文/密文索引）可更新，用户原话不可改写
+        const keys = Object.keys(op.payload ?? {});
+        if (keys.some((x) => !['body_enc', 'body_cipher'].includes(x))) {
+          throw new Conflict('raw-event-immutable', { keys });
+        }
+      }
+      if (op.kind === 'authorization') {
+        if (op.payload && Object.hasOwn(op.payload, 'grant_epoch') && op.payload.grant_epoch !== existing.payload.grant_epoch) {
+          throw new Conflict('grant-epoch-immutable', { from: existing.payload.grant_epoch, to: op.payload.grant_epoch });
+        }
+        if (op.payload && Object.hasOwn(op.payload, 'state') && op.payload.state !== existing.state) {
+          throw new Conflict('state-requires-state-op', { from: existing.state, to: op.payload.state });
+        }
+      }
       nextRev = existing.rev + 1;
       nextState = existing.state;
       nextPayload = { ...structuredClone(existing.payload), ...structuredClone(op.payload) };
@@ -302,11 +335,24 @@ export class Authority {
         throw new Conflict('bad-grant-epoch', { grant_epoch: nextPayload.grant_epoch });
       }
     }
-    if (nextState !== null && nextState !== undefined && op.kind !== 'claim') nextPayload.state = nextState;
-    // 授权撤销：按协议 grant_epoch 自身 +1，并记 revoked_at（否则副本按「同 epoch 不同 state」判冲突）
-    if (op.kind === 'authorization' && nextState === 'revoked' && existing && existing.state !== 'revoked') {
-      nextPayload.grant_epoch = (existing.payload?.grant_epoch ?? 0) + 1;
-      nextPayload.revoked_at = new Date().toISOString();
+    if (op.kind === 'claim') {
+      // claim 以 status 为唯一业务状态，state 与 payload.status 恒等
+      nextPayload.status = nextState;
+      delete nextPayload.state;
+    } else if (nextState !== null && nextState !== undefined) {
+      nextPayload.state = nextState;
+    }
+    if (op.kind === 'authorization') {
+      if (op.op === 'create') {
+        nextPayload.state = 'pending';
+        nextPayload.grant_epoch = Number.isSafeInteger(nextPayload.grant_epoch) && nextPayload.grant_epoch >= 1 ? nextPayload.grant_epoch : 1;
+      } else if (op.op === 'state') {
+        // 激活、撤销、过期各推进一次 grant 版本，且只推进这一条 grant
+        nextPayload.grant_epoch = (existing?.payload?.grant_epoch ?? 0) + 1;
+        if (nextState === 'active') nextPayload.activated_at = new Date().toISOString();
+        if (nextState === 'revoked') nextPayload.revoked_at = new Date().toISOString();
+        if (nextState === 'expired') nextPayload.expired_at = new Date().toISOString();
+      }
     }
 
     const seq = this.seq + 1;
@@ -345,12 +391,7 @@ export class Authority {
   }
 
   #retracted(kind, id) {
-    for (const r of this.objects.values()) {
-      if (r.kind !== 'retraction') continue;
-      const t = r.payload.target;
-      if (t.kind === kind && t.id === id && ['pending', 'revoking', 'destroying', 'destroyed'].includes(r.state)) return true;
-    }
-    return false;
+    return retractionBlocks(this.objects.values(), kind, id);
   }
 
   // ---------- 密钥：签名钥轮换 ----------
@@ -443,22 +484,23 @@ export class Authority {
 
   // ---------- 授权（C09）----------
   // 授权记录签名：用 owner 的当前身份私钥对授权内容规范化后签名。
-  grantSignedPayload({ grantee, scope, purpose, state, grant_epoch, expires_at }) {
-    return canonicalValue({ grantee, scope, purpose, state, grant_epoch, expires_at });
+  grantSignedPayload(payload, grantId = payload?.grant_id ?? '') {
+    const { grantee, scope, purpose, state, grant_epoch, expires_at } = payload ?? {};
+    return canonicalValue({ grant_id: grantId, grantee, scope, purpose, state, grant_epoch, expires_at });
   }
 
-  signGrantPayload(payload) {
-    const text = this.grantSignedPayload(payload);
+  signGrantPayload(payload, grantId = payload?.grant_id ?? '') {
+    const text = this.grantSignedPayload(payload, grantId);
     const sk = this.currentSigningKey();
     return { grant_sig: crypto.sign(null, Buffer.from(text, 'utf8'), crypto.createPrivateKey(sk.private_key)).toString('base64'), grant_key_id: sk.key_id };
   }
 
-  verifyGrantSignature(payload, { now = nowMs() } = {}) {
+  verifyGrantSignature(payload, { now = nowMs(), grantId = payload?.grant_id ?? '' } = {}) {
     if (!payload.grant_sig || !payload.grant_key_id) return { ok: false, code: 'grant_unsigned' };
     const d = this.devices.find((x) => x.key_id === payload.grant_key_id);
     if (!d) return { ok: false, code: 'grant_unknown_key' };
     if (d.status === 'retired' && d.valid_until !== null && now > d.valid_until) return { ok: false, code: 'grant_key_expired' };
-    const text = this.grantSignedPayload(payload);
+    const text = this.grantSignedPayload(payload, grantId);
     const ok = crypto.verify(null, Buffer.from(text, 'utf8'), crypto.createPublicKey(d.public_key), Buffer.from(payload.grant_sig, 'base64'));
     return ok ? { ok: true } : { ok: false, code: 'grant_bad_signature' };
   }
@@ -478,16 +520,17 @@ export class Authority {
     if (grant.payload.expires_at && nowMs() > Date.parse(grant.payload.expires_at)) {
       throw new Conflict('grant-expired', { expires_at: grant.payload.expires_at });
     }
-    const v = this.verifyGrantSignature(grant.payload);
+    const v = this.verifyGrantSignature(grant.payload, { grantId: grant.id });
     if (!v.ok) throw new Conflict(v.code);
     return { ok: true };
   }
 
-  // 给授权记录补上 owner 签名（签名覆盖授权内容的规范化字节）。
+  // 给授权记录补上 owner 签名（签名覆盖授权内容与授权 id 的规范化字节）。
   signGrant(grantId, { opId = `sign-grant-${grantId}` } = {}) {
     const rec = this.get('authorization', grantId);
     if (!rec) throw new Conflict('not-found', { kind: 'authorization', id: grantId });
-    const signed = this.signGrantPayload(rec.payload);
+    if (rec.state !== 'active') throw new Conflict('grant-not-active', { state: rec.state });
+    const signed = this.signGrantPayload(rec.payload, rec.id);
     return this.commit({
       op_id: opId, kind: 'authorization', id: grantId, op: 'update', expected_rev: rec.rev,
       payload: signed,
@@ -517,6 +560,7 @@ export class Authority {
     this.stream.pending.push({ seq, batch });
     this.batchArchive.set(seq, batch);
     this.#persistStream();
+    this.#persistArchive();
     return { seq, batch, resend: false };
   }
 
@@ -551,35 +595,169 @@ export class Authority {
   resendSeq(seq) {
     const p = this.stream.pending.find((x) => x.seq === seq) ?? (this.batchArchive.has(seq) ? { seq, batch: this.batchArchive.get(seq) } : null);
     if (!p) return { sent: false, reason: 'unknown-seq' };
+    this.pendingResend = { seq, batch_hash: p.batch.batch_hash };
     const msg = sealMessage({ type: 'batch', batch: p.batch }, this.currentSigningKey());
-    this.#sendToPeer(msg);
-    return { sent: true, seq };
+    const sent = this.#sendToPeer(msg);
+    return { sent, seq };
+  }
+
+  // 测试/维护用：截断旧批归档（保留最近 keep 个），模拟历史不再完整、只剩 checkpoint 可依。
+  trimArchive(keep = 0) {
+    const seqs = [...this.batchArchive.keys()].sort((a, b) => a - b);
+    const drop = keep > 0 ? seqs.slice(0, Math.max(0, seqs.length - keep)) : seqs;
+    for (const s of drop) this.batchArchive.delete(s);
+    this.#persistArchive();
+    return { kept: [...this.batchArchive.keys()].sort((a, b) => a - b), dropped: drop };
+  }
+
+  // 历史批已被截断、副本又落后时：从当前权威状态重建一份全量 checkpoint 批，
+  // 把最新撤回/授权/过期等治理状态全部带上，续接在 B 已确认的历史进度之后。
+  #buildCheckpoint(afterSeq, peerInstance) {
+    const records = [...this.objects.values()]
+      .sort((a, b) => `${a.kind}\u0000${a.id}`.localeCompare(`${b.kind}\u0000${b.id}`))
+      .map((o) => toWire({
+        kind: o.kind, id: o.id, owner: this.owner, rev: o.rev,
+        payload: structuredClone(o.payload), issuer_instance: o.issuer_instance,
+      }));
+    const seq = afterSeq + 1;
+    const batch = makeBatch({
+      stream: `${this.instance}->${peerInstance}`, from_instance: this.instance, incarnation: this.stream.incarnation,
+      seq, auth_epoch: this.authEpoch, records,
+    });
+    this.stream = {
+      ...this.stream,
+      pending: [{ seq, batch }],
+      ackedSeq: afterSeq,
+      nextSeq: seq + 1,
+      builtUpTo: this.seq,
+    };
+    this.batchArchive.clear();
+    this.batchArchive.set(seq, batch);
+    this.#persistStream();
+    this.#persistArchive();
+    return { seq, batch };
+  }
+
+  #pullError(code, detail = null) {
+    this.lastPullError = { code, detail, at: nowMs() };
+    this.received.push({ kind: 'pull', ok: false, code, detail });
+    return sealMessage({ type: 'error', code, detail }, this.currentSigningKey());
+  }
+
+  // pull 不再只回「发一批/没批了」：先核对副本报的实际连续进度、身份、流、代次与
+  // 权威历史是否一致；落后按归档/未确认批补发，历史缺了就发 checkpoint；
+  // 对方已追平且没有未确认批才承认 caught-up；进度超前或对不上就报错。
+  #onPull(msg) {
+    const open = openMessage(msg, this.#peerResolver());
+    if (!open.ok) return this.#pullError(open.code);
+    const b = open.body;
+    if (b.type !== 'pull') return this.#pullError('bad-pull');
+    const peer = this.peers.get(msg.key_id);
+    if (!peer) return this.#pullError('unknown_key');
+    const peerInst = peer.instance ?? b.sender ?? null;
+    if (!peerInst) return this.#pullError('peer_instance_unknown');
+    if (peer.instance && typeof b.sender !== 'string') return this.#pullError('missing_sender');
+    if (peer.instance && b.sender !== peer.instance) return this.#pullError('sender_mismatch', String(peer.instance));
+    const expectedStream = `${this.instance}->${peerInst}`;
+    if (b.stream !== expectedStream) return this.#pullError('stream_mismatch', expectedStream);
+    const after = b.after_seq;
+    if (!Number.isSafeInteger(after) || after < 0) return this.#pullError('bad_after_seq');
+    const maxBuilt = this.stream.nextSeq - 1;
+    if (after > maxBuilt) return this.#pullError('progress_ahead', String(maxBuilt));
+    if (after > 0) {
+      if (b.incarnation === null || b.incarnation === undefined) return this.#pullError('missing_incarnation');
+      if (b.incarnation !== this.stream.incarnation) return this.#pullError('incarnation_mismatch', String(this.stream.incarnation));
+      if (typeof b.last_batch_hash !== 'string' || !b.last_batch_hash) return this.#pullError('missing_history_hash');
+      const known = this.batchArchive.get(after);
+      if (known && known.batch_hash !== b.last_batch_hash) return this.#pullError('history_mismatch', String(after));
+    }
+    if (!this.socket || this.socket.destroyed) {
+      return sealMessage({ type: 'noop', reason: 'no-peer' }, this.currentSigningKey());
+    }
+    // 对方报的进度已经到当前最新批：先重发最早的未确认批拿 duplicate ack，清掉 pending 再说
+    if (after === maxBuilt) {
+      if (this.stream.pending.length > 0) {
+        const sent0 = this.sendPreparedBatch(this.stream.pending[0].batch);
+        if (!sent0.sent) return sealMessage({ type: 'noop', reason: 'send-failed' }, this.currentSigningKey());
+        return null;
+      }
+      // pending 已清空但还有记录没打包：继续发下一批
+      if (this.stream.builtUpTo < this.seq) {
+        const r = this.sendNext();
+        if (r.sent) return null;
+        return sealMessage({ type: 'noop', reason: r.reason ?? 'not-sent' }, this.currentSigningKey());
+      }
+      if (after !== this.stream.ackedSeq) return this.#pullError('progress_not_acked', String(this.stream.ackedSeq));
+      return sealMessage({ type: 'noop', reason: 'caught-up', after_seq: after, built_seq: maxBuilt, authority_seq: this.seq }, this.currentSigningKey());
+    }
+    const target = after + 1;
+    const pendingTarget = this.stream.pending.find((p) => p.seq === target);
+    const archivedTarget = this.batchArchive.get(target);
+    const batch = pendingTarget?.batch ?? archivedTarget ?? this.#buildCheckpoint(after, peerInst).batch;
+    const sent = this.sendPreparedBatch(batch);
+    if (!sent.sent) return sealMessage({ type: 'noop', reason: 'send-failed' }, this.currentSigningKey());
+    return null;
   }
 
   #onAckMessage(msg) {
-    const open = openMessage(msg, this.#peerResolver());
-    if (!open.ok) { this.received.push({ kind: 'ack', ok: false, code: open.code }); return { ok: false, code: open.code }; }
+    // ack 只认本批的实际结果：applied/duplicate 且命中 pending 才推进；archived、gap、
+    // conflict、迟到或旧批号的 ack 都不算成功（旧副本追平走 pull 协议）。
+    let open = openMessage(msg, this.#peerResolver());
+    if (!open.ok) {
+      this.lastAckResult = { ok: false, code: open.code, at: nowMs() };
+      this.received.push({ kind: 'ack', ok: false, code: open.code });
+      return { ok: false, code: open.code };
+    }
     const ack = open.body.ack;
-    try { verifyAck(ack); } catch (e) { return { ok: false, code: e.code ?? 'bad-ack' }; }
-    if (this.holdAck) { this.received.push({ kind: 'ack', held: true, seq: ack.seq }); return { ok: true, held: true }; }
-    const idx = this.stream.pending.findIndex((p) => p.seq === ack.seq && p.batch.batch_hash === ack.batch_hash);
+    try { verifyAck(ack); } catch (e) {
+      this.lastAckResult = { ok: false, code: e.code ?? 'bad-ack', at: nowMs() };
+      return { ok: false, code: e.code ?? 'bad-ack' };
+    }
+    const peer = this.peers.get(msg.key_id);
+    if (peer?.instance && ack.to_instance !== peer.instance) {
+      this.lastAckResult = { ok: false, code: 'ack-wrong-instance', at: nowMs() };
+      this.received.push({ kind: 'ack', ok: false, code: 'ack-wrong-instance', seq: ack.seq });
+      return { ok: false, code: 'ack-wrong-instance' };
+    }
+    if (this.holdAck) {
+      this.lastAckResult = { ok: false, code: 'held', held: true, at: nowMs() };
+      this.received.push({ kind: 'ack', held: true, seq: ack.seq });
+      return { ok: true, held: true };
+    }
+    const idx = this.stream.pending.findIndex((p) => p.seq === ack.seq
+      && p.batch.batch_hash === ack.batch_hash
+      && p.batch.stream === ack.stream
+      && p.batch.incarnation === this.stream.incarnation);
     if (idx < 0) {
+      // 显式 resend 的老批：只认与请求批哈希相同、且 applied/duplicate 的 ack；其余仍旧批号一律不算成功
+      const pr = this.pendingResend;
       const archived = this.batchArchive.get(ack.seq);
-      if (archived && archived.batch_hash === ack.batch_hash && (ack.status === 'applied' || ack.status === 'duplicate')) {
+      if (pr && pr.seq === ack.seq && pr.batch_hash === ack.batch_hash
+        && archived && archived.batch_hash === ack.batch_hash
+        && (ack.status === 'applied' || ack.status === 'duplicate')) {
+        this.pendingResend = null;
         this.lastAck = { seq: ack.seq, status: ack.status };
-        this.received.push({ kind: 'ack', ok: true, seq: ack.seq, status: ack.status, archived: true });
+        this.lastAckResult = { ok: true, seq: ack.seq, status: ack.status, at: nowMs() };
+        this.received.push({ kind: 'ack', ok: true, seq: ack.seq, status: ack.status, resend: true });
         return { ok: true, seq: ack.seq, status: ack.status };
       }
-      this.received.push({ kind: 'ack', ok: false, code: 'unknown-or-mismatch', seq: ack.seq }); return { ok: false, code: 'ack-mismatch' };
+      this.lastAckResult = { ok: false, code: 'no-pending-match', seq: ack.seq, status: ack.status, at: nowMs() };
+      this.lastConflict = { seq: ack.seq, status: ack.status, code: 'no-pending-match' };
+      this.received.push({ kind: 'ack', ok: false, code: 'no-pending-match', seq: ack.seq, status: ack.status });
+      return { ok: false, code: 'ack-mismatch', seq: ack.seq };
     }
     if (ack.status === 'applied' || ack.status === 'duplicate') {
       this.stream.pending.splice(idx, 1);
       this.stream.ackedSeq = Math.max(this.stream.ackedSeq, ack.seq);
       this.#persistStream();
       this.lastAck = { seq: ack.seq, status: ack.status };
+      this.lastAckResult = { ok: true, seq: ack.seq, status: ack.status, at: nowMs() };
+      this.received.push({ kind: 'ack', ok: true, seq: ack.seq, status: ack.status });
       return { ok: true, seq: ack.seq, status: ack.status };
     }
     this.lastConflict = { seq: ack.seq, status: ack.status };
+    this.lastAckResult = { ok: false, code: ack.status, seq: ack.seq, at: nowMs() };
+    this.received.push({ kind: 'ack', ok: false, code: ack.status, seq: ack.seq });
     return { ok: false, code: ack.status, seq: ack.seq };
   }
 
@@ -640,10 +818,7 @@ export class Authority {
     if (msg.type === 'hello') return this.#onHello(msg);
     if (msg.type === 'ack') { this.#onAckMessage(msg); return null; }
     if (msg.type === 'pull') {
-      const open = openMessage(msg, this.#peerResolver());
-      if (!open.ok) return sealMessage({ type: 'error', code: open.code }, this.currentSigningKey());
-      const r = this.sendNext();
-      return r.sent ? null : sealMessage({ type: 'noop', reason: r.reason ?? 'none' }, this.currentSigningKey());
+      return this.#onPull(msg);
     }
     if (msg.type === 'propose') {
       const res = this.#onPropose(msg);

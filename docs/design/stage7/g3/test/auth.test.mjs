@@ -3,21 +3,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startPair, restartReplica, sleep } from './helpers.mjs';
 
-async function createSignedGrant(a, id, { grant_epoch = 1, scope = ['raw_event', 'claim', 'task'] } = {}) {
+// 第七轮 P1-3：授权只能从 pending 创建 → 显式激活（grant_epoch 推进一次）→ 签名。
+// 这里只改测试前置步骤，不改原有断言。
+async function createSignedGrant(a, id, { grant_epoch = 1, scope = ['raw_event', 'claim', 'task'], expires_at = '2030-01-01T00:00:00Z' } = {}) {
   const payload = {
     grantee: 'ins_B', scope, purpose: '实验授权', grant_epoch,
-    state: 'active', expires_at: '2030-01-01T00:00:00Z',
+    state: 'pending', expires_at,
   };
   const c = await a.send({
     cmd: 'commit',
-    op: { op_id: `grant-${id}`, kind: 'authorization', id, op: 'create', state: 'active', payload },
+    op: { op_id: `grant-${id}`, kind: 'authorization', id, op: 'create', payload },
   });
   assert.equal(c.ok, true, JSON.stringify(c));
+  const cRec = await a.send({ cmd: 'get', kind: 'authorization', id });
+  assert.equal(cRec.record?.state, 'pending', JSON.stringify(cRec));
+  const act = await a.send({
+    cmd: 'commit',
+    op: { op_id: `activate-${id}`, kind: 'authorization', id, op: 'state', expected_rev: cRec.record.rev, state: 'active' },
+  });
+  assert.equal(act.ok, true, JSON.stringify(act));
   const s = await a.send({ cmd: 'sign_grant', grant_id: id, op_id: `sign-${id}` });
   assert.equal(s.ok, true, JSON.stringify(s));
   const v = await a.send({ cmd: 'verify_grant', grant_id: id });
   assert.equal(v.ok, true, JSON.stringify(v));
-  return { grant_id: id, grant_epoch };
+  const rec = await a.send({ cmd: 'get', kind: 'authorization', id });
+  return { grant_id: id, grant_epoch: rec.record.payload.grant_epoch };
 }
 
 function rawOp(opId, id, text = 'x') {
@@ -96,12 +106,15 @@ test('C09 跨进程授权：签名授权可提交；撤销后不重启的 B 被�
   assert.equal(revAgain.ok, false, JSON.stringify(revAgain));
   assert.equal(revAgain.code, 'illegal-transition');
 
-  // 伪造更高 grant_epoch：拒
+  // 伪造更高 grant_epoch：拒（前置同样走 pending → active → 签名）
   const forgedGrant = await p.a.send({
     cmd: 'commit',
-    op: { op_id: 'grant-G3', kind: 'authorization', id: 'G3', op: 'create', state: 'active', payload: { grantee: 'ins_B', scope: ['raw_event'], purpose: 'x', grant_epoch: 9, state: 'active', expires_at: '2030-01-01T00:00:00Z' } },
+    op: { op_id: 'grant-G3', kind: 'authorization', id: 'G3', op: 'create', payload: { grantee: 'ins_B', scope: ['raw_event'], purpose: 'x', grant_epoch: 9, state: 'pending', expires_at: '2030-01-01T00:00:00Z' } },
   });
   assert.equal(forgedGrant.ok, true);
+  const g3rec = await p.a.send({ cmd: 'get', kind: 'authorization', id: 'G3' });
+  const g3act = await p.a.send({ cmd: 'commit', op: { op_id: 'activate-G3', kind: 'authorization', id: 'G3', op: 'state', expected_rev: g3rec.record.rev, state: 'active' } });
+  assert.equal(g3act.ok, true, JSON.stringify(g3act));
   const signed = await p.a.send({ cmd: 'sign_grant', grant_id: 'G3', op_id: 'sign-G3' });
   assert.equal(signed.ok, true);
   const r5 = await p.b.send({ cmd: 'propose', op: rawOp('op-b5', 'b5', '五'), grant_id: 'G3', grant_epoch: 1, auth_epoch: sa.authEpoch });
@@ -115,13 +128,16 @@ test('C09 过期授权与签名被改的授权：跨进程提案均被拒，不�
   // 已过期授权（真实签名）
   const expiredPayload = {
     grantee: 'ins_B', scope: ['raw_event'], purpose: '过期授权', grant_epoch: 1,
-    state: 'active', expires_at: '2020-01-01T00:00:00Z',
+    state: 'pending', expires_at: '2020-01-01T00:00:00Z',
   };
-  const c = await p.a.send({ cmd: 'commit', op: { op_id: 'grant-GE', kind: 'authorization', id: 'GE', op: 'create', state: 'active', payload: expiredPayload } });
+  const c = await p.a.send({ cmd: 'commit', op: { op_id: 'grant-GE', kind: 'authorization', id: 'GE', op: 'create', payload: expiredPayload } });
   assert.equal(c.ok, true, JSON.stringify(c));
+  const geRec = await p.a.send({ cmd: 'get', kind: 'authorization', id: 'GE' });
+  const geAct = await p.a.send({ cmd: 'commit', op: { op_id: 'activate-GE', kind: 'authorization', id: 'GE', op: 'state', expected_rev: geRec.record.rev, state: 'active' } });
+  assert.equal(geAct.ok, true, JSON.stringify(geAct));
   const s = await p.a.send({ cmd: 'sign_grant', grant_id: 'GE', op_id: 'sign-GE' });
   assert.equal(s.ok, true, JSON.stringify(s));
-  const r1 = await p.b.send({ cmd: 'propose', op: rawOp('op-b6', 'b6', '六'), grant_id: 'GE', grant_epoch: 1, auth_epoch: 0 });
+  const r1 = await p.b.send({ cmd: 'propose', op: rawOp('op-b6', 'b6', '六'), grant_id: 'GE', grant_epoch: geRec.record.payload.grant_epoch + 1, auth_epoch: 0 });
   assert.equal(r1.propose?.ok, false, JSON.stringify(r1));
   assert.equal(r1.propose.code, 'grant-expired');
   assert.equal((await p.a.send({ cmd: 'get', kind: 'raw_event', id: 'b6' })).record, null, '过期授权提案不落账');

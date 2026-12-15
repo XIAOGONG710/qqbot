@@ -55,7 +55,25 @@ if (role === 'authority') {
   }
   const sockets = new Set();
   let peerSocket = null;
-  let waitAck = null;
+
+  // 只认本批实际结果：lastAckResult 必须是这次等待开始之后、针对同一 seq 的
+  // applied/duplicate；超时、held、旧 ack、gap/conflict 一律不算 acked。
+  function waitAckResult(seq, timeoutMs) {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const tick = () => {
+        const res = auth.lastAckResult;
+        if (res && res.at >= started && res.seq === seq && (res.ok || (res.code && res.code !== 'held'))) {
+          if (res.ok) resolve({ ok: true, acked: true, ack: { seq: res.seq, status: res.status } });
+          else resolve({ ok: false, acked: false, code: res.code, seq });
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) { resolve({ ok: false, timeout: true, seq }); return; }
+        setTimeout(tick, 10);
+      };
+      tick();
+    });
+  }
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
@@ -73,9 +91,6 @@ if (role === 'authority') {
         try { msg = JSON.parse(line); } catch { continue; }
         const resp = auth.handleInbound(msg);
         if (resp) socket.write(`${JSON.stringify(resp)}\n`);
-        if (msg.type === 'ack' && waitAck && (msg.ack?.seq === waitAck.seq || auth.lastAck?.seq === waitAck.seq)) {
-          const w = waitAck; waitAck = null; w.resolve({ ok: true, acked: true, ack: auth.lastAck });
-        }
       }
     });
     socket.on('close', () => { sockets.delete(socket); if (peerSocket === socket) { peerSocket = null; auth.socket = null; } });
@@ -96,27 +111,18 @@ if (role === 'authority') {
       if (cmd.cmd === 'commit') reply(id, { ok: true, result: auth.commit(cmd.op) });
       else if (cmd.cmd === 'sync') {
         const cp = auth.armedCrash; auth.armedCrash = null;
-        const before = auth.lastAck;
         const r = auth.sendNext({ crashPoint: cp });
         if (!r.sent) { reply(id, { ok: false, ...r }); return; }
         const seq = r.seq;
-        // 等 ack（或超时）
-        const acked = await new Promise((resolve) => {
-          const t = setTimeout(() => { if (waitAck) waitAck = null; resolve({ ok: false, timeout: true, seq }); }, Number(cmd.timeoutMs ?? 4000));
-          waitAck = { seq, resolve: (v) => { clearTimeout(t); resolve(v); } };
-          // 可能 ack 已经先到（极快），轮询一次当前状态
-          if (auth.lastAck && auth.lastAck !== before) { clearTimeout(t); waitAck = null; resolve({ ok: true, acked: true, ack: auth.lastAck }); }
-        });
+        const acked = await waitAckResult(seq, Number(cmd.timeoutMs ?? 4000));
         reply(id, { ok: true, sent: true, seq, resend: r.resend, ...acked });
       } else if (cmd.cmd === 'resend') {
-        const before = auth.lastAck;
         const r = auth.resendSeq(cmd.seq);
-        const acked = await new Promise((resolve) => {
-          const t = setTimeout(() => { if (waitAck) waitAck = null; resolve({ ok: false, timeout: true, seq: cmd.seq }); }, Number(cmd.timeoutMs ?? 4000));
-          waitAck = { seq: cmd.seq, resolve: (v) => { clearTimeout(t); resolve(v); } };
-          if (auth.lastAck && auth.lastAck !== before) { clearTimeout(t); waitAck = null; resolve({ ok: true, acked: true, ack: auth.lastAck }); }
-        });
+        if (!r.sent) { reply(id, { ok: false, ...r }); return; }
+        const acked = await waitAckResult(cmd.seq, Number(cmd.timeoutMs ?? 4000));
         reply(id, { ok: true, sent: true, seq: cmd.seq, ...acked });
+      } else if (cmd.cmd === 'trim_archive') {
+        reply(id, { ok: true, archive: auth.trimArchive(cmd.keep ?? 0) });
       } else if (cmd.cmd === 'build_next') {
         const b = auth.buildNextBatch({ ignorePending: true, perRecord: cmd.perRecord === true });
         reply(id, { ok: true, batch: b?.batch ?? null, seq: b?.seq ?? null });
@@ -125,11 +131,22 @@ if (role === 'authority') {
       } else if (cmd.cmd === 'arm_crash') {
         auth.armedCrash = cmd.point;
         reply(id, { ok: true });
+      } else if (cmd.cmd === 'hold_ack') {
+        auth.holdAck = !!cmd.value;
+        reply(id, { ok: true, holdAck: auth.holdAck });
       } else if (cmd.cmd === 'status') {
         reply(id, { ok: true, status: auth.status() });
       } else if (cmd.cmd === 'get') {
         const rec = auth.get(cmd.kind, cmd.id);
         reply(id, { ok: true, record: rec ? structuredClone(rec) : null, readable: auth.readable(cmd.kind, cmd.id) });
+      } else if (cmd.cmd === 'list') {
+        // 演示/上下文组装用只读枚举：返回全部对象及其可读判定（不暴露密钥）
+        const records = [];
+        for (const rec of auth.objects.values()) {
+          if (cmd.kind && rec.kind !== cmd.kind) continue;
+          records.push({ ...structuredClone(rec), readable: auth.readable(rec.kind, rec.id) });
+        }
+        reply(id, { ok: true, records });
       } else if (cmd.cmd === 'seal_record') {
         reply(id, { ok: true, ...auth.sealRecord(cmd.kind, cmd.id, cmd.text, { opId: cmd.opId }) });
       } else if (cmd.cmd === 'open_record') {
@@ -155,7 +172,7 @@ if (role === 'authority') {
         reply(id, { ok: true, lastAck: auth.lastAck ?? null, errors: auth.received.slice(-5) });
       } else if (cmd.cmd === 'verify_grant') {
         const g = auth.get('authorization', cmd.grant_id);
-        reply(id, { ok: true, ...(g ? auth.verifyGrantSignature(g.payload) : { ok: false, code: 'no_grant' }) });
+        reply(id, { ok: true, ...(g ? auth.verifyGrantSignature(g.payload, { grantId: g.id }) : { ok: false, code: 'no_grant' }) });
       } else if (cmd.cmd === 'commit_external') {
         const op = {
           op_id: cmd.op_id ?? `xa-create-${cmd.id}`, kind: 'external_action', id: cmd.id, op: 'create',
@@ -222,7 +239,7 @@ if (role === 'authority') {
       const r = rep.handleMessage(msg);
       if (r.type === 'key_update_ack') {
         // 拿到新公钥后，重新 pull，让 A 重发未确认的批
-        setTimeout(() => sendPull(), 10);
+        setTimeout(() => { if (!pullWaiter) pullLoop().catch(() => {}); }, 10);
       }
       return r;
     }
@@ -248,7 +265,10 @@ if (role === 'authority') {
       return null;
     }
     if (msg.type === 'noop') {
-      if (pullWaiter) { const w = pullWaiter; pullWaiter = null; w.resolve({ ok: true, noop: true }); }
+      if (pullWaiter) {
+        const w = pullWaiter; pullWaiter = null;
+        w.resolve({ ok: true, noop: true, reason: msg.reason ?? null, after_seq: msg.after_seq ?? null, built_seq: msg.built_seq ?? null });
+      }
       return null;
     }
     if (msg.type === 'error') {
@@ -266,14 +286,60 @@ if (role === 'authority') {
     return true;
   }
 
-  function sendPull() {
-    if (!sendSigned({ type: 'pull', after_seq: rep.receiver.lastAppliedSeq, auth_epoch: rep.receiver.authEpoch, sender: instance })) {
+  function sendPull(overrides = null) {
+    const info = rep.lastBatchInfo();
+    const stream = info.stream ?? `${rep.peerInstance}->${instance}`;
+    const body = {
+      type: 'pull',
+      after_seq: rep.receiver.lastAppliedSeq,
+      auth_epoch: rep.receiver.authEpoch,
+      sender: instance,
+      stream,
+      incarnation: info.incarnation ?? null,
+      last_batch_hash: info.last_batch_hash ?? null,
+      ...(overrides && typeof overrides === 'object' ? overrides : {}),
+    };
+    if (!sendSigned(body)) {
       return Promise.resolve({ ok: false, error: 'not-connected' });
     }
     return new Promise((resolve) => {
       const t = setTimeout(() => { if (pullWaiter) pullWaiter = null; resolve({ ok: false, timeout: true }); }, 5000);
       pullWaiter = { resolve: (v) => { clearTimeout(t); resolve(v); } };
     });
+  }
+
+  // 连续拉取到对方明确回 caught-up 为止；任何报错/不一致立即停下并阻塞读取与新动作，
+  // 只有重新追平才解除。不看「对方发了个 noop」就当成追平。
+  async function pullLoop(timeoutMs = 15000) {
+    const started = Date.now();
+    let last = null;
+    for (let round = 0; round < 500; round++) {
+      if (Date.now() - started > timeoutMs) {
+        rep.markSyncBlocked('sync_timeout', String(round));
+        return { ok: false, error: 'sync_timeout', rounds: round };
+      }
+      const r = await sendPull();
+      last = r;
+      if (!r.ok) {
+        const err = r.error ?? 'peer_rejected';
+        rep.markSyncBlocked(err, r);
+        return r;
+      }
+      if (r.noop) {
+        if (r.reason === 'caught-up') { rep.clearSyncBlocked({ after_seq: r.after_seq }); return { ok: true, caughtUp: true, after_seq: r.after_seq, built_seq: r.built_seq }; }
+        const err = `sync_${r.reason ?? 'not_caught_up'}`;
+        rep.markSyncBlocked(err, r);
+        return { ok: false, error: err, reason: r.reason ?? null };
+      }
+      if (r.status === 'gap' || r.status === 'conflict') {
+        const err = `sync_${r.status}`;
+        rep.markSyncBlocked(err, r);
+        return { ok: false, error: err, status: r.status, seq: r.seq };
+      }
+      // applied/duplicate：继续拉下一轮
+    }
+    rep.markSyncBlocked('sync_rounds_exceeded', String(last?.seq ?? ''));
+    return { ok: false, error: 'sync_rounds_exceeded' };
   }
 
   function connect() {
@@ -314,11 +380,35 @@ if (role === 'authority') {
     try {
       if (cmd.cmd === 'status') reply(id, { ok: true, status: rep.status() });
       else if (cmd.cmd === 'read') reply(id, { ok: true, ...rep.read(cmd.kind, cmd.id) });
+      else if (cmd.cmd === 'list') {
+        if (rep.syncBlocked) { reply(id, { ok: false, code: 'sync_blocked', detail: rep.syncBlocked }); }
+        else {
+          const records = [];
+          for (const w of rep.receiver.records.values()) {
+            if (cmd.kind && w.kind !== cmd.kind) continue;
+            records.push({ ...structuredClone(w), readable: rep.receiver.readable(w.kind, w.id) });
+          }
+          reply(id, { ok: true, records });
+        }
+      }
       else if (cmd.cmd === 'arm_fault') { rep.faultPoint = cmd.point; reply(id, { ok: true }); }
-      else if (cmd.cmd === 'pull') { reply(id, await sendPull()); }
+      else if (cmd.cmd === 'pull') { reply(id, await pullLoop(Number(cmd.timeoutMs ?? 15000))); }
+      else if (cmd.cmd === 'pull_custom') {
+        // 测试钩子：带覆盖字段发一次 pull（验证 A 侧校验与 B 侧追不平暂停），不循环
+        const r = await sendPull(cmd.overrides ?? {});
+        if (!r.ok) { rep.markSyncBlocked(r.error ?? 'peer_rejected', r); reply(id, r); }
+        else if (r.noop && r.reason === 'caught-up') { rep.clearSyncBlocked({ after_seq: r.after_seq }); reply(id, r); }
+        else if (r.noop) { rep.markSyncBlocked(`sync_${r.reason ?? 'not_caught_up'}`, r); reply(id, { ok: false, error: `sync_${r.reason ?? 'not_caught_up'}` }); }
+        else reply(id, r);
+      }
       else if (cmd.cmd === 'disconnect') { if (socket) socket.destroy(); reply(id, { ok: true }); }
       else if (cmd.cmd === 'reconnect') { const r = await connect(); reply(id, { ok: true, ...r }); }
       else if (cmd.cmd === 'propose') {
+        // 第七轮 P0-2：同步历史对不上/未追平时暂停新动作，直到重新追平；
+        // 未配对（unknown_key）等身份类拒绝不算「未追平」，仍交给 A 回 propose_result。
+        const syncHistoryCodes = new Set(['history_mismatch', 'progress_ahead', 'progress_not_acked', 'incarnation_mismatch',
+          'stream_mismatch', 'gap', 'conflict', 'batch_hash_mismatch', 'record_hashes_mismatch', 'sync_timeout', 'sync_rounds_exceeded']);
+        if (rep.syncBlocked && syncHistoryCodes.has(rep.syncBlocked)) { reply(id, { ok: false, error: 'sync_blocked', detail: rep.syncBlocked }); return; }
         const p = new Promise((resolve) => {
           const t = setTimeout(() => { if (proposeWaiter) proposeWaiter = null; resolve({ ok: false, timeout: true }); }, 5000);
           proposeWaiter = { resolve: (v) => { clearTimeout(t); resolve(v); } };

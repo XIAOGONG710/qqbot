@@ -1,7 +1,7 @@
 # G3 独立进程实验环境
 
-第七阶段第五轮在 `stage7-g3` 分支新增了实验层实现与测试；第六轮（G3 独立审查与加固）在分支 `stage7-g3-review-fixes` 上继续修复密钥损坏恢复与首次身份绑定问题。只用于实验，不接生产。
-第五轮成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)，第六轮见 [`../report-round6.md`](../report-round6.md)。
+第七阶段第五轮在 `stage7-g3` 分支新增了实验层实现与测试；第六轮（G3 独立审查与加固）和第七轮（独立复核修复、旧副本追平与合成演示）在分支 `stage7-g3-review-fixes` 上继续。只用于实验，不接生产。
+第五轮成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)，第六轮见 [`../report-round6.md`](../report-round6.md)，第七轮见 [`../report-round7.md`](../report-round7.md)。
 
 ## 结构
 
@@ -18,6 +18,13 @@
 - 首次身份绑定改为 owner 带外信任锚 + 设备证书链验证；A 只接受显式配对的对端，B 拒绝自签/篡改/回滚的 identified 与 key_update；轮换证书沿旧钥链验证；撤销对端持久化。
 - `sealMessage` 签验都不含 `key_id`；`FakeTool` 状态损坏时抛错不回落初始值。
 
+## 第七轮改动要点
+
+- 撤回禁读不可恢复：存在指向目标的撤回记录即禁读，任何状态（含 failed）不解除；A/B 共用同一规则。
+- 旧副本先追平再开放：pull 校验 after_seq、流/代次与历史连续性；归档被截断时发 checkpoint（带最新撤回与授权水位）；历史不匹配或进度超前时 B 进入 `syncBlocked`，读与新动作暂停，追平后解除。
+- raw_event 只追加：update 只允许 `body_enc`/`body_cipher`；claim 只以 `status` 为业务状态；authorization 必须 pending→active→签名，`grant_epoch` 随状态变更推进且签名绑定 grant_id；ack 语义修正（缺口不推进、重发 duplicate 才算成功）。
+- 合成演示见 [`demo/README.md`](demo/README.md)：`node docs/design/stage7/g3/demo/run.mjs`。
+
 ## 运行测试
 
 Windows 上 `node --test` 传目录会报 `MODULE_NOT_FOUND`，需逐文件运行：
@@ -32,9 +39,10 @@ node --test --test-force-exit docs/design/stage7/g3/test/keys.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/keystore.failclosed.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/multiprocess.test.mjs
 node --test --test-force-exit docs/design/stage7/g3/test/robustness.test.mjs
+node --test --test-force-exit docs/design/stage7/g3/test/round7.test.mjs
 ```
 
-实测环境 Node v26.4.0：第六轮 9 个文件 42 项（原有 29 项 + 新增 13 项），42 pass / 0 fail；完整原始输出见 [`test-output-round6.txt`](test-output-round6.txt)，第五轮原始输出 [`test-output-round5.txt`](test-output-round5.txt) 未改动。
+实测环境 Node v26.4.0：第七轮 10 个文件 49 项（原有 9 文件 42 项 + 新增 `round7.test.mjs` 7 项），49 pass / 0 fail；连同 protocol-tests 60 项与 checker-mutations 9 项合计 118 项全过。第七轮完整原始输出见 [`test-output-round7.txt`](test-output-round7.txt)，第六轮 [`test-output-round6.txt`](test-output-round6.txt)，第五轮 [`test-output-round5.txt`](test-output-round5.txt) 未改动。
 
 ## 边界
 
