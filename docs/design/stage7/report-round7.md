@@ -84,5 +84,5 @@
 
 ## 5. 提交与回退
 
-- 提交：见本轮 `git log` 最新提交号（提交信息 `docs(stage7): G3 第七轮独立复核修复与合成演示`）。
-- 回退：`git revert <提交号>`；本轮只新增/修改 `docs/design/stage7/g3/` 与 `docs/design/stage7/protocol-tests/v4/{cursor,wire}.mjs`，生产代码未改，回退无副作用。
+- 提交：`615525ca`（`docs(stage7): G3 第七轮独立复核修复与合成演示`），已推送到 `origin/stage7-g3-review-fixes`；`main` 保持 `38a13296` 未动。
+- 回退：`git revert 615525ca`；本轮只新增/修改 `docs/design/stage7/g3/` 与 `docs/design/stage7/protocol-tests/v4/{cursor,wire}.mjs`，生产代码未改，回退无副作用。
