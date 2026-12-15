@@ -12,15 +12,15 @@ export const workerPath = path.resolve(here, '../lib/worker.mjs');
 const ownedLabs = new Set();
 export function makeTempDir(prefix = 'g3-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  if (prefix.startsWith('g3-r8-')) ownedLabs.add(dir);
+  if (/^g3-r[89]-/.test(prefix)) ownedLabs.add(dir);
   return dir;
 }
 
-// 只允许清理本进程创建且仍在临时目录下的独立第八轮夹具。
+// 只允许清理本进程创建且仍在临时目录下的独立第八、九轮夹具。
 export function disposeLab(dir) {
   if (!ownedLabs.has(dir) || fs.lstatSync(dir).isSymbolicLink()) throw new Error('not_lab_dir');
   const actual = fs.realpathSync(dir);
-  if (path.dirname(actual) !== fs.realpathSync(os.tmpdir()) || !path.basename(actual).startsWith('g3-r8-')) {
+  if (path.dirname(actual) !== fs.realpathSync(os.tmpdir()) || !/^g3-r[89]-/.test(path.basename(actual))) {
     throw new Error('not_lab_dir');
   }
   fs.rmSync(actual, { recursive: true, maxRetries: 3 });

@@ -1,0 +1,70 @@
+{
+  "experiment": "stage7-round9",
+  "date": "2026-12-15",
+  "data": "synthetic",
+  "native": {
+    "sessions": {
+      "chatgpt": 1,
+      "codex": 1
+    },
+    "prompts": {
+      "chatgpt": 4,
+      "codex": 4
+    },
+    "order": [
+      "A1",
+      "B1",
+      "B2",
+      "A2",
+      "A3",
+      "B3",
+      "A4",
+      "B4"
+    ],
+    "matchedPagePrefixes": 8,
+    "matchedChatPromptEchoes": 4,
+    "codexUserEchoes": 0,
+    "matchedCodexSendTurnIds": [
+      "B3",
+      "B4"
+    ],
+    "directRead": {
+      "tool": "read_thread",
+      "status": "completed",
+      "sourceIdInRequest": true,
+      "requestIncludedAnswer": false
+    },
+    "entitySeparatorSeen": true,
+    "idleWithOldPageObserved": true,
+    "allLabelsDistinct": true,
+    "projectedMessagesEqualSent": 4,
+    "finalPromptStatesNoActiveDecision": true,
+    "finalPromptExcludesBothLabels": true,
+    "finalPromptIncludesProgress": true
+  },
+  "offlineCheckOfNativePages": {
+    "turns": {
+      "chatgpt": 4,
+      "codex": 4
+    },
+    "controls": {
+      "codexBeforeRead": "UNKNOWN",
+      "chatBeforeReceipt": "UNKNOWN"
+    },
+    "readCompleted": true,
+    "directFieldsMatched": 4,
+    "receiptMatched": true,
+    "correctionMatched": true,
+    "handoffsMatched": 4,
+    "finalDecision": "UNKNOWN",
+    "progressPreserved": true,
+    "terminalReplay": true
+  },
+  "offlineControllerRestart": {
+    "distinctProcesses": 7,
+    "duplicateRefused": true,
+    "handoffsMatched": 4,
+    "completeReplayNoOutput": true,
+    "finalFiles": 5
+  }
+}
