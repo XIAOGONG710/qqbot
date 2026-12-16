@@ -10,17 +10,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const workerPath = path.resolve(here, '../lib/worker.mjs');
 
 const ownedLabs = new Set();
+const disposableName = /^g3-r(?:8|9|10)-/;
 export function makeTempDir(prefix = 'g3-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  if (/^g3-r[89]-/.test(prefix)) ownedLabs.add(dir);
+  if (disposableName.test(prefix)) ownedLabs.add(dir);
   return dir;
 }
 
-// 只允许清理本进程创建且仍在临时目录下的独立第八、九轮夹具。
+// 只允许清理本进程创建且仍在临时目录下的独立实验夹具。
 export function disposeLab(dir) {
   if (!ownedLabs.has(dir) || fs.lstatSync(dir).isSymbolicLink()) throw new Error('not_lab_dir');
   const actual = fs.realpathSync(dir);
-  if (path.dirname(actual) !== fs.realpathSync(os.tmpdir()) || !/^g3-r[89]-/.test(path.basename(actual))) {
+  if (path.dirname(actual) !== fs.realpathSync(os.tmpdir()) || !disposableName.test(path.basename(actual))) {
     throw new Error('not_lab_dir');
   }
   fs.rmSync(actual, { recursive: true, maxRetries: 3 });
@@ -61,6 +62,8 @@ export class WorkerProc {
     this.child.on('exit', (code, signal) => {
       this.exited = true;
       this.exitInfo = { code, signal };
+      // 已收到 ready 时重复 resolve 无效。只等退出码的负例也不会产生未处理的拒绝。
+      this.readyResolve(null);
       for (const [, p] of this.pending) p.resolve({ ok: false, exited: true, code, signal });
       this.pending.clear();
     });
@@ -104,6 +107,7 @@ export const anchors = new Map(); // port -> A 的带外信任锚（测试里模
 export async function startAuthority(dir, opts = {}) {
   const a = new WorkerProc({ role: 'authority', dir, instance: 'ins_A', owner: 'idn_owner_A', ...opts });
   const ready = await a.ready;
+  if (!ready) throw new Error('authority_exited_before_ready');
   a.port = ready.port;
   a.pid = ready.pid;
   const t = await a.send({ cmd: 'trust_anchor' });
@@ -123,7 +127,7 @@ export async function startReplica(dir, port, opts = {}) {
     extra.push('--trust-file', trustInput);
   }
   const b = new WorkerProc({ role: 'replica', dir, peerPort: port, instance: 'ins_B', ...opts, extra });
-  await b.ready;
+  if (!await b.ready) throw new Error('replica_exited_before_ready');
   // 等识别完成（连接后 B 发 hello，A 回签名 identified）
   await new Promise((r) => setTimeout(r, 80));
   return b;

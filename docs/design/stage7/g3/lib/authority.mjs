@@ -212,7 +212,7 @@ export class Authority {
   }
 
   #loadArchive() {
-    const r = readJsonSnapshot(path.join(this.dir, 'archive.json'));
+    const r = readJsonSnapshot(path.join(this.dir, 'archive.json'), { arrayRoot: true });
     if (r.ok && Array.isArray(r.value)) {
       for (const b of r.value) {
         if (b && Number.isSafeInteger(b.seq)) this.batchArchive.set(b.seq, b);

@@ -1,0 +1,138 @@
+{
+  "experiment": "stage7-round10",
+  "date": "2026-12-16",
+  "source": "synthetic",
+  "native": {
+    "sessions": {
+      "chatgpt": 2,
+      "codex": 2
+    },
+    "promptsByWindow": {
+      "A": 2,
+      "B": 1,
+      "C": 2,
+      "D": 3
+    },
+    "promptsTotal": 8,
+    "windowRoles": {
+      "A": "chatgpt_source",
+      "B": "codex_blind",
+      "C": "codex_with_local_reader",
+      "D": "chatgpt_receive_and_reopen"
+    },
+    "codexQueries": [
+      {
+        "attempt": 1,
+        "originalQuestionPresent": true,
+        "exactCommand": false,
+        "toolStatus": "failed",
+        "exit": 1
+      },
+      {
+        "attempt": 2,
+        "originalQuestionPresent": true,
+        "exactCommand": true,
+        "toolStatus": "completed",
+        "exit": 0
+      }
+    ],
+    "firstQueryIssue": "closing_quote_missing",
+    "secondQuerySelection": "explicit_question_on_two_topic_snapshot",
+    "chatHandoff": "explicit_typed_record_before_reopening_same_conversation",
+    "reopen": {
+      "oldClosed": true,
+      "newTab": true,
+      "sameConversation": true,
+      "historyAndAckRestored": true,
+      "visuallyChecked": true
+    },
+    "checks": {
+      "codeInBlindAnswer": false,
+      "codeInCodexAnswer": [
+        false,
+        true
+      ],
+      "codeInProgressFrame": true,
+      "receiptInChatAnswer": [
+        false,
+        true
+      ],
+      "sameQuestion": true,
+      "restoredProgressTerms": true,
+      "otherTopicInAnswers": false
+    },
+    "humanReview": {
+      "B1": "unknown",
+      "C1": "unknown_after_failed_tool",
+      "C2": {
+        "codeAndWork": true,
+        "activeDate": null,
+        "reasonCorrect": false,
+        "statedReasonFor": "withdrawal",
+        "sourceReasonFor": "reschedule",
+        "simulationOnly": true
+      },
+      "D1": "unknown",
+      "D2": "acknowledged",
+      "D3": {
+        "progressCorrect": true,
+        "receiptCorrect": true,
+        "reasonCorrect": true,
+        "withdrawalReasonReportedAsUnknown": true,
+        "activeDate": null
+      }
+    }
+  },
+  "lab": {
+    "topicCount": 2,
+    "oldReplicaOfflineDuringAmendment": true,
+    "bothWorkersRestarted": true,
+    "initialNorth": {
+      "done": [
+        "初校"
+      ],
+      "todo": "压纹",
+      "activeDate": null
+    },
+    "events": [
+      {
+        "type": "reschedule",
+        "from": "周二",
+        "to": "周六",
+        "reason": "打样机检修"
+      },
+      {
+        "type": "withdraw",
+        "reason": null
+      }
+    ],
+    "proposal": {
+      "expectedRevision": 1,
+      "revision": 2
+    },
+    "finalNorth": {
+      "done": [
+        "初校",
+        "压纹"
+      ],
+      "todo": "打孔",
+      "activeDate": null
+    },
+    "sourceKeyPreserved": true,
+    "southUnchanged": true
+  },
+  "postRunReplay": {
+    "newNativeCalls": 0,
+    "typedEventsInLookup": true,
+    "finalNorthMatchesNativeLab": true,
+    "southUnchanged": true,
+    "replicaCaughtUp": true
+  },
+  "notValidated": [
+    "fixed_lookup_in_new_native_codex_session",
+    "native_chat_without_explicit_handoff",
+    "unattended_sync",
+    "private_history",
+    "production"
+  ]
+}

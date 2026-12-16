@@ -55,7 +55,7 @@ export function writeJsonAtomic(file, obj) {
 }
 
 // 读取快照；解析失败或校验和不符返回 { ok:false, backup }，文件被改名为损坏副本，绝不返回半截对象。
-export function readJsonSnapshot(file, { checksumField = '_checksum' } = {}) {
+export function readJsonSnapshot(file, { checksumField = '_checksum', arrayRoot = false } = {}) {
   if (!fs.existsSync(file)) return { ok: false, missing: true };
   let raw;
   try {
@@ -69,14 +69,23 @@ export function readJsonSnapshot(file, { checksumField = '_checksum' } = {}) {
   } catch (e) {
     return { ok: false, error: `json:${e.message}`, backup: quarantine(file) };
   }
+  if (arrayRoot && (!checksumField || typeof obj?.[checksumField] !== 'string')) {
+    return { ok: false, error: 'array_checksum_missing', backup: quarantine(file) };
+  }
   if (checksumField && obj && typeof obj === 'object') {
     const stored = obj[checksumField];
     if (typeof stored === 'string') {
       const { [checksumField]: _s, ...rest } = obj;
-      if (sha256Hex(canonicalValue(rest)) !== stored) {
+      // 归档写入时在数组上计算校验值，附加校验字段的对象展开会留下连续数字键。
+      // 只在调用方明确要求数组时还原原类型。普通数字键对象仍按对象校验。
+      if (arrayRoot && !Object.keys(rest).every((k, i) => k === String(i))) {
+        return { ok: false, error: 'invalid_array_keys', backup: quarantine(file) };
+      }
+      const value = arrayRoot ? Object.values(rest) : rest;
+      if (sha256Hex(canonicalValue(value)) !== stored) {
         return { ok: false, error: 'checksum_mismatch', backup: quarantine(file) };
       }
-      return { ok: true, value: rest };
+      return { ok: true, value };
     }
   }
   return { ok: true, value: obj };
