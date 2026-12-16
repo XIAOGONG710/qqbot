@@ -1,0 +1,58 @@
+$ node --test --test-force-exit docs/design/stage7/g3/test/round12.test.mjs
+✔ bridge 只认合法输入与端点：坏 JSON、缺字段、子代理、超长 stdin、坏端点都 {} 退出 0 (1647.2926ms)
+✔ pickInput 不读 transcript_path；审批后合法提问给合成上下文，重复 turn 与同窗追问按规则 (677.3055ms)
+✔ 对端只连不回时 bridge 1500ms 超时输出 {} 退出 0 且耗时小于 3 秒 (1589.9021ms)
+✔ 信任账本状态语义与非法入参 fail-closed (21.9444ms)
+✔ 信任生命周期：未审批不调 handler，审批放行，改 hash modified，再审批放行，撤销 revoked (1056.6655ms)
+✔ 同一 trustFile 新建 host 模拟重启：approved 仍 trusted，revoked 仍 revoked (1662.9038ms)
+✔ enabled:false 的报告与损坏账本都不放行、不崩溃（坏账本固定记 corrupt） (1121.2321ms)
+✔ 错 token 的合法输入被拒且 handler 未被调用（审计 bad_token） (620.254ms)
+✔ 两个会话绑定互不串：A 只拿 A 的上下文，A 配 B 的 cwd 与未绑定会话都拒绝 (911.1659ms)
+✔ 输入带 transcript_path 也不读、不出现在输出或审计里 (558.1984ms)
+✔ lab 重启后已绑定 handler 仍可用；host 关闭后端点被删、bridge 请求 {} 退出 0 (873.9023ms)
+✔ 审计只含哈希前缀、不含 prompt/session/cwd/token/端点路径 (542.2948ms)
+✔ 离线演示可跑（passed:true、nativeCalls:0）且拒绝额外参数 (1338.2592ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 12733.5888
+
+$ node docs/design/stage7/g3/demo/round12/run.mjs
+{"mode":"offline-hook-lab","nativeCalls":0,"bridgeSubprocesses":7,"steps":[{"step":"no_report","output":"{}","reason":"untrusted"},{"step":"unapproved","output":"{}","reason":"untrusted"},{"step":"approved","output":"context","reason":"served"},{"step":"modified","output":"{}","reason":"modified"},{"step":"reapproved","output":"context","reason":"served"},{"step":"revoked","output":"{}","reason":"revoked"},{"step":"after_restart","output":"context","reason":"served"}],"auditReasons":["untrusted","untrusted","served","modified","served","revoked","served"],"passed":true}
+
+$ node --test --test-force-exit docs/design/stage7/g3/test/round11.test.mjs
+✔ 用户说出展名、简称或同窗口的明确追问时选出唯一话题 (7.5669ms)
+✔ 歧义、转题、元指令、陌生项目和不带指代的闲聊不自动带入旧事 (0.6892ms)
+✔ 初始化只收指定来源的两轮，用户更正和模型进度分开取证 (3.0289ms)
+✔ 新进程只发用户原话到 Codex，选中的一份事实走单独上下文，历史原因逐件对应 (474.5496ms)
+✔ 代词不会跨窗延续，闲聊或歧义清空焦点，接收端没有隐式回退到上个项目 (372.8589ms)
+✔ 模型主动声称完成不改进度，明确模拟更新才写一次，重启后另一入口自动带回回执 (1100.0692ms)
+✔ 接收时来源发生改变，慢回答不发布，不暗中重试，也不让同窗口两个问题抢焦点 (518.6558ms)
+✔ 错误回显、重复轮次和错工单不能写入；窗口不能换绑或跨用同一标识 (616.2526ms)
+✔ App Server 两次同版只附一次背景，新版本独立补入，三次 turn/start 只含原话 (2.1514ms)
+✔ App Server 不能把空白对照当有依据的回答，未完成、错窗、错原问和额外工具均不采信 (0.7339ms)
+✔ ChatGPT 只接受锚定到对照页的下一轮，不能重发旧页或更改已读前缀 (0.9856ms)
+✔ 原生发送回执不能替代可读的新轮，旧页延迟只重读一次发送，已变化前缀直接停止 (1.1284ms)
+✔ 原样保留较长自然回答，旧接口仍拒绝 257 字，显式新上限也不能无限放开 (0.708ms)
+✔ 离线重演经过两个真实工作进程，无外调且可区分旧记录、当前回执和桌面对照 (2882.3235ms)
+✔ 对照题暗含回执、重复借用窗口、替换原话或伪造历史项都使复验无效 (438.0036ms)
+✔ 无账号演示不能触发实发，输出没有工单、回执或私有会话信息 (2087.9709ms)
+✔ 提交前只给已绑定的当前提问一份上下文，不回显原问，不读历史路径，拒绝重放和串窗 (427.3429ms)
+✔ 提交前根据每一轮取最新值，重启后从旧焦点恢复更新，歧义重置，不代替用户写入 (712.145ms)
+✔ 自然省略、标点和不确定更正分开处理，项目同名的道路天气不带入工单 (0.3602ms)
+✔ 终端发送与只读复查分开，超时后不会自动重发或把下一问塞进未确认窗口 (0.5372ms)
+✔ 只接收新开会话的目标轮，先到的完成通知与分散的消息按 ID 绑定 (0.4504ms)
+✔ 等待超时、额外工具或同 ID 不同回复都关闭本次订阅且不再次发送 (64.8757ms)
+✔ App Server 握手超时后迟到的 thread/start 不得再启动模型回合 (31.008ms)
+ℹ tests 23
+ℹ suites 0
+ℹ pass 23
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 9845.2739

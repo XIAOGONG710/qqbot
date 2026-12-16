@@ -3,6 +3,14 @@
 第七阶段第五轮在 `stage7-g3` 分支新增了实验层实现与测试；第六轮（G3 独立审查与加固）和第七轮（独立复核修复、旧副本追平与合成演示）在分支 `stage7-g3-review-fixes` 上继续。只用于实验，不接生产。
 第五轮成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)，第六轮见 [`../report-round6.md`](../report-round6.md)，第七轮见 [`../report-round7.md`](../report-round7.md)。
 
+## 第十二轮钩子绑定与信任审核
+
+[离线实验报告](../report-round12.md) · [离线演示与模块边界](demo/round12/README.md) · [完整测试输出](test-output-round12.txt)
+
+运行 `node docs/design/stage7/g3/demo/round12/run.mjs`；测试 `node --test --test-force-exit docs/design/stage7/g3/test/round12.test.mjs`。
+只做离线实验层：真实 Node 子进程当桥接、本机回环 host、按 Codex 报告的 hash 记信任账、fail-closed 和脱敏审计。
+没有安装钩子到用户项目、没有调用客户端或模型、没有访问外网；原生 Codex 桌面的 UI 钩子审查没有做。
+
 ## 第十一轮自然提问与自动接续
 
 [原生实测](../report-round11.md) · [离线演示和适配器](demo/round11/README.md) · [脱敏结果](demo/round11/evidence.json) · [完整测试输出](test-output-round11.txt)

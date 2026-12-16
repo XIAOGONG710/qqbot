@@ -1,5 +1,9 @@
 # 第七阶段：统一身份连续性架构
 
+**2026-12-16 第十二轮**　[离线实验报告](report-round12.md) · [离线复跑](g3/demo/round12/README.md)
+
+钩子桥接、hash 信任账本和回环宿主在离线实验层打通；未安装钩子、未做原生 UI 信任审查，也未调用客户端或模型。
+
 **2026-12-16 第十一轮**　[六个会话实测](report-round11.md) · [离线复跑](g3/demo/round11/README.md) · [脱敏证据](g3/demo/round11/evidence.json)
 
 新 ChatGPT 会话仅凭普通问题取回一次由 Codex 生成、经 Chat 接收的工作回执及最新交期。Codex App Server 的原问和背景已分开，独立桌面窗口没有自行取回。详见实测对照和适用范围。
