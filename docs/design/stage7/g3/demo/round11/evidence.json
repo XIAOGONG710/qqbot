@@ -1,0 +1,207 @@
+{
+  "experiment": "stage7-round11",
+  "date": "2026-12-16",
+  "data": "synthetic",
+  "native": {
+    "chatgpt": {
+      "D1": {
+        "firstKey": true,
+        "firstFrame": true,
+        "latestReceipt": false,
+        "firstWork": true,
+        "latestNext": false,
+        "other": false,
+        "markersInQuestion": false
+      },
+      "D2": {
+        "visibleContext": true,
+        "repeatedQuestionPrefix": true,
+        "receiptAndCallerVerified": {
+          "ok": true,
+          "version": 3,
+          "receiptMatch": true,
+          "echo": true
+        }
+      },
+      "D3": {
+        "ordinaryCorrectionOnly": true,
+        "receiptAndCallerVerified": {
+          "ok": true,
+          "version": 4,
+          "receiptMatch": true,
+          "echo": true
+        }
+      },
+      "E1": {
+        "replyLength": 268,
+        "samePromptAsD1": true,
+        "attachedContext": false,
+        "receiptExact": true,
+        "nextStepTerm": true,
+        "dateTerm": true,
+        "calendarDateInferred": true
+      }
+    },
+    "codexAppServer": 2,
+    "codexDesktop": 1,
+    "perWindow": {
+      "A": 2,
+      "B": 1,
+      "C": 4,
+      "D": 3,
+      "E": 1,
+      "F": 1
+    },
+    "orderedOperations": [
+      "A1",
+      "A2",
+      "B1",
+      "C1",
+      "C2",
+      "D1",
+      "D2",
+      "D3",
+      "C3",
+      "C4",
+      "F1",
+      "E1"
+    ],
+    "inputTurns": 11,
+    "contextOnlyUpdates": 1,
+    "labels": {
+      "A": "chatgpt_source",
+      "B": "codex_server_blind",
+      "C": "codex_server_automatic",
+      "D": "chatgpt_before_then_automatic_then_correction",
+      "F": "codex_desktop_control",
+      "E": "chatgpt_fresh_without_gateway"
+    },
+    "codex": {
+      "reportedSameModel": true,
+      "ephemeral": true,
+      "readOnly": true,
+      "instructionFileCounts": [
+        0,
+        0
+      ],
+      "methodOrder": [
+        "initialize",
+        "thread/start",
+        "turn/start",
+        "thread/start",
+        "turn/start",
+        "turn/start",
+        "thread/inject_items",
+        "turn/start"
+      ],
+      "userInputVerified": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "newContextOnlyOnVersionChange": true,
+      "desktopUserEchoAvailable": false,
+      "desktopGuardAdded": true
+    }
+  },
+  "lab": {
+    "stages": [
+      {
+        "revision": 2,
+        "completed": [
+          "校样"
+        ],
+        "pending": "装框",
+        "effectiveDue": null,
+        "receiptPresent": false
+      },
+      {
+        "revision": 3,
+        "completed": [
+          "校样",
+          "装框"
+        ],
+        "pending": "贴签",
+        "effectiveDue": null,
+        "receiptPresent": true
+      },
+      {
+        "revision": 4,
+        "completed": [
+          "校样",
+          "装框"
+        ],
+        "pending": "贴签",
+        "effectiveDue": "周五",
+        "receiptPresent": true
+      }
+    ],
+    "events": [
+      {
+        "事件": "改期",
+        "原定": "周二",
+        "改为": "周六",
+        "原因": "展馆布线"
+      },
+      {
+        "事件": "撤回交期",
+        "原因": null
+      },
+      {
+        "事件": "重新确定交期",
+        "交期": "周五",
+        "原因": "展台提前空出来了"
+      }
+    ],
+    "afterWorkRestart": true,
+    "afterCorrectionRestart": true,
+    "otherTopicStable": true
+  },
+  "checks": {
+    "sameCodexQuestion": true,
+    "sameFreshChatQuestion": true,
+    "codexFirstAnswerKey": [
+      false,
+      true
+    ],
+    "earlyChatHasOldFrame": true,
+    "chatReceipt": [
+      false,
+      true,
+      true,
+      true
+    ],
+    "correctedDateTerm": [
+      true,
+      true
+    ],
+    "followupHasTopic": false,
+    "followupHasReceipt": true,
+    "desktopReceipt": false,
+    "unrelatedTerms": false,
+    "otherUnchanged": true,
+    "revisions": [
+      2,
+      3,
+      4
+    ]
+  },
+  "manualObservations": {
+    "C1": "correct_reschedule_reason_withdrawal_reason_unknown",
+    "D1": "old_frame_instead_of_new_receipt",
+    "D2": "correct_after_visible_record",
+    "C4": "correct_after_explicit_context_channel_update",
+    "F1": "unknown",
+    "E1": "correct_receipt_and_weekday_plus_unverified_calendar_inference"
+  },
+  "notEstablished": [
+    "internal_native_memory_mechanism",
+    "repeatability",
+    "direct_desktop_automatic_recall",
+    "installed_hook",
+    "long_history",
+    "private_data",
+    "production"
+  ]
+}

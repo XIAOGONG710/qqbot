@@ -6,7 +6,9 @@ const digest = data => createHash('sha256').update(JSON.stringify(data)).digest(
 const id = value => typeof value === 'string' && value.trim() && value.length <= 256;
 const requireThat = (ok, reason) => { if (!ok) throw new Error(reason); };
 
-export function checkPage({ target, page, previous }) {
+// 上限来自调用方，页面不能自行扩大。原有短帧协议默认 256，显式自然短答最多 512。
+export function checkPage({ target, page, previous }, { replyLimit = 256 } = {}) {
+  requireThat(Number.isSafeInteger(replyLimit) && replyLimit >= 1 && replyLimit <= 512, 'invalid_reply_limit');
   const { threadId, kind, prompts, turnIds = [] } = target;
   requireThat(id(threadId) && ['codex', 'chatgpt'].includes(kind)
     && page?.thread?.id === threadId && page.thread.kind === kind, 'wrong_thread');
@@ -47,7 +49,7 @@ export function checkPage({ target, page, previous }) {
     requireThat(!user || turn.items.indexOf(user) < turn.items.indexOf(reply), 'wrong_prompt');
     requireThat(id(reply.id) && !messageIdsSeen.has(reply.id), 'duplicate_message');
     messageIdsSeen.add(reply.id);
-    requireThat(typeof reply.text === 'string' && reply.text.trim() && reply.text.length <= 256, 'invalid_reply');
+    requireThat(typeof reply.text === 'string' && reply.text.trim() && reply.text.length <= replyLimit, 'invalid_reply');
     const ref = digest([scope, turn.id, reply.id]);
     checkpoint.entries.push(digest([ref, user?.id ?? null, prompts[index], reply.text]));
     // 只还原本实验的分隔符，不将回复解析为 HTML。

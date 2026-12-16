@@ -3,6 +3,12 @@
 第七阶段第五轮在 `stage7-g3` 分支新增了实验层实现与测试；第六轮（G3 独立审查与加固）和第七轮（独立复核修复、旧副本追平与合成演示）在分支 `stage7-g3-review-fixes` 上继续。只用于实验，不接生产。
 第五轮成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)，第六轮见 [`../report-round6.md`](../report-round6.md)，第七轮见 [`../report-round7.md`](../report-round7.md)。
 
+## 第十一轮自然提问与自动接续
+
+[原生实测](../report-round11.md) · [离线演示和适配器](demo/round11/README.md) · [脱敏结果](demo/round11/evidence.json) · [完整测试输出](test-output-round11.txt)
+
+运行 `node docs/design/stage7/g3/demo/round11/run.mjs`。按原话选取任务，跨窗口接进度、换交期。没有安装常驻钩子，直接新开的 Codex 桌面对照未得到最新状态。
+
 ## 第十轮冷启动与双向接续
 
 [原生实测](../report-round10.md) · [离线演示与边界](demo/round10/README.md) · [脱敏结果](demo/round10/evidence.json) · [完整测试输出](test-output-round10.txt)
@@ -23,6 +29,8 @@
 第七轮的 `demo/run.mjs` 继续作为历史对照。第八轮窗口在每次生成前后检查可见记录，跨身份只读取来源方已追平的副本。
 
 ## 结构
+
+- `demo/round11/` 展务话题选择、进度和更正、受控终端适配、原生观察的离线复算
 
 - `demo/round10/` 从两个话题中选择一册，核验进度提案与事件原因，对照接收窗口交接前后的回答
 - `lib/native-window.mjs` 核对原生测试页及已确认的历史前缀
