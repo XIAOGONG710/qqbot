@@ -23,6 +23,11 @@ export async function createHookHost({
   const audit = [];
   let reported = null;
   let closed = false;
+  function decision() {
+    if (!reported) return { status: 'untrusted' };
+    if (!reported.enabled) return { status: 'disabled' };
+    return trustStore.decision(hookKey, reported.currentHash);
+  }
 
   // 不放进返回对象，也不进审计。
   const token = crypto.randomBytes(24).toString('hex');
@@ -86,22 +91,26 @@ export async function createHookHost({
       const binding = bindings.get(sessionId);
       if (!binding || binding.cwd !== input.cwd) return respond(socket, {}, 'unbound', sessionId);
 
-      let trust;
-      try {
-        if (!reported) trust = 'untrusted';
-        else if (reported.enabled === false) trust = 'disabled';
-        else trust = trustStore.status(hookKey, reported.currentHash);
-      } catch {
-        trust = 'corrupt';
-      }
-      if (trust !== 'trusted') return respond(socket, {}, trust, sessionId);
+      const report = reported;
+      const before = decision();
+      if (before.status !== 'trusted') return respond(socket, {}, before.status, sessionId);
 
       let output;
       try { output = await binding.handler(input); }
       catch { return respond(socket, {}, 'error', sessionId); }
-      if (output && typeof output === 'object' && output.hookSpecificOutput
-          && output.hookSpecificOutput.hookEventName === 'UserPromptSubmit') {
-        return respond(socket, output, 'served', sessionId);
+      if (closed || socket.destroyed) return;
+      // 等待检索期间可能换过定义或经历过撤销再批准。旧轮不能借新授权返回数据。
+      const after = decision();
+      if (after.status !== 'trusted') return respond(socket, {}, after.status, sessionId);
+      if (report !== reported || before.revision !== after.revision) {
+        return respond(socket, {}, 'trust_changed', sessionId);
+      }
+      const hook = output?.hookSpecificOutput;
+      if (hook?.hookEventName === 'UserPromptSubmit' && typeof hook.additionalContext === 'string'
+          && hook.additionalContext.trim() && Buffer.byteLength(hook.additionalContext) <= 8192) {
+        return respond(socket, { hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit', additionalContext: hook.additionalContext,
+        } }, 'served', sessionId);
       }
       return respond(socket, {}, 'empty', sessionId);
     });
@@ -120,7 +129,9 @@ export async function createHookHost({
       const handler = lab.bindSubmit({ session, cwd }); // lab 的 invalid_window 原样抛。
       bindings.set(session, { cwd, handler });
     },
-    reportHook({ currentHash, enabled = true } = {}) {
+    reportHook(report) {
+      reported = null;
+      const { currentHash, enabled = true } = report ?? {};
       if (!validHash(currentHash)) throw new Error('invalid_hash');
       if (typeof enabled !== 'boolean') throw new Error('invalid_enabled');
       reported = { currentHash, enabled };

@@ -1,0 +1,169 @@
+{
+  "experiment": "stage7-round13",
+  "baseline": "93daf197",
+  "observed": "2026-12-16",
+  "reviewed": "2026-12-18",
+  "evidenceType": "sanitized_observation_summary",
+  "rawTranscriptsIncluded": false,
+  "rawToolTracesIncluded": false,
+  "liveRerunAfterHardening": false,
+  "budget": {
+    "limit": 14,
+    "messages": 11,
+    "nonEmptyContextDeliveries": 3,
+    "offlineReviews": 3,
+    "newSyntheticChat": 1,
+    "ephemeralCodex": 4,
+    "publicProgressInExistingChat": 1,
+    "sequence": [
+      "A1",
+      "B1",
+      "C0",
+      "D1",
+      "E1",
+      "E1-context",
+      "E2",
+      "A2",
+      "A3",
+      "E3",
+      "E3-context",
+      "Q1",
+      "E4",
+      "E4-context"
+    ]
+  },
+  "client": {
+    "platform": "Windows",
+    "node": "26.4.0",
+    "codexCli": "0.178.0-alpha.5",
+    "hook": "UserPromptSubmit",
+    "scope": "temporary-project",
+    "projectHookCount": 1,
+    "review": "CLI",
+    "consumer": "App Server",
+    "nativeDesktopAcceptance": false
+  },
+  "observations": [
+    {
+      "tests": [
+        "B1",
+        "C0"
+      ],
+      "bound": false,
+      "hookReportedComplete": true,
+      "hostObserved": false,
+      "answerContainedTicket": false,
+      "validControl": false
+    },
+    {
+      "tests": [
+        "D1"
+      ],
+      "bound": true,
+      "hookReportedComplete": true,
+      "hostObserved": false,
+      "answerContainedTicket": false,
+      "validControl": false
+    },
+    {
+      "tests": [
+        "A1",
+        "E1"
+      ],
+      "data": "synthetic",
+      "ticketHexLength": 12,
+      "ticketMatch": true,
+      "stageMatch": true,
+      "nextMatch": true,
+      "dayMatch": true,
+      "reasonMatch": true
+    },
+    {
+      "tests": [
+        "E2",
+        "A2"
+      ],
+      "data": "synthetic",
+      "work": "simulated",
+      "receiptHexLength": 8,
+      "visibleHandoffs": 1,
+      "readPolls": 11,
+      "receiptMatch": true,
+      "initialReasonPreserved": true
+    },
+    {
+      "tests": [
+        "A3",
+        "E3"
+      ],
+      "data": "synthetic",
+      "readPolls": 12,
+      "restarted": [
+        "authority",
+        "replica",
+        "host"
+      ],
+      "newModelSession": false,
+      "rev": 3,
+      "dayMatch": true,
+      "reasonMatch": true,
+      "nextMatch": true,
+      "receiptMatch": true
+    },
+    {
+      "tests": [
+        "Q1",
+        "E4"
+      ],
+      "data": "public_engineering_progress",
+      "hostFacts": {
+        "base": "93daf197",
+        "trustTestsAtHandoff": 8
+      },
+      "proposal": "话题隔离",
+      "proposedNotDecided": true,
+      "handoffHexLength": 12,
+      "handoffMatch": true,
+      "oldHistoryImported": false,
+      "previousTopicMarkersInAnswer": false
+    }
+  ],
+  "verifiedTurns": [
+    {
+      "turn": "E1",
+      "userEchoMatch": true,
+      "contextEntries": 1,
+      "hookPromptFragments": 0,
+      "matchedLedger": true
+    },
+    {
+      "turn": "E2",
+      "userEchoMatch": true,
+      "contextEntries": 0,
+      "hookPromptFragments": 0,
+      "matchedLedger": null
+    },
+    {
+      "turn": "E3",
+      "userEchoMatch": true,
+      "contextEntries": 1,
+      "hookPromptFragments": 0,
+      "matchedLedger": true
+    },
+    {
+      "turn": "E4",
+      "userEchoMatch": true,
+      "contextEntries": 1,
+      "hookPromptFragments": 0,
+      "matchedLedger": true
+    }
+  ],
+  "limits": [
+    "no_universal_memory",
+    "no_native_chat_injection_proof",
+    "no_production_connection",
+    "no_real_task_execution_receipt",
+    "no_guarantee_of_erasure",
+    "no_successful_live_unbound_control"
+  ]
+}

@@ -8,13 +8,20 @@ import { fileURLToPath } from 'node:url';
 const nonEmpty = (v, max) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;
 
 // 逐字段显式取值，绝不展开/序列化 raw。transcript_path 即使带抛错的 getter 也不会被触碰。
+function inputIssue(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return 'input_shape';
+  if (raw.hook_event_name !== 'UserPromptSubmit') return 'event';
+  if (!nonEmpty(raw.session_id, 512)) return 'session';
+  if (!nonEmpty(raw.turn_id, 256)) return 'turn';
+  if (!nonEmpty(raw.cwd, 1024)) return 'cwd';
+  if (!nonEmpty(raw.prompt, 4096)) return 'prompt';
+  if (raw.agent_id != null) return 'agent';
+  return null;
+}
+
 export function pickInput(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { hook_event_name, session_id, turn_id, prompt, cwd, agent_id } = raw;
-  if (hook_event_name !== 'UserPromptSubmit') return null;
-  if (!nonEmpty(session_id, 512) || !nonEmpty(turn_id, 256) || !nonEmpty(cwd, 1024)) return null;
-  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4096) return null;
-  if (agent_id != null) return null; // 子代理一律不接。
+  if (inputIssue(raw)) return null;
+  const { hook_event_name, session_id, turn_id, prompt, cwd } = raw;
   return Object.freeze({ hook_event_name, session_id, turn_id, prompt, cwd, agent_id: null });
 }
 
@@ -81,38 +88,43 @@ function accept(line) {
   let msg;
   try { msg = JSON.parse(line); } catch { return null; }
   const output = msg && typeof msg === 'object' && !Array.isArray(msg) ? msg.output : null;
-  const hook = output && typeof output === 'object' ? output.hookSpecificOutput : null;
-  if (hook && hook.hookEventName === 'UserPromptSubmit'
-      && typeof hook.additionalContext === 'string' && hook.additionalContext.trim()) return output;
+  if (output && !Array.isArray(output) && typeof output === 'object' && !Object.keys(output).length) return {};
+  const hook = output?.hookSpecificOutput;
+  if (hook?.hookEventName === 'UserPromptSubmit' && nonEmpty(hook.additionalContext, 8192)) {
+    return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: hook.additionalContext } };
+  }
   return null;
 }
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args.length !== 2 || args[0] !== '--endpoint' || !args[1]) {
-    out({});
-    return;
-  }
+  const diagnose = args.length === 3 && args[2] === '--diagnose';
+  // 可选模式只在本地事件流中给出枚举值。禁用时沿用原有空输出，不回显错误或输入。
+  const reject = code => out(diagnose ? { systemMessage: 'bridge:' + code } : {});
+  if ((!diagnose && args.length !== 2) || args[0] !== '--endpoint' || !args[1]) return out({});
+  let stage = 'input_json';
   try {
     const text = await readStdin(64 * 1024);
-    if (text === null) { out({}); return; }
-    const input = pickInput(JSON.parse(text));
-    if (!input) { out({}); return; }
+    if (text === null) return reject('input_size');
+    const request = JSON.parse(text.replace(/^\uFEFF/u, ''));
+    const input = pickInput(request);
+    if (!input) return reject(inputIssue(request));
+    stage = 'endpoint';
     const raw = fs.readFileSync(args[1], 'utf8');
-    if (raw.length > 4096) { out({}); return; }
+    if (raw.length > 4096) return reject(stage);
     const endpoint = JSON.parse(raw);
     const fields = endpoint && typeof endpoint === 'object' && !Array.isArray(endpoint)
       ? Object.keys(endpoint).sort().join(',') : '';
     if (fields !== 'port,token' || !Number.isInteger(endpoint.port) || endpoint.port < 1
-        || endpoint.port > 65535 || typeof endpoint.token !== 'string' || !endpoint.token) {
-      out({});
-      return;
-    }
-    out(await talk(endpoint, input) ?? {});
+        || endpoint.port > 65535 || typeof endpoint.token !== 'string' || !endpoint.token) return reject(stage);
+    stage = 'transport';
+    const result = await talk(endpoint, input);
+    if (!result) return reject(stage);
+    out(result);
   } catch {
-    out({});
+    reject(stage);
   }
 }
 
-const invoked = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const invoked = import.meta.main ?? (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url));
 if (invoked) await main();

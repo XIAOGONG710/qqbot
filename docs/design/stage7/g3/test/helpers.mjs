@@ -10,7 +10,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const workerPath = path.resolve(here, '../lib/worker.mjs');
 
 const ownedLabs = new Set();
-const disposableName = /^g3-r(?:8|9|10|11|12)-/;
+const disposableName = /^g3-r(?:8|9|10|11|12|13)-/;
 export function makeTempDir(prefix = 'g3-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   if (disposableName.test(prefix)) ownedLabs.add(dir);
