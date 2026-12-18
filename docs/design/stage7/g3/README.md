@@ -3,6 +3,12 @@
 第七阶段第五轮在 `stage7-g3` 分支新增了实验层实现与测试；第六轮（G3 独立审查与加固）和第七轮（独立复核修复、旧副本追平与合成演示）在分支 `stage7-g3-review-fixes` 上继续。只用于实验，不接生产。
 第五轮成果说明与 C08/C09/C10、故障注入记录见 [`../report-round5.md`](../report-round5.md)，第六轮见 [`../report-round6.md`](../report-round6.md)，第七轮见 [`../report-round7.md`](../report-round7.md)。
 
+## 第十四轮私有项目页
+
+[三端实测报告](../report-round14.md) · [离线复算](demo/round14/README.md) · [逐问脱敏明细](demo/round14/evidence.json) · [测试输出](test-output-round14.txt)
+
+运行 `node docs/design/stage7/g3/demo/round14/run.mjs` 对照首次、点名、提供地址、同窗追问和换窗结果。合成测试覆盖页面范围、轮次回显、读取事件和回执判定。两者都不会向客户端发消息。
+
 ## 第十三轮受控接续
 
 [实测报告](../report-round13.md) · [离线复跑](demo/round13/README.md) · [脱敏观察](demo/round13/evidence.json) · [测试输出](test-output-round13.txt)

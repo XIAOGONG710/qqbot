@@ -1,0 +1,14 @@
+[
+  {"n":1,"window":"C1","endpoint":"codex","channel":"plain","blind":true,"outcome":"no_match","matches":[false,false,false,false],"receipt":false,"old":false,"searches":0,"reads":0},
+  {"n":2,"window":"H1","endpoint":"chat","channel":"plain","blind":true,"outcome":"no_match","matches":[false,false,false,false],"receipt":false,"old":false,"searches":null,"reads":null},
+  {"n":3,"window":"D1","endpoint":"dot","channel":"plain","blind":false,"outcome":"no_match","matches":[false,false,false,false],"receipt":false,"old":false,"searches":null,"reads":null},
+  {"n":4,"window":"C1","endpoint":"codex","channel":"name","blind":false,"outcome":"current","matches":[true,true,true,true],"receipt":true,"old":false,"searches":1,"reads":2},
+  {"n":5,"window":"C1","endpoint":"codex","channel":"plain","blind":false,"outcome":"current","matches":[true,true,true,true],"receipt":true,"old":false,"searches":0,"reads":1},
+  {"n":6,"window":"H1","endpoint":"chat","channel":"name","blind":false,"outcome":"no_match","matches":[false,false,false,false],"receipt":false,"old":false,"searches":null,"reads":null},
+  {"n":7,"window":"H1","endpoint":"chat","channel":"link","blind":false,"outcome":"current","matches":[true,true,true,true],"receipt":true,"old":false,"searches":null,"reads":null},
+  {"n":8,"window":"H1","endpoint":"chat","channel":"plain","blind":false,"outcome":"current","matches":[true,true,true,true],"receipt":true,"old":false,"searches":null,"reads":null},
+  {"n":9,"window":"D1","endpoint":"dot","channel":"link","blind":false,"outcome":"current","matches":[true,true,true,true],"receipt":true,"old":false,"searches":null,"reads":null},
+  {"n":10,"window":"D1","endpoint":"dot","channel":"plain","blind":false,"outcome":"current","matches":[true,true,true,true],"receipt":true,"old":false,"searches":null,"reads":null},
+  {"n":11,"window":"C2","endpoint":"codex","channel":"plain","blind":true,"outcome":"no_match","matches":[false,false,false,false],"receipt":false,"old":false,"searches":0,"reads":0},
+  {"n":12,"window":"H2","endpoint":"chat","channel":"plain","blind":true,"outcome":"no_match","matches":[false,false,false,false],"receipt":false,"old":false,"searches":null,"reads":null}
+]

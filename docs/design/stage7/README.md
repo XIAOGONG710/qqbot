@@ -1,5 +1,9 @@
 # 第七阶段：统一身份连续性架构
 
+**2026-12-18 第十四轮**　[私有页三端实测](report-round14.md) · [离线复算](g3/demo/round14/README.md) · [逐问脱敏明细](g3/demo/round14/evidence.json)
+
+明确过项目页后，Chat、Codex 和个人 Dot 各有一次在原窗口用普通问题取回换版后的进度和回执。随后新开的 Chat 和 Codex 都回答未知。个人 Dot 沿用原入口，未测全新窗口。
+
 **2026-12-18 第十三轮**　[受控实测与限制](report-round13.md) · [离线复跑](g3/demo/round13/README.md) · [脱敏观察](g3/demo/round13/evidence.json)
 
 隔离工作窗口收到过经审核的提交前钩子提供的项目状态。回到 Chat 仍用一次可见交接。没有给日常项目安装钩子，也未证明新窗口都能自动读取。
