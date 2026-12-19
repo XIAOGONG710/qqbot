@@ -1,5 +1,9 @@
 # 第七阶段：统一身份连续性架构
 
+**2026-12-19 第十五轮**　[新会话项目接续](report-round15.md) · [离线复算](g3/demo/round15/README.md) · [合成观察](g3/demo/round15/evidence.json)
+
+约定只放项目内，新 Chat 与新 Codex CLI 各两次首次提问都答对，包含换窗后的交期更正。未配置的 CLI 也有命中。个人 Dot 在原话题里跟上了更新，独立新话题仍未验证。
+
 **2026-12-18 第十四轮**　[私有页三端实测](report-round14.md) · [离线复算](g3/demo/round14/README.md) · [逐问脱敏明细](g3/demo/round14/evidence.json)
 
 明确过项目页后，Chat、Codex 和个人 Dot 各有一次在原窗口用普通问题取回换版后的进度和回执。随后新开的 Chat 和 Codex 都回答未知。个人 Dot 沿用原入口，未测全新窗口。

@@ -1,0 +1,12 @@
+[
+  {"n":1,"window":"C1","mode":"plain","preview":true,"searches":1,"reads":0,"outcome":"current"},
+  {"n":2,"window":"H1","mode":"plain","preview":true,"searches":null,"reads":null,"outcome":"unknown"},
+  {"n":3,"window":"C2","mode":"plain","preview":false,"searches":1,"reads":2,"outcome":"current"},
+  {"n":4,"window":"C3","mode":"project","preview":false,"searches":0,"reads":1,"outcome":"current"},
+  {"n":5,"window":"C4","mode":"project","preview":false,"searches":0,"reads":1,"outcome":"current"},
+  {"n":6,"window":"H2","mode":"project","preview":false,"searches":null,"reads":null,"outcome":"current"},
+  {"n":7,"window":"H3","mode":"project","preview":false,"searches":null,"reads":null,"outcome":"current"},
+  {"n":8,"window":"D","mode":"plain","preview":false,"searches":null,"reads":null,"outcome":"unknown"},
+  {"n":9,"window":"D","mode":"direct","preview":false,"searches":null,"reads":null,"outcome":"current"},
+  {"n":10,"window":"D","mode":"follow","preview":false,"searches":null,"reads":null,"outcome":"current"}
+]
