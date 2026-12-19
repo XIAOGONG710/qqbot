@@ -1,0 +1,93 @@
+{
+  "round": 17,
+  "date": "2026-12-19",
+  "real_probe_status": "not_run",
+  "authorization": "本轮交付离线验收修复，获准发布到实验分支。真实合成测试另列第十八轮。",
+  "offline": {
+    "demo": "docs/design/stage7/g3/demo/round17/run.mjs",
+    "t01_t10": "passed_simulated_only",
+    "conflict": "passed_simulated_only",
+    "tests": "node --test --test-reporter=spec docs/design/stage7/g3/test/round15.test.mjs docs/design/stage7/g3/test/round16.test.mjs docs/design/stage7/g3/test/round17.test.mjs docs/design/stage7/g3/test/round17-review.test.mjs",
+    "tests_total": 36,
+    "tests_passed": 36,
+    "tests_failed": 0,
+    "output": "docs/design/stage7/g3/test-output-round17.txt",
+    "original_suite": 22,
+    "review_cases": 14,
+    "review_failures_before_fix": 14
+  },
+  "codex_approval_probe": {
+    "version": "codex-cli 0.179.0-alpha.5.1",
+    "schema_dir": ".tmp/codex-schema-0.179",
+    "real_probe": "not_run",
+    "observed_exec_error_from_round16": "MCP tool call cancelled: interactive approval is unavailable in exec mode",
+    "official_docs": [
+      "https://learn.chatgpt.com/docs/app-server",
+      "https://developers.openai.com/codex/subagents",
+      "https://developers.openai.com/codex/config-reference"
+    ],
+    "server_request_methods": [
+      "item/commandExecution/requestApproval",
+      "item/fileChange/requestApproval",
+      "item/tool/requestUserInput",
+      "mcpServer/elicitation/request",
+      "item/permissions/requestApproval",
+      "applyPatchApproval",
+      "execCommandApproval"
+    ],
+    "conclusion": "官方可交互入口（桌面/交互 CLI）与 App Server 客户端可由用户对审批请求逐次作答；exec 非交互没有交互审批客户端，写入可被取消。--approve-for-me 是自动审查路由，--dangerously-bypass-approvals-and-sandbox 是绕过，不当作正常确认。具体到共享页 MCP 工具的单次确认、目标页限制和跨会话复用仍需真实交互入口验证。"
+  },
+  "real_t_matrix": [
+    {
+      "id": "T01",
+      "action": "Chat 确认五个字段",
+      "status": "not_run"
+    },
+    {
+      "id": "T02",
+      "action": "新 Codex 读取",
+      "status": "not_run"
+    },
+    {
+      "id": "T03",
+      "action": "Codex 更正",
+      "status": "not_run"
+    },
+    {
+      "id": "T04",
+      "action": "新 Chat 读取",
+      "status": "not_run"
+    },
+    {
+      "id": "T05",
+      "action": "个人 Dot 读取",
+      "status": "not_run"
+    },
+    {
+      "id": "T06",
+      "action": "Chat 假设不写",
+      "status": "not_run"
+    },
+    {
+      "id": "T07",
+      "action": "Codex 重复不写",
+      "status": "not_run"
+    },
+    {
+      "id": "T08",
+      "action": "Chat 撤回特定事实",
+      "status": "not_run"
+    },
+    {
+      "id": "T09",
+      "action": "Codex 读取撤回",
+      "status": "not_run"
+    },
+    {
+      "id": "T10",
+      "action": "Dot 区分撤销与未知",
+      "status": "not_run"
+    }
+  ],
+  "review_date": "2026-12-20"
+}
