@@ -58,3 +58,26 @@ test('R20 进度推进必须逐次继承此前观察，不许删除失败或替�
     assert.throws(() => progress.advances(prior, wrong));
   }
 });
+
+test('R20 答案附目标页引用只能单列，不能当作直接读取证据或已永久生效', () => {
+  const samples = [
+    { ...miss, seen: 'older' }, { ...miss, prompt: 'handoff', seen: 'older' },
+    { ...fresh, prompt: 'next', mode: 'guided', read: false },
+    { ...fresh, prompt: 'handoff', mode: 'guided', read: false, citation: true },
+  ];
+  const end = { ...base, revision: 3, instruction: 'restored', samples };
+  const { markdown, counts } = progress.describe(end, checked);
+  assert.equal(counts.current, 2);
+  assert.equal(counts.observedReads, 0);
+  assert.match(markdown, /1 次.*附.*页面引用/);
+  assert.match(markdown, /直接读取.*未证实/);
+  assert.match(markdown, /已还原.*原配置/);
+  assert.match(markdown, /稳定性.*撤回/);
+  assert.doesNotMatch(markdown, /始终|长期启用|永久开启/);
+  for (const citation of [false, '链接', 1, {}, null]) {
+    assert.throws(() => progress.describe({ ...end, samples: [{ ...fresh, citation }] }, checked));
+  }
+  const report = progress.summarize(end);
+  assert.equal(report.guided.citations, 1);
+  assert.equal(report.guided.currentWithRead, 0);
+});

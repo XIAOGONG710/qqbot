@@ -1,6 +1,6 @@
 {
   "round": 20,
-  "revision": 2,
+  "revision": 3,
   "samples": [
     {
       "mode": "ordinary",
@@ -19,7 +19,14 @@
       "prompt": "next",
       "seen": "current",
       "read": false
+    },
+    {
+      "mode": "guided",
+      "prompt": "handoff",
+      "seen": "current",
+      "read": false,
+      "citation": true
     }
   ],
-  "instruction": "trial"
+  "instruction": "restored"
 }

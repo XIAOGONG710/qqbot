@@ -7,7 +7,7 @@ const modes = ['ordinary', 'guided'];
 const seen = ['current', 'older', 'partial', 'unknown', 'wrong'];
 const instructions = new Map([
   ['unchanged', '未改全局指令'], ['trial', '读取指令仍在试验'],
-  ['restored', '已还原读取指令'], ['retained', '已保留限定范围的读取指令'],
+  ['restored', '试验后已还原 Chat 的原配置，未保留临时指令'], ['retained', '已保留限定范围的读取指令'],
 ]);
 
 export function validCommit(id) {
@@ -19,7 +19,8 @@ function validate(data) {
     || ![1, 2, 3].includes(data.revision) || !instructions.has(data.instruction)
     || !Array.isArray(data.samples) || data.samples.length > 4) throw new Error('invalid_checkpoint');
   for (const s of data.samples) {
-    if (!exact(s, 'mode prompt seen read') || !modes.includes(s.mode) || !seen.includes(s.seen)
+    const fields = s?.citation === true ? 'mode prompt seen read citation' : 'mode prompt seen read';
+    if (!exact(s, fields) || !modes.includes(s.mode) || !seen.includes(s.seen)
       || !['progress', 'handoff', 'next', 'followup'].includes(s.prompt)
       || typeof s.read !== 'boolean') throw new Error('invalid_observation');
   }
@@ -58,12 +59,15 @@ export function describe(data, checked) {
     lines.push(label + '测试 ' + group.length + ' 次，' + (hits ? hits + ' 次答对当时的版本和进度' : '未命中最新进度')
       + (group.some(s => s.seen === 'older') ? '，出现旧版' : '') + '。');
   }
+  const refs = samples.filter(s => s.citation === true).length;
+  if (refs) lines.push(refs + ' 次答复附有目标页面引用。');
   if (samples.length) lines.push(counts.observedReads ? '其中 ' + counts.observedReads
-    + ' 次界面显示读取页面。' : '页面读取未证实。');
+    + ' 次界面显示读取页面。' : refs ? '直接读取操作未证实。' : '页面读取未证实。');
   lines.push(instructions.get(instruction) + '。本轮工程进度在验收通过后由发布流程自动更新本段，日常聊天自动写回未启用。');
   lines.push(!counts.attempts ? '下一步用普通新聊天验证接续。'
     : samples.at(-1).seen !== 'current' ? '下一步排查普通新聊天未取得当前进度的原因。'
-      : '下一步验证换版后能否持续接续，以及撤回后的答复保护。');
+      : instruction === 'restored' ? '下一步复测跨窗口稳定性和撤回后的答复保护。'
+        : '下一步验证换版后能否持续接续，以及撤回后的答复保护。');
   return { revision, commit: checked.commit, markdown: lines.join(''), counts };
 }
 
@@ -77,6 +81,8 @@ export function summarize(data) {
     const hits = group.filter(x => x.seen === 'current');
     result[mode] = { attempts: group.length, current: hits.length,
       observedReads: group.filter(x => x.read).length, currentWithRead: hits.filter(x => x.read).length };
+    const citations = group.filter(x => x.citation === true).length;
+    if (citations) result[mode].citations = citations;
   }
   return result;
 }
