@@ -5,7 +5,7 @@ import { fixture, readPage, submit } from '../round17/run.mjs';
 
 const basis = new Map([['confirm', '用户确认'], ['correct', '用户更正'], ['withdraw', '用户撤回']]);
 const passive = new Set(['read', 'tentative', 'private', 'quoted', 'opt_out']);
-function render(record, origins) {
+export function render(record, origins) {
   const parts = ['当前进度/v2', '记录版本：' + record.rev, '最近更新来源：' + record.via,
     '最近更新依据：' + record.basis, '最近变更号：' + record.changeId];
   for (const k of KEYS) {

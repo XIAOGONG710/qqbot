@@ -5,7 +5,7 @@ import { proposed } from './page.mjs';
 import { project } from './projection.mjs';
 
 const validId = s => typeof s === 'string' && s.trim() === s && s.length > 0;
-function extract(pin, message) {
+export function extract(pin, message) {
   if (!validId(pin?.topic) || !validId(pin.thread) || !validId(pin.turn)
     || !['Chat', 'Codex'].includes(pin.via) || !message || message.role !== 'user'
     || !same(Object.keys(message).sort(), ['role', 'text', 'thread', 'turn', 'via'])

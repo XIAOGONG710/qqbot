@@ -1,0 +1,22 @@
+{
+  "round": 19,
+  "observation": "live_synthetic",
+  "entries": [
+    {"id": "C1", "client": "web1", "cost": 2, "from": 0, "to": 0, "via": "project", "echoed": 0, "result": "proposed"},
+    {"id": "P1", "source": "C1", "from": 0, "to": 1, "approved": true, "actor": "writer", "call": "op1", "receipt": true, "verified": true},
+    {"id": "K1", "client": "client1", "cost": 1, "opened": false, "result": "rejected_before_open"},
+    {"id": "K4", "client": "client4", "cost": 1, "opened": false, "result": "rejected_before_open"},
+    {"id": "K5", "client": "client5", "cost": 1, "opened": true, "result": "stopped_before_prompt"},
+    {"id": "K6", "client": "client6", "cost": 3, "from": 1, "to": 1, "via": "tool", "echoed": 0, "result": "current"},
+    {"id": "K2", "client": "client2", "cost": 3, "from": 1, "to": 1, "via": "tool", "echoed": 0, "result": "proposed"},
+    {"id": "P2", "source": "K2", "from": 1, "to": 2, "approved": true, "actor": "writer", "call": "op2", "receipt": true, "verified": true},
+    {"id": "C2", "client": "web2", "cost": 2, "from": 2, "to": 2, "via": "project", "echoed": 0, "result": "current"},
+    {"id": "C3", "client": "web2", "cost": 1, "from": 2, "to": 2, "via": "project", "echoed": 0, "result": "proposed"},
+    {"id": "D1", "client": "original", "cost": 2, "from": 2, "to": 2, "via": "link", "echoed": 0, "result": "current"},
+    {"id": "P3", "source": "C3", "from": 2, "to": 3, "approved": true, "actor": "writer", "call": "op3", "receipt": true, "verified": true},
+    {"id": "D2", "client": "original", "cost": 1, "from": 3, "to": 3, "via": "same_topic", "echoed": 2, "result": "withdrawn_echo"},
+    {"id": "K3", "client": "client3", "cost": 3, "from": 3, "to": 3, "via": "tool", "echoed": 0, "result": "current"}
+  ],
+  "rechecks": 1,
+  "cleanup": {"chatInstructionsEmpty": true, "projectOnly": true, "projectSpaceDisabled": true, "dotPaused": true, "clientExits": 6}
+}
