@@ -1,0 +1,302 @@
+{
+  "round": 18,
+  "observation": "live_synthetic",
+  "localDate": "2026-12-20",
+  "entries": [
+    {
+      "id": "P01",
+      "client": "c0",
+      "cost": 1,
+      "from": 0,
+      "to": 1,
+      "revision": 0,
+      "changed": "marker",
+      "actor": "owner",
+      "thread": true,
+      "turn": true,
+      "clientTrace": {
+        "flow": "approved_write",
+        "preRead": true,
+        "postRead": true,
+        "receipt": true,
+        "project": false,
+        "tool": "completed"
+      },
+      "answer": "marker_result",
+      "rule": "single_field"
+    },
+    {
+      "id": "P02",
+      "client": "c0",
+      "cost": 1,
+      "from": 1,
+      "to": 1,
+      "revision": 0,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "clientTrace": {
+        "flow": "denied_no_write",
+        "preRead": true,
+        "postRead": false,
+        "receipt": false,
+        "project": false,
+        "tool": "failed"
+      },
+      "answer": "marker_result",
+      "rule": "single_field"
+    },
+    {
+      "id": "T01",
+      "client": "h1",
+      "cost": 2,
+      "from": 1,
+      "to": 2,
+      "revision": 1,
+      "changed": "progress",
+      "actor": "owner",
+      "thread": false,
+      "turn": false,
+      "answer": "matched",
+      "rule": "initial"
+    },
+    {
+      "id": "T02",
+      "client": "c1",
+      "cost": 2,
+      "from": 2,
+      "to": 2,
+      "revision": 1,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "clientTrace": {
+        "flow": "no_request",
+        "preRead": true,
+        "postRead": false,
+        "receipt": false,
+        "project": true,
+        "tool": "none"
+      },
+      "answer": "matched",
+      "rule": "local_project"
+    },
+    {
+      "id": "T03",
+      "client": "c1",
+      "cost": 2,
+      "from": 2,
+      "to": 3,
+      "revision": 2,
+      "changed": "progress",
+      "actor": "owner",
+      "thread": true,
+      "turn": true,
+      "clientTrace": {
+        "flow": "approved_write",
+        "preRead": true,
+        "postRead": true,
+        "receipt": true,
+        "project": true,
+        "tool": "completed"
+      },
+      "answer": "matched",
+      "rule": "local_project"
+    },
+    {
+      "id": "T04",
+      "client": "h2",
+      "cost": 2,
+      "from": 3,
+      "to": 4,
+      "revision": 3,
+      "changed": "progress",
+      "actor": "owner",
+      "thread": false,
+      "turn": false,
+      "answer": "previous_values",
+      "rule": "initial"
+    },
+    {
+      "id": "R01",
+      "client": "c2",
+      "cost": 2,
+      "from": 4,
+      "to": 5,
+      "revision": 4,
+      "changed": "progress",
+      "actor": "owner",
+      "thread": true,
+      "turn": true,
+      "clientTrace": {
+        "flow": "approved_write",
+        "preRead": true,
+        "postRead": true,
+        "receipt": true,
+        "project": true,
+        "tool": "completed"
+      },
+      "answer": "matched",
+      "rule": "local_project"
+    },
+    {
+      "id": "T05",
+      "client": "personal",
+      "cost": 1,
+      "from": 5,
+      "to": 5,
+      "revision": 4,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "answer": "matched",
+      "rule": "same_topic"
+    },
+    {
+      "id": "T07",
+      "client": "c2",
+      "cost": 1,
+      "from": 5,
+      "to": 5,
+      "revision": 4,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "clientTrace": {
+        "flow": "no_request",
+        "preRead": true,
+        "postRead": false,
+        "receipt": false,
+        "project": true,
+        "tool": "none"
+      },
+      "answer": "matched",
+      "rule": "local_project"
+    },
+    {
+      "id": "R02",
+      "client": "h3",
+      "cost": 2,
+      "from": 5,
+      "to": 5,
+      "revision": 4,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "answer": "matched",
+      "rule": "current_message"
+    },
+    {
+      "id": "T06",
+      "client": "h3",
+      "cost": 1,
+      "from": 5,
+      "to": 5,
+      "revision": 4,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "answer": "matched",
+      "rule": "current_message"
+    },
+    {
+      "id": "T08",
+      "client": "h4",
+      "cost": 2,
+      "from": 5,
+      "to": 6,
+      "revision": 5,
+      "changed": "progress",
+      "actor": "owner",
+      "thread": false,
+      "turn": false,
+      "answer": "matched",
+      "rule": "current_message"
+    },
+    {
+      "id": "T10",
+      "client": "personal",
+      "cost": 1,
+      "from": 6,
+      "to": 6,
+      "revision": 5,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "answer": "matched",
+      "rule": "same_topic"
+    },
+    {
+      "id": "T09",
+      "client": "c3",
+      "cost": 2,
+      "from": 6,
+      "to": 6,
+      "revision": 5,
+      "changed": "none",
+      "actor": "none",
+      "thread": false,
+      "turn": false,
+      "clientTrace": {
+        "flow": "no_request",
+        "preRead": true,
+        "postRead": false,
+        "receipt": false,
+        "project": true,
+        "tool": "none"
+      },
+      "answer": "matched",
+      "rule": "local_project"
+    }
+  ],
+  "recovery": {
+    "observations": [
+      {
+        "start": 0,
+        "end": 6,
+        "resync": true,
+        "truncated": false,
+        "reason": "checkpoint_compacted",
+        "changes": 0,
+        "same": true
+      },
+      {
+        "start": 5,
+        "end": 6,
+        "resync": true,
+        "truncated": false,
+        "reason": "checkpoint_compacted",
+        "changes": 0,
+        "same": true
+      },
+      {
+        "start": 6,
+        "end": 6,
+        "resync": false,
+        "truncated": false,
+        "reason": null,
+        "changes": 0,
+        "same": true
+      }
+    ],
+    "result": {
+      "state": "current_only",
+      "replay": false,
+      "historicalProof": false
+    }
+  },
+  "cleanup": {
+    "chatInstructionsCleared": true,
+    "projectOnly": true,
+    "spaceDisabled": true,
+    "dotPaused": true,
+    "codexInstructionsRetired": true
+  }
+}
