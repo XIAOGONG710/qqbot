@@ -1,6 +1,25 @@
 {
   "round": 20,
-  "revision": 1,
-  "samples": [],
-  "instruction": "unchanged"
+  "revision": 2,
+  "samples": [
+    {
+      "mode": "ordinary",
+      "prompt": "progress",
+      "seen": "older",
+      "read": false
+    },
+    {
+      "mode": "ordinary",
+      "prompt": "handoff",
+      "seen": "older",
+      "read": false
+    },
+    {
+      "mode": "guided",
+      "prompt": "next",
+      "seen": "current",
+      "read": false
+    }
+  ],
+  "instruction": "trial"
 }

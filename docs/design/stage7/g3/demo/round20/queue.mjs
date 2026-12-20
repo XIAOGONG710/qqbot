@@ -92,3 +92,14 @@ export function confirm(file, id, after) {
     return event;
   });
 }
+
+// 在同一份只读快照上复核。只输出已配对的版本、完整 Git 提交及当时测试数。
+export function audit(file, expected, data) {
+  const log = viewLog(file);
+  const s = replay(log);
+  if (s.pending) throw new Error('pending');
+  if (!s.previous || expected !== s.head || !equal(data, s.previous.data)) throw new Error('release_mismatch');
+  return log.filter(e => e.type === 'dispatch').map(({ release }) => ({
+    revision: release.data.revision, commit: release.checks.commit, passed: release.checks.passed,
+  }));
+}

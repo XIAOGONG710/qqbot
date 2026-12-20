@@ -12,6 +12,15 @@ node --test --test-reporter=spec --test-timeout=60000 "docs/design/stage7/g3/tes
 
 [完整工具对照](../../test/round20-tools.test.mjs)覆盖三次发布和三次重跑。[并发和中断](../../test/round20-gate.test.mjs)覆盖两个请求竞争与回执丢失。现场操作需要由已获授权、持有页面连接器的宿主发起。仓库没有内置账号、页面定位信息、令牌、Git 钩子或常驻工作进程。
 
+## 只读复查
+
+```powershell
+node docs/design/stage7/g3/demo/round20/run.mjs
+node docs/design/stage7/g3/demo/round20/run.mjs --journal "$journalFile"
+```
+
+第一条只按 [checkpoint.json](checkpoint.json) 复算原配置和指令对照的命中、读取迹象及二者交集，`confirmedByLocalJournal` 为 `null`。第二条仅供持有原始本机日志时使用，显式传入仓库外的文件路径。它只读重放，遇到未结派发、日志不全、版本或本机 Git HEAD 与记录不符时退出 1。成功时只输出已配对的提交、版次、当次测试数。两者均不连接平台，无法证明当前页面仍未变动。进度文字按当版代码生成，升级时保留旧版的文本生成规则，以免旧段无法精确匹配。
+
 ## 从发布到回读
 
 1. 控制端单独核实授权、指定私有页面、原有段落和父提交。用 [queue.mjs](queue.mjs) 的 `initialize(file, anchor, stamp(key))` 在仓库外独占新建一次记录。后续始终用同一文件和同一组原始段落，不能换文件重试。绑定字段与模拟调用见 [fixture](../../test/round20-fixture.mjs)。

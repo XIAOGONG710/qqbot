@@ -66,3 +66,17 @@ export function describe(data, checked) {
       : '下一步验证换版后能否持续接续，以及撤回后的答复保护。');
   return { revision, commit: checked.commit, markdown: lines.join(''), counts };
 }
+
+// 公开记录可独立复算。答对和观察到页面工具调用是两个不同的判断。
+export function summarize(data) {
+  validate(data);
+  const { round, revision, instruction, samples } = data;
+  const result = { round, revision, instruction };
+  for (const mode of modes) {
+    const group = samples.filter(x => x.mode === mode);
+    const hits = group.filter(x => x.seen === 'current');
+    result[mode] = { attempts: group.length, current: hits.length,
+      observedReads: group.filter(x => x.read).length, currentWithRead: hits.filter(x => x.read).length };
+  }
+  return result;
+}
