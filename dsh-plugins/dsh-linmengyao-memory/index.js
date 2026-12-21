@@ -49,7 +49,7 @@ const DEFAULTS = {
   baseUrl: 'http://127.0.0.1:8888',
   prefix: 'linmengyao',
   presets: ['linmengyao'],
-  // 由部署方确认仅本机私聊、没有转发的专用会话。
+  // 空数组 = 不按会话限定，只认本机主人桌面输入；非空时只在这些专用会话里启用。
   ownerPrivateSessions: [],
   // 默认 6 条 / 1400 字（记忆阈值表 desktopPick / desktopMaxChars）；profile 里写了仍以它为准
   pick: THRESHOLDS.desktopPick,
@@ -1413,7 +1413,8 @@ export function apply(ctx, config = {}) {
         inputVersion++
         const source = message?.source
         // 宿主 RPC 的 principal 缺省表示本机主人；rpcId 本身不能证明受众。
-        const trusted = privateSessions.has(agent.id) && source?.kind === 'user'
+        // 名单为空 = 不按会话限定；非空时只认名单里的专用会话。
+        const trusted = (privateSessions.size === 0 || privateSessions.has(agent.id)) && source?.kind === 'user'
           && typeof source.rpcId === 'string' && source.rpcId.length > 0
           && Object.keys(source).every(key => ['kind', 'rpcId', 'clientTimeZone'].includes(key))
         if (!trusted) rejectedTurn = turn

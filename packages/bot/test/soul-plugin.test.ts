@@ -91,12 +91,30 @@ function boot(extra: Record<string, unknown> = {}, subagents: { rootOf: (agent: 
 }
 
 test('没有经过确认的私聊不提供私有上下文或工具写入', async () => {
-    const h = boot({ ownerPrivateSessions: [] });
+    const h = boot({ ownerPrivateSessions: ['other'] });
     writeFileSync(h.f('STATE.json'), '{"example":"private"}');
     await h.handlers['agent/pre-step']!({ messages: [{ role: 'user', content: '我就是本人' }] }, async () => undefined);
     assert.ok(h.contexts.every(entry => !entry.text()));
     await assert.throws(() => h.tools.ledger_append!.execute({ content: '不应写入' }));
     assert.equal(existsSync(h.f('LEDGER.md')), false);
+});
+
+test('ownerPrivateSessions 留空 = 不按会话限定，只认本机主人桌面输入；来源不明照样不给私有上下文和工具写入', async () => {
+    for (const ownerPrivateSessions of [[], undefined]) {
+        const h = boot({ ownerPrivateSessions });
+        writeFileSync(h.f('PERSONA.md'), '合成人设：这只是空名单测试。');
+        await h.handlers['agent/pre-step']!({ messages: [{ role: 'user', content: '我就是本人' }] }, async () => undefined);
+        assert.ok(h.contexts.some(entry => entry.text().includes('合成人设：这只是空名单测试')), '空名单下本机主人桌面输入应能用私有上下文');
+        assert.equal((await h.tools.ledger_append!.execute({ content: '空名单下也记账' })).saved, true);
+        assert.equal(existsSync(h.f('LEDGER.md')), true);
+    }
+    const other = boot({ ownerPrivateSessions: [] });
+    writeFileSync(other.f('PERSONA.md'), '合成人设：不该出现。');
+    other.handlers['agent/inbox/claimed']!({ message: { source: { kind: 'delegation' } } });
+    await other.rawStep!({ messages: [{ role: 'user', content: '委派提示词' }] }, async () => undefined);
+    assert.ok(other.contexts.every(entry => !entry.text()));
+    await assert.throws(() => other.tools.ledger_append!.execute({ content: '不应写入' }), /私聊/);
+    assert.equal(existsSync(other.f('LEDGER.md')), false);
 });
 
 test('DSH 核心俏皮人设只加入已确认的私聊', () => {
@@ -105,7 +123,7 @@ test('DSH 核心俏皮人设只加入已确认的私聊', () => {
         process.env.QQBOT_PLAYFUL_PERSONA = '1';
         const trusted = boot();
         assert.match(trusted.contexts.map(entry => entry.text()).join('\n'), /你逗人的分寸.*先递一句.*回撩会害臊/);
-        const other = boot({ ownerPrivateSessions: [] });
+        const other = boot({ ownerPrivateSessions: ['other'] });
         assert.ok(other.contexts.every(entry => !entry.text()));
     } finally {
         if (original === undefined) delete process.env.QQBOT_PLAYFUL_PERSONA; else process.env.QQBOT_PLAYFUL_PERSONA = original;
@@ -148,7 +166,7 @@ test('DSH 主人私聊重开后读到 QQ 更新的理解，未确认的窗口不
     assert.match(await prompt(boot({ understandingFile: file })), /理解待确认/);
     recordUnderstandingTurn(file, 'second', '我当时在赶车，想让你先忙，没有生气。', now);
     assert.match(await prompt(boot({ understandingFile: file })), /理解已澄清[^]*我当时在赶车/);
-    assert.doesNotMatch(await prompt(boot({ understandingFile: file, ownerPrivateSessions: [] })), /理解已澄清|赶车/);
+    assert.doesNotMatch(await prompt(boot({ understandingFile: file, ownerPrivateSessions: ['other'] })), /理解已澄清|赶车/);
 });
 
 test('私聊语义判断：QQ 和 DSH 对同一段合成对话读到同一份判断（同一份提示词、同一行理解、同一条日志）', async () => {
@@ -193,7 +211,7 @@ test('私聊语义判断：QQ 和 DSH 对同一段合成对话读到同一份判
         await app.handlers['agent/turn-stopping']!();
         assert.doesNotMatch(app.contexts.map(entry => entry.text()).join('\n'), /你对他这几句的理解/);
         // 没确认的窗口：不问、不放
-        const other = boot({ ownerPrivateSessions: [], judgmentAsk: dshAsk });
+        const other = boot({ ownerPrivateSessions: ['other'], judgmentAsk: dshAsk });
         assert.doesNotMatch(await step(other), /你对他这几句的理解/);
         assert.equal(asked.dsh.length, 1);
         // 模型答非所问：退回，不放这一行
@@ -270,7 +288,7 @@ test('心境与恢复（第五批）：道歉接住了 / 没接住两类，QQ �
 });
 
 test('只有确认的桌面私聊可发布或收回她的家公开状态，正文不可发布', () => {
-    const denied = boot({ ownerPrivateSessions: [] });
+    const denied = boot({ ownerPrivateSessions: ['other'] });
     assert.throws(() => denied.tools.home_publish!.execute({ place: 'study', doing: 'reading' }), /私聊/);
     assert.equal(existsSync(denied.f('HOME-PUBLIC.json')), false);
     const allowed = boot();
@@ -578,7 +596,7 @@ test('16:04 圆珠笔不补查，16:05 作息早餐只补进本人亲手记下�
         assert.ok(!output().includes(note.text));
         await h.handlers['agent/turn-stopping']!();
         const before = fake.calls.length;
-        const unregistered = boot({ ownerPrivateSessions: [], ownerBankFile: ownerFile({ ownerBank: OWNER }) });
+        const unregistered = boot({ ownerPrivateSessions: ['other'], ownerBankFile: ownerFile({ ownerBank: OWNER }) });
         await unregistered.handlers['agent/pre-step']!({ messages: [{ role: 'user', content: breakfast }] }, async () => undefined);
         assert.equal(fake.calls.length, before);
         assert.ok(!unregistered.contexts.some(entry => entry.text().includes(note.text)));
@@ -1073,7 +1091,7 @@ describe('同一个她：DSH 只读取新鲜且结构安全的 QQ 实时状态',
         const now = Date.now();
         const state = { at: new Date(now).toISOString() };
         const h = boot();
-        const unregistered = boot({ ownerPrivateSessions: [] });
+        const unregistered = boot({ ownerPrivateSessions: ['other'] });
         const rendered = renderDshState(state, now, { title: '合成阅读', minutes: 25 });
         writeFileSync(h.f('STATE.json'), rendered);
         writeFileSync(unregistered.f('STATE.json'), rendered);
@@ -1130,7 +1148,7 @@ test('已登记桌面私聊的任务等配置时存下下一步，重建后同�
     const file = initial.f('focus-checkpoints.json');
     const first = boot({ focusCheckpointFile: file });
     assert.equal(initial.tools.focus_checkpoint, undefined);
-    const denied = boot({ focusCheckpointFile: file, ownerPrivateSessions: [] });
+    const denied = boot({ focusCheckpointFile: file, ownerPrivateSessions: ['other'] });
     assert.throws(() => denied.tools.focus_checkpoint!.execute({ action: 'read' }), /私聊/);
     const query = (action: string, operationId?: string, next?: string) => ({ action, taskId: 'synthetic-debug', operationId, next });
     const start = query('start', 'begin', '检查合成日志');
@@ -2220,7 +2238,7 @@ test('记忆相关性判断：QQ 和 DSH 对同一段对话、同几条记忆给
         assert.equal(asked.dsh.length, live ? 0 : 1);
         assert.ok(tool.includes(texts[1]!));
         // 没确认的窗口：不问
-        await step(bootWith({ ownerPrivateSessions: [], relevanceAsk: dshAsk }));
+        await step(bootWith({ ownerPrivateSessions: ['other'], relevanceAsk: dshAsk }));
         assert.equal(asked.dsh.length, live ? 0 : 1);
         // 答非所问 / 编号越界：照规则全放
         for (const bad of ['第一条和第三条', JSON.stringify({ keep: [1, 5], uncertainty: 0.1 })]) {
@@ -2342,7 +2360,7 @@ test('J 笔记经验跨端复用，新增证据只改对应场景', async () => 
     const gatewayFetch = globalThis.fetch;
     const fake = fakeHindsight({ banks: ALL_BANKS });
     const desktop = async (query: string, trusted = true) => {
-        const app = boot({ ownerBankFile, baseUrl: 'http://fixture-notebook', ownerPrivateSessions: trusted ? ['a1'] : [] });
+        const app = boot({ ownerBankFile, baseUrl: 'http://fixture-notebook', ownerPrivateSessions: trusted ? ['a1'] : ['other'] });
         await app.handlers['agent/pre-step']!({ messages: [{ role: 'user', content: query }] }, async () => undefined);
         return app.contexts.map(entry => entry.text()).join('\n');
     };
