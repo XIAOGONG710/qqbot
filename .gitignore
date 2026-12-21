@@ -45,3 +45,7 @@ __pycache__/
 
 # Local DSH identity fallback (private character data)
 /scripts/dsh/her-identity.txt
+
+# 本地工具 hooks 与个人备份，不入公开仓
+.codex/
+/docs/continuity-backup/
