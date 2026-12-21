@@ -1,2 +1,0 @@
-store.jsonl: 73 records, 34814 bytes
-claim ids: {"xiangcai_dis":"cl_7dd4db","xiangcai_like":"cl_2880fa","rain_dis":"cl_ce7872","wet_dis":"cl_a4f7a4","live_off":"cl_d47791","live_dorm":"cl_1ea2b5","ball_like":"cl_22758e","nag_dis":"cl_9f48c2","phone":"cl_c74d29","tired":"cl_40b399"}
