@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# VPS 出口节点部署（Vultr 东京 / Ubuntu 24.04）
+# VPS 出口节点部署（阿里云轻量 东京 / Ubuntu 24.04，admin 用户 sudo 执行）
 # 用法：在 VPS 上用 root 跑一次。可重复执行，已存在的部分会跳过。
 #   bash deploy-singbox.sh
 # 可选环境变量：SNI（伪装域名，默认 www.microsoft.com）、PORT（默认 443）
@@ -111,4 +111,4 @@ echo "vless://${UUID}@${IP}:${PORT}?encryption=none&flow=xtls-rprx-vision&securi
 echo "========================================"
 echo
 echo "出口 IP: $IP"
-echo "核对：该 IP 的国家应为 JP，ASN 应为 Vultr（AS20473）。"
+echo "核对：该 IP 的国家应为 JP，ASN 应为 45102（Alibaba US Technology）。"
